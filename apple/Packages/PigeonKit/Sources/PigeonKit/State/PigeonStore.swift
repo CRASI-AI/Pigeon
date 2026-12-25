@@ -542,7 +542,13 @@ public final class PigeonStore: ObservableObject {
     @discardableResult
     public func rearm() async -> Bool {
         lastCommandErrorMessage = nil
-        do { try requireWritable() } catch { lastCommandErrorMessage = Self.message(for: error); return false }
+        // rearm is the one device command that is valid while the global
+        // stopped flag is set. requireWritable() would reject it with STOPPED;
+        // only the transport availability gate applies here, exactly like stop().
+        guard connectionState == .online else {
+            lastCommandErrorMessage = "离线时不能恢复（不会缓存补发）"
+            return false
+        }
         guard let control = state.control else { return false }
         guard control.stopped else { return true }
         guard !isRearming else { return false }

@@ -28,6 +28,14 @@ final class PigeonStoreTests: XCTestCase {
         return Fixtures.decode(DeviceView.self, json)
     }
 
+    private func stoppedSnapshot() -> PigeonSnapshot {
+        let json = Fixtures.snapshotJSON
+            .replacingOccurrences(of: "\"epoch\": 3", with: "\"epoch\": 4")
+            .replacingOccurrences(of: "\"stopped\": false", with: "\"stopped\": true")
+            .replacingOccurrences(of: "\"rev\": 7", with: "\"rev\": 8")
+        return Fixtures.decode(PigeonSnapshot.self, json)
+    }
+
     func testOfflineShowsLastSyncAndHardBlocksEveryWrite() async {
         let http = FakeHTTPTransport()
         http.snapshotHandler = { Fixtures.snapshot() }
@@ -137,6 +145,82 @@ final class PigeonStoreTests: XCTestCase {
         XCTAssertNil(profiles.loadDevice())
         XCTAssertNil(store.pairedDevice)
         XCTAssertEqual(store.connectionState, .unpaired)
+    }
+
+    func testRearmWhileStoppedOnlineClearsStopAndReenablesWrites() async {
+        let snapshot = stoppedSnapshot()
+        let http = FakeHTTPTransport()
+        http.snapshotHandler = { snapshot }
+        http.messagesHandler = { _, _ in Fixtures.emptyMessageList() }
+        http.eventsHandler = { after, _ in Fixtures.emptyEvents(after: after) }
+        http.quotasHandler = { Fixtures.emptyQuotaList() }
+        http.commandHandler = { command in
+            XCTAssertEqual(command.action, "rearm")
+            XCTAssertEqual(command.expectedRev, 8)
+            XCTAssertEqual(command.expectedEpoch, 4)
+            XCTAssertFalse(command.msgID.isEmpty)
+            return Fixtures.decode(CommandResponse.self, """
+            {"v":"0.1","status":"ok",
+             "result":{"stream_id":"stream-alpha","epoch":4,"stopped":false,"rev":9,"event_seq":43},
+             "event_seq":43}
+            """)
+        }
+        let ws = FakeWSStreaming()
+        let (stream, continuation) = AsyncThrowingStream<PigeonWSFrame, Error>.makeStream()
+        continuation.yield(helloFrame())
+        ws.queued = [stream]
+        let tokens = InMemoryTokenStore(initial: "token-stopped")
+        let profiles = InMemoryProfileStore(baseURL: baseURL, device: device())
+        let store = PigeonStore(http: http, ws: ws, tokenStore: tokens, profileStore: profiles)
+
+        await store.restore()
+        let reachedOnline = await waitFor { store.connectionState == .online }
+        XCTAssertTrue(reachedOnline)
+        XCTAssertTrue(store.state.control?.stopped ?? false)
+        XCTAssertFalse(store.canWrite)
+
+        let rearmed = await store.rearm()
+        let rearmError = store.lastCommandErrorMessage ?? ""
+        XCTAssertTrue(rearmed, "rearm while stopped failed: \(rearmError)")
+        XCTAssertEqual(http.commandCalls.count, 1)
+        XCTAssertEqual(http.commandCalls.first?.action, "rearm")
+        XCTAssertEqual(http.commandCalls.first?.expectedRev, 8)
+        XCTAssertEqual(http.commandCalls.first?.expectedEpoch, 4)
+        XCTAssertFalse(store.state.control?.stopped ?? true)
+        XCTAssertEqual(store.state.control?.rev, 9)
+        XCTAssertEqual(store.state.control?.epoch, 4)
+        XCTAssertTrue(store.canWrite)
+
+        continuation.finish()
+        store.unpairLocal()
+    }
+
+    func testRearmWhileStoppedOfflineFailsWithoutSending() async {
+        let snapshot = stoppedSnapshot()
+        let http = FakeHTTPTransport()
+        http.snapshotHandler = { snapshot }
+        http.messagesHandler = { _, _ in Fixtures.emptyMessageList() }
+        http.eventsHandler = { after, _ in Fixtures.emptyEvents(after: after) }
+        http.quotasHandler = { Fixtures.emptyQuotaList() }
+        let ws = FakeWSStreaming()
+        ws.queued = [FakeWSStreaming.stream(frames: [helloFrame()])]
+        let tokens = InMemoryTokenStore(initial: "token-stopped-offline")
+        let profiles = InMemoryProfileStore(baseURL: baseURL, device: device())
+        let store = PigeonStore(http: http, ws: ws, tokenStore: tokens, profileStore: profiles)
+
+        await store.restore()
+        let reachedOffline = await waitFor { store.connectionState == .offline }
+        XCTAssertTrue(reachedOffline)
+        XCTAssertTrue(store.state.control?.stopped ?? false)
+        let callsBefore = http.commandCalls.count
+
+        let rearmed = await store.rearm()
+        XCTAssertFalse(rearmed)
+        XCTAssertEqual(http.commandCalls.count, callsBefore)
+        XCTAssertTrue(store.lastCommandErrorMessage?.contains("离线") ?? false)
+        XCTAssertTrue(store.state.control?.stopped ?? false)
+
+        store.unpairLocal()
     }
 
     func testUnconfiguredQuotaPresentationIsHonest() {

@@ -216,6 +216,20 @@ final class PigeonIntegrationTests: XCTestCase {
         let canWriteAfterStop = await MainActor.run { store.canWrite }
         XCTAssertFalse(canWriteAfterStop)
 
+        // --- rearm while stopped -> POST /v0/commands (action=rearm) ---
+        let cursorBeforeRearm = await MainActor.run { store.state.cursor }
+        let rearmed = await store.rearm()
+        let rearmError = await MainActor.run { store.lastCommandErrorMessage ?? "" }
+        XCTAssertTrue(rearmed, "rearm after stop failed: \(rearmError)")
+        try await waitUntil("WS control.rearmed applied to the Swift store") {
+            store.state.cursor > cursorBeforeRearm && store.state.control?.stopped == false
+        }
+        let controlAfterRearm = await MainActor.run { store.state.control }
+        XCTAssertFalse(controlAfterRearm?.stopped ?? true)
+        XCTAssertEqual(controlAfterRearm?.epoch, controlAfterStop?.epoch)
+        let canWriteAfterRearm = await MainActor.run { store.canWrite }
+        XCTAssertTrue(canWriteAfterRearm)
+
         // --- revoke-device -> transport 401 -> clear token/state, WS closed ---
         try server.admin("revoke-device", ["--device-id", deviceID])
         try await waitUntil("401 revocation clears state and stops reconnecting", timeout: 25) {
