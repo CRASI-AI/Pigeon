@@ -233,6 +233,110 @@ func (h *Hub) ArtifactPreview(ctx context.Context, id string, maxBytes int) (pro
 	}, nil
 }
 
+// clientSafeMessageBody is the only projection applied by the message-list
+// read path. Artifact reports record the pre-copy staging path in their
+// request body; paired clients never need that host-local path, so it is
+// removed before the body leaves the Hub. Everything else is returned as the
+// already-frozen message JSON.
+func clientSafeMessageBody(raw string) json.RawMessage {
+	body := json.RawMessage(raw)
+	if !json.Valid(body) {
+		return json.RawMessage(`{}`)
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(body, &obj); err == nil && obj != nil {
+		delete(obj, "staged_path")
+		if cleaned, err := json.Marshal(obj); err == nil {
+			return cleaned
+		}
+	}
+	return append(json.RawMessage(nil), body...)
+}
+
+func messageView(m store.Message) protocol.MessageView {
+	return protocol.MessageView{
+		ID: m.ID, MissionID: m.MissionID, RunID: m.RunID, SessionID: m.SessionID,
+		TurnID: m.TurnID, AuthorID: m.AuthorID, Kind: m.Kind,
+		Body: clientSafeMessageBody(m.BodyJSON), EntityRef: m.EntityRef,
+		ReplyTo: m.ReplyTo, OpID: m.OpID, CreatedAt: nowRFC(m.CreatedAt),
+	}
+}
+
+// ListMissionMessages is the bounded, read-only chat-history endpoint behind
+// GET /v0/missions/{id}/messages. The newest limit messages (1..500, default
+// 100) are returned in chronological order; a mission that does not exist is
+// NOT_FOUND. The event cursor is captured in the same read transaction so a
+// client can follow GET /v0/events?after=<cursor> without a torn window.
+func (h *Hub) ListMissionMessages(ctx context.Context, missionID string, limit int) (protocol.MessageList, error) {
+	if limit == 0 {
+		limit = 100
+	}
+	if limit < 1 || limit > 500 {
+		return protocol.MessageList{}, protocol.E(protocol.CodeInvalidArgument, "limit must be between 1 and 500")
+	}
+	if !protocol.IsSafeRef(missionID, 128) {
+		return protocol.MessageList{}, protocol.E(protocol.CodeInvalidArgument, "mission_id is invalid")
+	}
+	out := protocol.MessageList{
+		V: protocol.Version, MissionID: missionID, Limit: limit,
+		Messages: make([]protocol.MessageView, 0),
+	}
+	err := h.st.Read(ctx, func(q *store.Queries) error {
+		if _, err := q.GetMission(ctx, missionID); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return protocol.E(protocol.CodeNotFound, "mission not found")
+			}
+			return err
+		}
+		ctrl, err := q.GetControl(ctx)
+		if err != nil {
+			return err
+		}
+		var msgs []store.Message
+		if limit < 500 {
+			probe, err := q.ListMessagesByMissionLimit(ctx, missionID, limit+1)
+			if err != nil {
+				return err
+			}
+			if len(probe) > limit {
+				out.HasMore = true
+				probe = probe[len(probe)-limit:]
+			}
+			msgs = probe
+		} else {
+			msgs, err = q.ListMessagesByMissionLimit(ctx, missionID, limit)
+			if err != nil {
+				return err
+			}
+			// The store DAO caps its window at 500, so only at the boundary do
+			// we consult the complete list to report has_more exactly.
+			all, err := q.ListMessagesByMission(ctx, missionID)
+			if err != nil {
+				return err
+			}
+			out.HasMore = len(all) > limit
+		}
+		hw, err := q.HighWater(ctx)
+		if err != nil {
+			return err
+		}
+		out.StreamID = ctrl.StreamID
+		out.HighWater = hw
+		for _, m := range msgs {
+			out.Messages = append(out.Messages, messageView(m))
+		}
+		return nil
+	})
+	if err != nil {
+		var pe *protocol.Error
+		if errors.As(err, &pe) {
+			return protocol.MessageList{}, pe
+		}
+		return protocol.MessageList{}, protocol.E(protocol.CodeUnavailable, "message history unavailable")
+	}
+	return out, nil
+}
+
 type PostMessageInput struct {
 	MissionID   string `json:"mission_id"`
 	AuthorID    string `json:"author_id,omitempty"`

@@ -331,6 +331,7 @@ func TestWave2NetworkBoundaryIsConfinedToAPI(t *testing.T) {
 	routeLiterals := []string{
 		"/v0/snapshot", "/v0/events", "/v0/events/ws", "/v0/artifacts/",
 		"/v0/quotas", "/v0/commands", "/v0/stop", "/v0/pair/complete",
+		"/v0/missions/{id}/messages",
 	}
 	foundRoutes := map[string]bool{}
 	apiPrefix := filepath.ToSlash(filepath.Join("internal", "api")) + "/"
@@ -401,7 +402,7 @@ func TestWave2NetworkBoundaryIsConfinedToAPI(t *testing.T) {
 	routeRE := regexp.MustCompile(`mux\.HandleFunc\("([^"]+)",\s*([^\n]+)\)`)
 	apiServerSrc := mustReadFile(t, root, "internal/api/server.go")
 	routes := routeRE.FindAllStringSubmatch(apiServerSrc, -1)
-	if len(routes) < 8 {
+	if len(routes) < 9 {
 		t.Errorf("found %d API routes, want the full Wave 2 surface", len(routes))
 	}
 	for _, m := range routes {
@@ -415,6 +416,10 @@ func TestWave2NetworkBoundaryIsConfinedToAPI(t *testing.T) {
 		if !strings.Contains(handler, "s.authed(") {
 			t.Errorf("route %q is not wrapped by the device auth middleware", path)
 		}
+	}
+	// Wave 3a adds exactly one read-only route; it must stay inside authed.
+	if !strings.Contains(apiServerSrc, `mux.HandleFunc("GET /v0/missions/{id}/messages", s.authed(s.handleMissionMessages))`) {
+		t.Error("GET /v0/missions/{id}/messages must be registered inside s.authed(...)")
 	}
 }
 
@@ -525,8 +530,12 @@ func TestWave2RedactionGuard(t *testing.T) {
 		filepath.ToSlash(filepath.Join("internal", "archguard", "archguard_test.go")): true,
 	}
 	var files []string
-	exts := map[string]bool{".go": true, ".md": true, ".yml": true, ".yaml": true, ".json": true, ".txt": true}
-	for _, relDir := range []string{"cmd", "internal", "docs/templates", "docs/evidence/wave2"} {
+	exts := map[string]bool{
+		".go": true, ".md": true, ".yml": true, ".yaml": true, ".json": true, ".txt": true,
+		".swift": true, ".xcconfig": true, ".pbxproj": true, ".xcscheme": true, ".plist": true,
+		".xcworkspacedata": true, ".strings": true, ".entitlements": true,
+	}
+	for _, relDir := range []string{"cmd", "internal", "docs/templates", "docs/evidence/wave2", "docs/evidence/wave3a", "apple"} {
 		base := filepath.Join(root, filepath.FromSlash(relDir))
 		if _, err := os.Stat(base); os.IsNotExist(err) {
 			continue
@@ -536,6 +545,10 @@ func TestWave2RedactionGuard(t *testing.T) {
 				return err
 			}
 			if d.IsDir() {
+				switch d.Name() {
+				case ".build", "DerivedData", ".swiftpm", "xcuserdata", ".git":
+					return filepath.SkipDir
+				}
 				return nil
 			}
 			if !exts[strings.ToLower(filepath.Ext(path))] {
@@ -562,10 +575,18 @@ func TestWave2RedactionGuard(t *testing.T) {
 	moneyRE := regexp.MustCompile(`[$¥￥€]\s?[0-9]`)
 	balanceRE := regexp.MustCompile(`(?i)(余额|balance|credit)[^\n]{0,24}\b-?[0-9]+(\.[0-9]+)?\b`)
 	emailRE := regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
+	// A hard-coded 10-character Apple Team ID is disallowed. Match only
+	// team-shaped contexts (not arbitrary ten-character log hashes).
+	teamIDRE := regexp.MustCompile(`(?i)\b(?:development[ _-]?team|apple[ _-]?team(?:[ _-]?id)?|team[ _-]?id)\b[ \t]*[=:]?[ \t]*["']?[A-Z0-9]{10}\b`)
+	teamAssignmentRE := regexp.MustCompile(`(?m)^[ \t]*DEVELOPMENT_TEAM[ \t]*=[ \t]*([A-Z0-9]{10})[ \t]*$`)
 	scanned := 0
+	sawApple := false
 	for _, rel := range files {
 		src := mustReadFile(t, root, rel)
 		scanned++
+		if strings.HasPrefix(rel, "apple/") {
+			sawApple = true
+		}
 		checks := []struct {
 			name string
 			re   *regexp.Regexp
@@ -577,6 +598,8 @@ func TestWave2RedactionGuard(t *testing.T) {
 			{"hardware model code", hwRE},
 			{"currency amount", moneyRE},
 			{"concrete balance", balanceRE},
+			{"hard-coded Apple team id", teamIDRE},
+			{"non-empty DEVELOPMENT_TEAM", teamAssignmentRE},
 		}
 		for _, c := range checks {
 			if c.re != nil && c.re.MatchString(src) {
@@ -585,7 +608,67 @@ func TestWave2RedactionGuard(t *testing.T) {
 		}
 	}
 	if scanned < 20 {
-		t.Fatalf("redaction guard scanned only %d files; expected the full Wave 2 tree", scanned)
+		t.Fatalf("redaction guard scanned only %d files; expected the full Wave 2/3a tree", scanned)
+	}
+	if !sawApple {
+		t.Fatal("redaction guard did not scan the apple/ client tree")
+	}
+}
+
+// Wave 3a mechanical client redlines: zero third-party Swift packages, no
+// push entitlement declared in this wave, neutral bundle/signing placeholders
+// and an optional untracked local signing overlay.
+func TestWave3aAppleBoundaries(t *testing.T) {
+	root := rootDir(t)
+	pkg := mustReadFile(t, root, "apple/Packages/PigeonKit/Package.swift")
+	if strings.Contains(pkg, ".package(") {
+		t.Error("PigeonKit must have zero third-party Swift package dependencies")
+	}
+	base := mustReadFile(t, root, "apple/Config/Base.xcconfig")
+	for _, needle := range []string{
+		"DEVELOPMENT_TEAM =", "#include? \"LocalSigning.xcconfig\"",
+		"PRODUCT_BUNDLE_IDENTIFIER = com.example.pigeon.app",
+	} {
+		if !strings.Contains(base, needle) {
+			t.Errorf("Base.xcconfig missing neutral signing placeholder %q", needle)
+		}
+	}
+	if regexp.MustCompile(`(?m)^[ \t]*DEVELOPMENT_TEAM[ \t]*=[ \t]*\S`).MatchString(base) {
+		t.Error("Base.xcconfig must leave DEVELOPMENT_TEAM empty")
+	}
+	ignore := mustReadFile(t, root, ".gitignore")
+	for _, needle := range []string{"apple/Config/LocalSigning.xcconfig", ".build/", "DerivedData/", "*.xcuserstate"} {
+		if !strings.Contains(ignore, needle) {
+			t.Errorf(".gitignore missing %q", needle)
+		}
+	}
+	// Scan text files in apple/ for a push capability declaration. Wave 3b
+	// owns APNs; Wave 3a must not declare the entitlement or background modes.
+	appleExts := map[string]bool{".swift": true, ".xcconfig": true, ".pbxproj": true, ".plist": true, ".entitlements": true}
+	err := filepath.WalkDir(filepath.Join(root, "apple"), func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || !appleExts[strings.ToLower(filepath.Ext(path))] {
+			return nil
+		}
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		rel, _ := filepath.Rel(root, path)
+		for _, needle := range []string{"aps-environment", "com.apple.developer.aps-environment", "remote-notification"} {
+			if bytes.Contains(b, []byte(needle)) {
+				t.Errorf("%s declares Wave 3b push surface %q", rel, needle)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(pkg, "platforms:") {
+		t.Error("PigeonKit Package.swift should declare Apple platform minimums")
 	}
 }
 

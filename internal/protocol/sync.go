@@ -122,6 +122,21 @@ type MessageView struct {
 	CreatedAt string          `json:"created_at"`
 }
 
+// MessageList is the bounded, read-only mission chat-history response used by
+// the native clients' initial hydration path. Messages are the newest limit
+// entries for the mission in chronological order; has_more reports whether an
+// older message exists beyond that window. high_water is the global event
+// cursor captured in the same read transaction.
+type MessageList struct {
+	V         string        `json:"v"`
+	StreamID  string        `json:"stream_id"`
+	MissionID string        `json:"mission_id"`
+	Limit     int           `json:"limit"`
+	HighWater int64         `json:"high_water"`
+	HasMore   bool          `json:"has_more"`
+	Messages  []MessageView `json:"messages"`
+}
+
 // DeviceView never contains the bearer token or its digest.
 type DeviceView struct {
 	ID         string `json:"id"`

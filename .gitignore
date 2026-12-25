@@ -10,3 +10,7 @@ coverage.txt
 *.sqlite*
 *.sock
 *.tmp
+apple/Config/LocalSigning.xcconfig
+.build/
+DerivedData/
+*.xcuserstate

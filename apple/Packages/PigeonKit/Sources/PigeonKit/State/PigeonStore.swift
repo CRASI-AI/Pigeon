@@ -1,0 +1,643 @@
+import Combine
+import Foundation
+
+private struct StreamResetSignal: Error {}
+
+public enum PigeonConnectionState: Equatable, Sendable {
+    case unpaired
+    case connecting
+    case online
+    case offline
+    case revoked
+
+    public var isOnline: Bool { self == .online }
+    public var needsPairing: Bool { self == .unpaired || self == .revoked }
+}
+
+/// @MainActor client coordinator. It owns the single reducer state, follows
+/// snapshot -> messages -> events:ws after bootstrap, catches up by cursor on
+/// disconnect/foreground resume, and treats every 401 as device revocation.
+///
+/// It never queues a command while offline and never computes an approval
+/// locally: decide/post/stop/rearm all call POST /v0/commands or /v0/stop and
+/// then apply the authoritative receipt and event stream.
+@MainActor
+public final class PigeonStore: ObservableObject {
+    @Published public private(set) var state = PigeonState()
+    @Published public private(set) var connectionState: PigeonConnectionState = .unpaired
+    @Published public private(set) var lastSyncedAt: Date?
+    @Published public private(set) var pairedDevice: DeviceView?
+    @Published public private(set) var serverURL: URL?
+    @Published public private(set) var quotas: [QuotaSnapshot] = []
+    @Published public private(set) var quotaError: String?
+    @Published public private(set) var lastErrorMessage: String?
+    @Published public private(set) var lastCommandErrorMessage: String?
+    @Published public private(set) var lastArtifactError: String?
+    @Published public private(set) var artifactPreviews: [String: ArtifactPreview] = [:]
+    @Published public private(set) var pendingDecisionGateIDs: Set<String> = []
+    @Published public private(set) var isPostingMessage = false
+    @Published public private(set) var isCreatingMission = false
+    @Published public private(set) var isStopping = false
+    @Published public private(set) var isRearming = false
+
+    private let http: any PigeonHTTPTransport
+    private let ws: any PigeonWSStreaming
+    private let tokenStore: any TokenStore
+    private let profileStore: any ConnectionProfileStore
+    private var syncTask: Task<Void, Never>?
+    private var generation: UInt64 = 0
+
+    public init(
+        http: any PigeonHTTPTransport = PigeonHTTPClient(),
+        ws: any PigeonWSStreaming = PigeonWSClient(),
+        tokenStore: any TokenStore,
+        profileStore: any ConnectionProfileStore = InMemoryProfileStore()
+    ) {
+        self.http = http
+        self.ws = ws
+        self.tokenStore = tokenStore
+        self.profileStore = profileStore
+    }
+
+    /// Production wiring: Keychain for the bearer token, UserDefaults only for
+    /// the non-secret server URL and device display metadata.
+    public static func live() -> PigeonStore {
+        PigeonStore(
+            tokenStore: KeychainTokenStore(),
+            profileStore: UserDefaultsProfileStore()
+        )
+    }
+
+    // MARK: Derived state for the thin UI
+
+    public var missions: [MissionSnapshot] { state.missions }
+    public var control: SnapshotControl? { state.control }
+    public var isStopped: Bool { state.control?.stopped ?? false }
+    public var tokenIsPresent: Bool { (http.bearerToken ?? "").isEmpty == false }
+    public var canWrite: Bool { connectionState == .online && state.control?.stopped == false }
+    public var pendingGateTotal: Int { state.gates.values.filter { gate in gate.isPending }.count }
+
+    public func messages(for missionID: String) -> [MessageView] {
+        state.messagesByMission[missionID] ?? []
+    }
+
+    public func sessions(for missionID: String) -> [SessionSnapshot] {
+        state.sessions.filter { session in session.missionID == missionID && session.active }
+            .sorted { lhs, rhs in lhs.slot < rhs.slot }
+    }
+
+    public func pendingGateCount(for missionID: String) -> Int {
+        state.gates.values.filter { gate in gate.missionID == missionID && gate.isPending }.count
+    }
+
+    public func gate(for message: MessageView) -> GateSnapshot? {
+        guard message.kind == PigeonMessageKind.gateCard else { return nil }
+        if let id = message.entityRef, let gate = state.gates[id] { return gate }
+        return message.gateBody?.withMissionID(message.missionID)
+    }
+
+    public var lastSyncedText: String {
+        guard let lastSyncedAt else { return "—" }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        formatter.dateFormat = "HH:mm:ss"
+        return formatter.string(from: lastSyncedAt)
+    }
+
+    /// Shown loudly by the chrome whenever the WebSocket is disconnected.
+    public var offlineSummary: String? {
+        guard connectionState == .offline else { return nil }
+        return "离线 · 最后同步 \(lastSyncedText)"
+    }
+
+    public var connectionLabel: String {
+        switch connectionState {
+        case .unpaired: return "未配对"
+        case .connecting: return "连接中…"
+        case .online: return "在线"
+        case .offline: return "离线 · 最后同步 \(lastSyncedText)"
+        case .revoked: return "设备已撤销"
+        }
+    }
+
+    // MARK: Session lifecycle
+
+    /// Restore a previous pairing (Keychain token + non-secret profile). The
+    /// app calls this once from `.task`; it is a no-op if already running.
+    public func restore() async {
+        guard connectionState == .unpaired || connectionState == .revoked else { return }
+        guard let token = tokenStore.load(), !token.isEmpty else {
+            connectionState = .unpaired
+            return
+        }
+        guard let url = profileStore.loadBaseURL() else {
+            tokenStore.clear()
+            connectionState = .unpaired
+            return
+        }
+        serverURL = url
+        http.baseURL = url
+        http.bearerToken = token
+        pairedDevice = profileStore.loadDevice()
+        connectionState = .connecting
+        startSyncLoop()
+    }
+
+    /// Pair with a one-time code: POST /v0/pair/complete. The returned bearer
+    /// token goes straight to TokenStore (Keychain in production) and is never
+    /// written to UserDefaults, a log line or an error message.
+    @discardableResult
+    public func pair(serverURL: String, code: String, deviceName: String, platform: String) async -> Bool {
+        lastErrorMessage = nil
+        guard let url = Self.normalizeBaseURL(serverURL) else {
+            lastErrorMessage = "请输入 http(s) 开头且包含主机名的服务端地址"
+            return false
+        }
+        let trimmedCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedName = deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedCode.isEmpty, !trimmedName.isEmpty else {
+            lastErrorMessage = "配对码与设备名不能为空"
+            return false
+        }
+        cancelSyncLoop()
+        http.baseURL = url
+        http.bearerToken = nil
+        connectionState = .connecting
+        do {
+            let response = try await http.pairComplete(code: trimmedCode, name: trimmedName, platform: platform)
+            guard tokenStore.save(response.token) else {
+                lastErrorMessage = "无法把设备凭据写入 Keychain"
+                connectionState = .unpaired
+                return false
+            }
+            self.serverURL = url
+            http.bearerToken = response.token
+            pairedDevice = response.device
+            profileStore.saveBaseURL(url)
+            profileStore.saveDevice(response.device)
+            state = PigeonState()
+            quotas = []
+            quotaError = nil
+            lastSyncedAt = nil
+            connectionState = .connecting
+            startSyncLoop()
+            return true
+        } catch {
+            lastErrorMessage = Self.message(for: error)
+            connectionState = .unpaired
+            return false
+        }
+    }
+
+    /// Local disconnect: clears the token and all in-memory state and returns
+    /// to the pairing guide. It does not revoke the device server-side (use
+    /// `pigeond admin revoke-device` for that; the next request will 401).
+    public func unpairLocal() {
+        cancelSyncLoop()
+        tokenStore.clear()
+        http.bearerToken = nil
+        profileStore.saveDevice(nil)
+        pairedDevice = nil
+        state = PigeonState()
+        quotas = []
+        quotaError = nil
+        lastSyncedAt = nil
+        lastErrorMessage = nil
+        lastCommandErrorMessage = nil
+        artifactPreviews = [:]
+        connectionState = .unpaired
+    }
+
+    /// The server's stream_id changed or the foreground returned. Re-run the
+    /// cursor catch-up (GET /v0/events?after=<cursor>) and reopen the WS.
+    public func resumeFromForeground() async {
+        guard connectionState == .online || connectionState == .offline || connectionState == .connecting else { return }
+        guard serverURL != nil, (http.bearerToken ?? "").isEmpty == false else { return }
+        if state.control == nil {
+            startSyncLoop()
+            return
+        }
+        // Cancel the live subscription; the new loop first calls
+        // GET /v0/events?after=<state.cursor> (and message refresh where
+        // needed), then GET /v0/events/ws?after=<cursor> again.
+        startSyncLoop()
+    }
+
+    // MARK: Sync loop
+
+    private func cancelSyncLoop() {
+        generation &+= 1
+        syncTask?.cancel()
+        syncTask = nil
+        ws.cancel()
+    }
+
+    private func startSyncLoop() {
+        cancelSyncLoop()
+        let myGeneration = generation
+        syncTask = Task { [weak self] in
+            await self?.runSyncLoop(generation: myGeneration)
+        }
+    }
+
+    private func runSyncLoop(generation myGeneration: UInt64) async {
+        var attempt = 0
+        while !Task.isCancelled, myGeneration == generation {
+            do {
+                if state.control == nil {
+                    try await bootstrapOnce()
+                } else {
+                    if connectionState == .offline { connectionState = .connecting }
+                    try await catchUpEventsOnce()
+                }
+                if Task.isCancelled || myGeneration != generation { return }
+                let reset = try await consumeWebSocket()
+                if Task.isCancelled || myGeneration != generation { return }
+                if reset {
+                    state = PigeonState()
+                    attempt = 0
+                    continue
+                }
+                if connectionState == .online { attempt = 0 }
+                connectionState = .offline
+            } catch is StreamResetSignal {
+                // stream_id changed: drop everything and redo snapshot ->
+                // message history -> WS from the very top.
+                state = PigeonState()
+                attempt = 0
+                continue
+            } catch is CancellationError {
+                return
+            } catch let error as PigeonClientError where error.isUnauthorized {
+                handleUnauthorized()
+                return
+            } catch {
+                if Task.isCancelled { return }
+                lastErrorMessage = Self.message(for: error)
+                if connectionState != .revoked && connectionState != .unpaired {
+                    connectionState = .offline
+                }
+            }
+            if Task.isCancelled || myGeneration != generation { return }
+            if connectionState == .revoked || connectionState == .unpaired { return }
+            attempt += 1
+            let delay = min(pow(2.0, Double(attempt - 1)) * 0.5, 8.0)
+            do {
+                try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            } catch {
+                return
+            }
+        }
+    }
+
+    /// Initial hydration order is strict: GET /v0/snapshot, then every
+    /// GET /v0/missions/{id}/messages, then consumeWebSocket(after: cursor).
+    private func bootstrapOnce() async throws {
+        if connectionState == .revoked || connectionState == .unpaired || serverURL == nil {
+            throw CancellationError()
+        }
+        connectionState = .connecting
+        let snapshot = try await http.snapshot()
+        try Task.checkCancellation()
+        _ = PigeonReducer.apply(snapshot: snapshot, to: &state)
+        for mission in snapshot.missions {
+            let list = try await http.messages(missionID: mission.id, limit: 100)
+            try Task.checkCancellation()
+            _ = PigeonReducer.apply(messageList: list, to: &state)
+        }
+        lastSyncedAt = Date()
+        lastErrorMessage = nil
+        // Quota is a separate non-blocking read; it must never hold the WS.
+        Task { [weak self] in await self?.refreshQuotas() }
+    }
+
+    private func catchUpEventsOnce() async throws {
+        var after = state.cursor
+        var pages = 0
+        while true {
+            let batch = try await http.events(after: after, limit: 200)
+            try Task.checkCancellation()
+            if batch.streamID != state.streamID {
+                ws.cancel()
+                state = PigeonState()
+                throw StreamResetSignal()
+            }
+            let effects = PigeonReducer.apply(
+                events: batch.events, streamID: batch.streamID,
+                highWater: batch.highWater, to: &state
+            )
+            if effects.streamReset {
+                ws.cancel()
+                state = PigeonState()
+                throw StreamResetSignal()
+            }
+            try await handle(effects)
+            try Task.checkCancellation()
+            after = state.cursor
+            pages += 1
+            if !batch.hasMore || pages > 10_000 { break }
+        }
+        lastSyncedAt = Date()
+        lastErrorMessage = nil
+    }
+
+    private func handle(_ effects: PigeonReducerEffects) async throws {
+        if effects.snapshotRefresh {
+            try await refreshSnapshotKeepingCursor()
+        }
+        for missionID in effects.refreshMissionIDs.sorted() {
+            try await refreshMessages(missionID: missionID)
+        }
+    }
+
+    /// Refetch snapshot without moving the applied event cursor. Snapshot has
+    /// no message bodies, so advancing cursor from it would skip chat events.
+    private func refreshSnapshotKeepingCursor() async throws {
+        let snapshot = try await http.snapshot()
+        guard snapshot.streamID == state.streamID else {
+            ws.cancel()
+            state = PigeonState()
+            throw StreamResetSignal()
+        }
+        _ = PigeonReducer.apply(snapshot: snapshot, to: &state)
+    }
+
+    private func refreshMessages(missionID: String) async throws {
+        let list = try await http.messages(missionID: missionID, limit: 100)
+        guard list.streamID == state.streamID else {
+            ws.cancel()
+            state = PigeonState()
+            throw StreamResetSignal()
+        }
+        _ = PigeonReducer.apply(messageList: list, to: &state)
+    }
+
+    /// Returns true when a stream_id change requires a fresh snapshot.
+    private func consumeWebSocket() async throws -> Bool {
+        guard let url = serverURL, let token = http.bearerToken, !token.isEmpty else {
+            throw CancellationError()
+        }
+        let stream = ws.frames(baseURL: url, token: token, after: state.cursor)
+        for try await frame in stream {
+            if Task.isCancelled { throw CancellationError() }
+            let effects = PigeonReducer.apply(frame: frame, to: &state)
+            if effects.streamReset {
+                ws.cancel()
+                return true
+            }
+            switch frame {
+            case .hello:
+                connectionState = .online
+                lastErrorMessage = nil
+            case .events:
+                connectionState = .online
+                lastSyncedAt = Date()
+            case .heartbeat:
+                connectionState = .online
+                lastSyncedAt = Date()
+            case .unknown:
+                break
+            }
+            try await handle(effects)
+        }
+        return false
+    }
+
+    private func handleUnauthorized() {
+        cancelSyncLoop()
+        http.bearerToken = nil
+        tokenStore.clear()
+        profileStore.saveDevice(nil)
+        pairedDevice = nil
+        state = PigeonState()
+        quotas = []
+        quotaError = nil
+        lastSyncedAt = nil
+        lastCommandErrorMessage = nil
+        artifactPreviews = [:]
+        connectionState = .revoked
+        lastErrorMessage = "设备已被撤销或未授权（401）：已清空本地 Token 并断开连接，请重新配对。"
+    }
+
+    // MARK: Device commands (server receipts + event stream are the truth)
+
+    @discardableResult
+    public func createMission(title: String, workspaceKey: String, templateRef: String = "core/0.1") async -> Bool {
+        lastCommandErrorMessage = nil
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedWorkspace = workspaceKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedTitle.isEmpty, !trimmedWorkspace.isEmpty else {
+            lastCommandErrorMessage = "群名与工作区标识不能为空"
+            return false
+        }
+        do { try requireWritable() } catch { lastCommandErrorMessage = Self.message(for: error); return false }
+        guard !isCreatingMission else { return false }
+        isCreatingMission = true
+        defer { isCreatingMission = false }
+        let command = DeviceCommand(
+            msgID: newMessageID("cmd"), action: CommandAction.createMission, expectedRev: 0,
+            title: trimmedTitle, workspaceKey: trimmedWorkspace,
+            templateRef: templateRef.isEmpty ? "core/0.1" : templateRef
+        )
+        do {
+            let response = try await http.command(command)
+            guard let mission = response.result?.decoded(MissionSnapshot.self) else {
+                lastCommandErrorMessage = "create_mission 回执无法解析"
+                return false
+            }
+            PigeonReducer.apply(createdMission: mission, to: &state)
+            lastSyncedAt = Date()
+            return true
+        } catch {
+            return handleCommandError(error)
+        }
+    }
+
+    @discardableResult
+    public func postMessage(missionID: String, text: String) async -> Bool {
+        lastCommandErrorMessage = nil
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            lastCommandErrorMessage = "消息不能为空"
+            return false
+        }
+        do { try requireWritable() } catch { lastCommandErrorMessage = Self.message(for: error); return false }
+        guard !isPostingMessage else { return false }
+        guard let mission = state.missions.first(where: { candidate in candidate.id == missionID }) else {
+            lastCommandErrorMessage = "群不存在或快照尚未加载"
+            return false
+        }
+        isPostingMessage = true
+        defer { isPostingMessage = false }
+        let command = DeviceCommand(
+            msgID: newMessageID("cmd"), action: CommandAction.post,
+            expectedRev: mission.rev, missionID: missionID, text: trimmed
+        )
+        do {
+            let response = try await http.command(command)
+            guard let result = response.result?.decoded(PostMessageResult.self) else {
+                lastCommandErrorMessage = "post 回执无法解析"
+                return false
+            }
+            PigeonReducer.apply(postResult: result, to: &state)
+            lastSyncedAt = Date()
+            return true
+        } catch {
+            return handleCommandError(error)
+        }
+    }
+
+    @discardableResult
+    public func decide(
+        gateID: String, decision: GateDecision, replyText: String = "",
+        selectedOption: String? = nil
+    ) async -> Bool {
+        lastCommandErrorMessage = nil
+        do { try requireWritable() } catch { lastCommandErrorMessage = Self.message(for: error); return false }
+        guard !pendingDecisionGateIDs.contains(gateID) else { return false }
+        guard let gate = state.gates[gateID], gate.isPending else {
+            lastCommandErrorMessage = "该审批卡已结门或不存在"
+            return false
+        }
+        pendingDecisionGateIDs.insert(gateID)
+        defer { pendingDecisionGateIDs.remove(gateID) }
+        let command = DeviceCommand(
+            msgID: newMessageID("cmd"), action: CommandAction.decide, expectedRev: gate.rev,
+            missionID: gate.missionID.isEmpty ? nil : gate.missionID, gateID: gateID,
+            subject: gate.subject, decision: decision.rawValue, replyText: replyText,
+            selectedOption: selectedOption
+        )
+        do {
+            let response = try await http.command(command)
+            if let updated = response.result?.decoded(GateSnapshot.self) {
+                PigeonReducer.apply(gate: updated, to: &state)
+            }
+            lastSyncedAt = Date()
+            return true
+        } catch {
+            return handleCommandError(error)
+        }
+    }
+
+    @discardableResult
+    public func stop(reason: String = "client kill switch") async -> Bool {
+        lastCommandErrorMessage = nil
+        guard connectionState == .online else {
+            lastCommandErrorMessage = "离线时不能急停（不会缓存补发）"
+            return false
+        }
+        guard !isStopping else { return false }
+        isStopping = true
+        defer { isStopping = false }
+        do {
+            let response = try await http.stop(reason: reason, msgID: newMessageID("stop"))
+            PigeonReducer.apply(stop: response, to: &state)
+            lastSyncedAt = Date()
+            return true
+        } catch {
+            return handleCommandError(error)
+        }
+    }
+
+    @discardableResult
+    public func rearm() async -> Bool {
+        lastCommandErrorMessage = nil
+        do { try requireWritable() } catch { lastCommandErrorMessage = Self.message(for: error); return false }
+        guard let control = state.control else { return false }
+        guard control.stopped else { return true }
+        guard !isRearming else { return false }
+        isRearming = true
+        defer { isRearming = false }
+        let command = DeviceCommand(
+            msgID: newMessageID("cmd"), action: CommandAction.rearm,
+            expectedRev: control.rev, expectedEpoch: control.epoch
+        )
+        do {
+            let response = try await http.command(command)
+            if let updated = response.result?.decoded(ControlView.self) {
+                PigeonReducer.apply(control: updated, to: &state)
+            }
+            lastSyncedAt = Date()
+            return true
+        } catch {
+            return handleCommandError(error)
+        }
+    }
+
+    // MARK: Non-blocking reads
+
+    public func refreshQuotas() async {
+        guard connectionState != .unpaired, connectionState != .revoked else { return }
+        do {
+            let list = try await http.quotas()
+            quotas = list.quotas
+            quotaError = nil
+        } catch let error as PigeonClientError where error.isUnauthorized {
+            handleUnauthorized()
+        } catch {
+            quotaError = Self.message(for: error)
+        }
+    }
+
+    @discardableResult
+    public func loadArtifactPreview(artifactID: String, maxBytes: Int? = nil) async -> ArtifactPreview? {
+        lastArtifactError = nil
+        do {
+            let preview = try await http.artifactPreview(artifactID: artifactID, maxBytes: maxBytes)
+            artifactPreviews[artifactID] = preview
+            return preview
+        } catch let error as PigeonClientError where error.isUnauthorized {
+            handleUnauthorized()
+            return nil
+        } catch {
+            lastArtifactError = Self.message(for: error)
+            return nil
+        }
+    }
+
+    // MARK: Helpers
+
+    private func requireWritable() throws {
+        guard connectionState == .online else { throw PigeonClientError.offline }
+        guard let control = state.control, !control.stopped else {
+            throw PigeonClientError.commandFailed(
+                code: "STOPPED", message: "全局急停中，写操作已禁用", retryable: false
+            )
+        }
+    }
+
+    private func handleCommandError(_ error: Error) -> Bool {
+        if let clientError = error as? PigeonClientError, clientError.isUnauthorized {
+            handleUnauthorized()
+        } else {
+            lastCommandErrorMessage = Self.message(for: error)
+            if case PigeonClientError.offline = error { connectionState = .offline }
+        }
+        return false
+    }
+
+    private func newMessageID(_ prefix: String) -> String {
+        "\(prefix)_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+    }
+
+    private static func message(for error: Error) -> String {
+        if let clientError = error as? PigeonClientError {
+            return clientError.errorDescription ?? "请求失败"
+        }
+        return error.localizedDescription
+    }
+
+    public static func normalizeBaseURL(_ text: String) -> URL? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard var components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = components.host, !host.isEmpty else { return nil }
+        components.query = nil
+        components.fragment = nil
+        var path = components.path
+        while path.hasSuffix("/") { path.removeLast() }
+        components.path = path
+        return components.url
+    }
+}

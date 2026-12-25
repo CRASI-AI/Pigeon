@@ -1,0 +1,293 @@
+import Foundation
+
+/// Pure, UI-independent state produced by replaying snapshots, message history
+/// and the global event stream. The server remains the only source of truth:
+/// nothing in this state machine evaluates approvals or predicts command
+/// results.
+public struct PigeonState: Equatable, Sendable {
+    public var streamID: String = ""
+    public var highWater: Int64 = 0
+    /// Last global event sequence whose projection has been applied.
+    public var cursor: Int64 = 0
+    public var control: SnapshotControl?
+    public var missions: [MissionSnapshot] = []
+    public var sessions: [SessionSnapshot] = []
+    public var gates: [String: GateSnapshot] = [:]
+    public var messagesByMission: [String: [MessageView]] = [:]
+    /// Exact-seq dedup; late/out-of-order events are still applied at most once.
+    public var appliedSeqs: Set<Int64> = []
+
+    public init() {}
+
+    public var hasSnapshot: Bool { control != nil }
+}
+
+public struct PigeonReducerEffects: Equatable, Sendable {
+    /// The stream_id changed; the caller must drop all state and reload a full
+    /// snapshot (followed by history, then WS).
+    public var streamReset = false
+    /// Missions whose gate cards / report cards need a fresh history read.
+    public var refreshMissionIDs: Set<String> = []
+    /// Events changed snapshot-only projections (sessions etc.); refetch
+    /// GET /v0/snapshot without moving the event cursor.
+    public var snapshotRefresh = false
+
+    public init(streamReset: Bool = false, refreshMissionIDs: Set<String> = [], snapshotRefresh: Bool = false) {
+        self.streamReset = streamReset
+        self.refreshMissionIDs = refreshMissionIDs
+        self.snapshotRefresh = snapshotRefresh
+    }
+}
+
+public enum PigeonReducer {
+    // MARK: Snapshots and history
+
+    @discardableResult
+    public static func apply(snapshot: PigeonSnapshot, to state: inout PigeonState) -> PigeonReducerEffects {
+        var effects = PigeonReducerEffects()
+        if !state.streamID.isEmpty, state.streamID != snapshot.streamID {
+            state = PigeonState()
+            effects.streamReset = true
+        }
+        let freshStream = state.streamID.isEmpty
+        state.streamID = snapshot.streamID
+        state.highWater = snapshot.highWater
+        state.control = snapshot.control
+        state.missions = snapshot.missions
+        state.sessions = snapshot.sessions
+        for gate in snapshot.gates {
+            upsertGate(gate, into: &state)
+        }
+        if freshStream {
+            // Initial hydration starts its WS subscription exactly at the
+            // snapshot's high-water mark; message history itself never moves
+            // the event cursor.
+            state.cursor = snapshot.highWater
+        }
+        return effects
+    }
+
+    @discardableResult
+    public static func apply(messageList: MessageList, to state: inout PigeonState) -> PigeonReducerEffects {
+        var effects = PigeonReducerEffects()
+        if !state.streamID.isEmpty, state.streamID != messageList.streamID {
+            state = PigeonState()
+            effects.streamReset = true
+            return effects
+        }
+        if state.streamID.isEmpty { state.streamID = messageList.streamID }
+        state.highWater = max(state.highWater, messageList.highWater)
+
+        // Keep any already-known messages (union by id) while replacing bodies
+        // with the server's newest window, then order by (created_at, id).
+        var byID: [String: MessageView] = [:]
+        for message in state.messagesByMission[messageList.missionID] ?? [] {
+            byID[message.id] = message
+        }
+        for message in messageList.messages {
+            byID[message.id] = message
+        }
+        state.messagesByMission[messageList.missionID] = sorted(Array(byID.values))
+
+        // Gate cards carry a GateView body; once a gate has moved on (snapshot
+        // or later gate.changed), never let an older history body overwrite it.
+        for message in messageList.messages where message.kind == PigeonMessageKind.gateCard {
+            guard let body = message.body.objectValue else { continue }
+            var withMission = body
+            if withMission["mission_id"] == nil {
+                withMission["mission_id"] = .string(message.missionID)
+            }
+            if let gate = JSONValue.object(withMission).decoded(GateSnapshot.self) {
+                upsertGate(gate, into: &state)
+            }
+        }
+        return effects
+    }
+
+    // MARK: Event stream
+
+    @discardableResult
+    public static func apply(
+        events: [EventView], streamID: String, highWater: Int64, to state: inout PigeonState
+    ) -> PigeonReducerEffects {
+        var effects = PigeonReducerEffects()
+        if !state.streamID.isEmpty, state.streamID != streamID {
+            state = PigeonState()
+            effects.streamReset = true
+            return effects
+        }
+        if state.streamID.isEmpty { state.streamID = streamID }
+        state.highWater = max(state.highWater, highWater)
+
+        for event in events.sorted(by: { lhs, rhs in lhs.seq < rhs.seq }) {
+            if state.appliedSeqs.contains(event.seq) { continue }
+            state.appliedSeqs.insert(event.seq)
+            apply(event: event, to: &state, effects: &effects)
+            state.cursor = max(state.cursor, event.seq)
+        }
+        return effects
+    }
+
+    @discardableResult
+    public static func apply(frame: PigeonWSFrame, to state: inout PigeonState) -> PigeonReducerEffects {
+        switch frame {
+        case .hello(let hello):
+            if state.streamID.isEmpty {
+                state.streamID = hello.streamID
+                return PigeonReducerEffects()
+            }
+            if state.streamID != hello.streamID {
+                state = PigeonState()
+                return PigeonReducerEffects(streamReset: true)
+            }
+            state.highWater = max(state.highWater, hello.highWater)
+            return PigeonReducerEffects()
+        case .events(let events):
+            return apply(
+                events: events.events, streamID: events.streamID,
+                highWater: events.highWater, to: &state
+            )
+        case .heartbeat(let heartbeat):
+            if let streamID = heartbeat.streamID, !streamID.isEmpty,
+               !state.streamID.isEmpty, streamID != state.streamID {
+                state = PigeonState()
+                return PigeonReducerEffects(streamReset: true)
+            }
+            state.highWater = max(state.highWater, heartbeat.highWater)
+            return PigeonReducerEffects()
+        case .unknown:
+            return PigeonReducerEffects()
+        }
+    }
+
+    private static func apply(event: EventView, to state: inout PigeonState, effects: inout PigeonReducerEffects) {
+        switch event.kind {
+        case "message.appended":
+            if let projection = event.projection?.objectValue,
+               let messageValue = projection["message"],
+               let message = messageValue.decoded(MessageView.self) {
+                upsertMessage(message, into: &state)
+            } else if let missionID = event.missionID, !missionID.isEmpty {
+                // report.* payloads only carry message_id/kind in the event;
+                // the authoritative full card comes from the message endpoint.
+                effects.refreshMissionIDs.insert(missionID)
+            }
+        case "gate.created", "gate.attached", "gate.reused":
+            if let gate = gateFrom(projection: event.projection, missionID: event.missionID ?? "") {
+                upsertGate(gate, into: &state)
+                if !gate.missionID.isEmpty { effects.refreshMissionIDs.insert(gate.missionID) }
+            }
+            effects.snapshotRefresh = true
+        case "gate.changed", "gate.consumed", "gate.expired":
+            if let gate = gateFrom(projection: event.projection, missionID: event.missionID ?? "") {
+                upsertGate(gate, into: &state)
+            }
+            effects.snapshotRefresh = true
+        case "control.stopped", "control.rearmed":
+            applyControlProjection(event.projection?.objectValue, kind: event.kind, to: &state)
+            effects.snapshotRefresh = true
+        case "mission.created":
+            if let projection = event.projection?.objectValue, !event.entityRef.isEmpty,
+               !state.missions.contains(where: { mission in mission.id == event.entityRef }) {
+                state.missions.append(MissionSnapshot(
+                    id: event.entityRef,
+                    title: projection["title"]?.stringValue ?? "",
+                    workspaceKey: projection["workspace_key"]?.stringValue ?? "",
+                    templateRef: projection["template_ref"]?.stringValue ?? "",
+                    ledgerRev: 0, state: "active", rev: event.entityRev,
+                    createdAt: event.at, updatedAt: event.at
+                ))
+            }
+        case "session.attached", "run.created", "dispatch.recorded":
+            effects.snapshotRefresh = true
+        default:
+            break
+        }
+    }
+
+    private static func applyControlProjection(
+        _ projection: [String: JSONValue]?, kind: String, to state: inout PigeonState
+    ) {
+        guard let projection else { return }
+        let current = state.control ?? SnapshotControl(streamID: state.streamID, epoch: 0, stopped: false, rev: 0)
+        let epoch = projection["epoch"]?.int64Value ?? current.epoch
+        let rev = projection["rev"]?.int64Value ?? current.rev
+        let stopped = projection["stopped"]?.boolValue ?? (kind == "control.stopped")
+        state.control = SnapshotControl(streamID: current.streamID, epoch: epoch, stopped: stopped, rev: rev)
+    }
+
+    private static func gateFrom(projection: JSONValue?, missionID: String) -> GateSnapshot? {
+        guard let projection, var object = projection.objectValue else { return nil }
+        if object["mission_id"] == nil, !missionID.isEmpty {
+            object["mission_id"] = .string(missionID)
+        }
+        return JSONValue.object(object).decoded(GateSnapshot.self)?.withMissionID(missionID)
+    }
+
+    // MARK: Server receipts (authoritative results, not optimistic guesses)
+
+    public static func apply(createdMission mission: MissionSnapshot, to state: inout PigeonState) {
+        if let index = state.missions.firstIndex(where: { candidate in candidate.id == mission.id }) {
+            state.missions[index] = mission
+        } else {
+            state.missions.append(mission)
+        }
+    }
+
+    public static func apply(postResult result: PostMessageResult, to state: inout PigeonState) {
+        if let index = state.missions.firstIndex(where: { candidate in candidate.id == result.message.missionID }) {
+            let current = state.missions[index]
+            state.missions[index] = MissionSnapshot(
+                id: current.id, title: current.title, workspaceKey: current.workspaceKey,
+                templateRef: current.templateRef, ledgerRev: current.ledgerRev, state: current.state,
+                rev: result.rev, createdAt: current.createdAt, updatedAt: current.updatedAt
+            )
+        }
+        upsertMessage(result.message, into: &state)
+    }
+
+    public static func apply(gate: GateSnapshot, to state: inout PigeonState) {
+        var incoming = gate
+        if incoming.missionID.isEmpty, let existing = state.gates[incoming.gateID] {
+            incoming = incoming.withMissionID(existing.missionID)
+        }
+        upsertGate(incoming, into: &state)
+    }
+
+    public static func apply(control: ControlView, to state: inout PigeonState) {
+        state.control = SnapshotControl(
+            streamID: control.streamID, epoch: control.epoch, stopped: control.stopped, rev: control.rev
+        )
+    }
+
+    public static func apply(stop: StopResponse, to state: inout PigeonState) {
+        state.control = SnapshotControl(
+            streamID: stop.streamID, epoch: stop.epoch, stopped: stop.stopped, rev: stop.rev
+        )
+    }
+
+    // MARK: Upserts
+
+    private static func sorted(_ messages: [MessageView]) -> [MessageView] {
+        messages.sorted { lhs, rhs in
+            if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
+            return lhs.id < rhs.id
+        }
+    }
+
+    private static func upsertMessage(_ message: MessageView, into state: inout PigeonState) {
+        var list = state.messagesByMission[message.missionID] ?? []
+        if let index = list.firstIndex(where: { existing in existing.id == message.id }) {
+            list[index] = message
+        } else {
+            list.append(message)
+        }
+        state.messagesByMission[message.missionID] = sorted(list)
+    }
+
+    private static func upsertGate(_ gate: GateSnapshot, into state: inout PigeonState) {
+        if gate.missionID.isEmpty { return }
+        if let existing = state.gates[gate.gateID], existing.rev > gate.rev { return }
+        state.gates[gate.gateID] = gate
+    }
+}

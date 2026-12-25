@@ -15,6 +15,7 @@ import (
 	"pigeon/internal/core"
 	"pigeon/internal/protocol"
 	"pigeon/internal/quota"
+	"pigeon/internal/store"
 )
 
 func TestValidateBindAddrRules(t *testing.T) {
@@ -553,4 +554,167 @@ func TestCommandsHTTPAndQuotaNonBlocking(t *testing.T) {
 		}
 		return false
 	})
+}
+
+func TestMissionMessagesReadOnlyAuthPaginationAndNotFound(t *testing.T) {
+	e := newAPIEnv(t)
+	ctx := context.Background()
+	base := "/v0/missions/" + e.mission.ID + "/messages"
+
+	// The new read route is device-authenticated like every non-pairing /v0 route.
+	if status, _ := e.do("GET", base, "", nil); status != http.StatusUnauthorized {
+		t.Fatalf("mission messages without token status=%d, want 401", status)
+	}
+	if status, _ := e.do("GET", base, "not-a-real-token", nil); status != http.StatusUnauthorized {
+		t.Fatalf("mission messages with wrong token status=%d, want 401", status)
+	}
+
+	// Empty mission history: defaults to limit 100 and an explicit empty array.
+	status, body := e.do("GET", base, e.macToken, nil)
+	if status != http.StatusOK {
+		t.Fatalf("empty history status=%d body=%s", status, body)
+	}
+	var empty protocol.MessageList
+	if err := json.Unmarshal(body, &empty); err != nil {
+		t.Fatal(err)
+	}
+	if empty.V != protocol.Version || empty.MissionID != e.mission.ID || empty.StreamID == "" ||
+		empty.Limit != 100 || empty.HasMore || len(empty.Messages) != 0 {
+		t.Fatalf("empty message list = %+v", empty)
+	}
+	if !strings.Contains(string(body), `"messages":[]`) {
+		t.Fatalf("empty history must encode messages as an array, got %s", body)
+	}
+
+	// limit bounds: 1..500, and non-numeric input is a protocol error.
+	for _, q := range []string{"limit=0", "limit=501", "limit=-1", "limit=abc"} {
+		status, body := e.do("GET", base+"?"+q, e.macToken, nil)
+		if status != http.StatusBadRequest {
+			t.Fatalf("%s status=%d body=%s, want 400", q, status, body)
+		}
+		var er protocol.CommandResponse
+		if err := json.Unmarshal(body, &er); err != nil || er.Error == nil || er.Error.Code != protocol.CodeInvalidArgument {
+			t.Fatalf("%s error envelope = %s", q, body)
+		}
+	}
+
+	// Seed 105 human messages with deterministic timestamps; the read path must
+	// return the newest window in chronological order, and has_more must tell
+	// the client the window clipped. Writing through the DAO in one transaction
+	// keeps this read-only test fast and its ordering pinned.
+	seedBase := time.Now().Add(-2 * time.Hour).UnixMilli()
+	if err := e.st.Write(ctx, func(q *store.Queries) error {
+		for i := 0; i < 105; i++ {
+			body, _ := json.Marshal(map[string]string{"text": fmt.Sprintf("history %03d", i)})
+			if err := q.InsertMessage(ctx, store.Message{
+				ID: fmt.Sprintf("msg_wave3a_seed_%03d", i), MissionID: e.mission.ID,
+				AuthorID: "seed-author", Kind: "chat.human", BodyJSON: string(body),
+				CreatedAt: seedBase + int64(i)*1000,
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed messages: %v", err)
+	}
+	textOf := func(m protocol.MessageView) string {
+		var b struct {
+			Text string `json:"text"`
+		}
+		if err := json.Unmarshal(m.Body, &b); err != nil {
+			t.Fatalf("decode message body %s: %v", m.Body, err)
+		}
+		return b.Text
+	}
+
+	status, body = e.do("GET", base, e.macToken, nil)
+	if status != http.StatusOK {
+		t.Fatalf("default history status=%d body=%s", status, body)
+	}
+	var page protocol.MessageList
+	if err := json.Unmarshal(body, &page); err != nil {
+		t.Fatal(err)
+	}
+	if page.Limit != 100 || len(page.Messages) != 100 || !page.HasMore {
+		t.Fatalf("default page envelope = limit %d messages %d has_more %v", page.Limit, len(page.Messages), page.HasMore)
+	}
+	if textOf(page.Messages[0]) != "history 005" || textOf(page.Messages[99]) != "history 104" {
+		t.Fatalf("default page boundaries = %q .. %q", textOf(page.Messages[0]), textOf(page.Messages[99]))
+	}
+	for i := 1; i < len(page.Messages); i++ {
+		if page.Messages[i-1].CreatedAt > page.Messages[i].CreatedAt ||
+			(page.Messages[i-1].CreatedAt == page.Messages[i].CreatedAt && page.Messages[i-1].ID > page.Messages[i].ID) {
+			t.Fatalf("messages are not chronologically ordered at %d", i)
+		}
+	}
+
+	status, body = e.do("GET", base+"?limit=3", e.macToken, nil)
+	if status != http.StatusOK {
+		t.Fatalf("limit=3 status=%d body=%s", status, body)
+	}
+	var tail protocol.MessageList
+	if err := json.Unmarshal(body, &tail); err != nil {
+		t.Fatal(err)
+	}
+	if tail.Limit != 3 || len(tail.Messages) != 3 || !tail.HasMore ||
+		textOf(tail.Messages[0]) != "history 102" || textOf(tail.Messages[2]) != "history 104" {
+		t.Fatalf("limit=3 page = %+v", tail)
+	}
+
+	status, body = e.do("GET", base+"?limit=500", e.macToken, nil)
+	if status != http.StatusOK {
+		t.Fatalf("limit=500 status=%d body=%s", status, body)
+	}
+	var full protocol.MessageList
+	if err := json.Unmarshal(body, &full); err != nil {
+		t.Fatal(err)
+	}
+	if full.Limit != 500 || len(full.Messages) != 105 || full.HasMore {
+		t.Fatalf("limit=500 envelope = limit %d messages %d has_more %v", full.Limit, len(full.Messages), full.HasMore)
+	}
+	if full.StreamID != empty.StreamID {
+		t.Fatalf("stream id changed across reads: %q -> %q", empty.StreamID, full.StreamID)
+	}
+
+	// The read path never emits a host staging path from an artifact report body.
+	artifactID, _ := e.reportArtifact("mission-messages-redaction.md", []byte("bounded preview text\n"), "text/markdown")
+	status, body = e.do("GET", base+"?limit=1", e.macToken, nil)
+	if status != http.StatusOK {
+		t.Fatalf("artifact message status=%d body=%s", status, body)
+	}
+	if strings.Contains(string(body), "staged_path") || strings.Contains(string(body), e.st.Path()) {
+		t.Fatalf("message history leaked a host staging path: %s", body)
+	}
+	var newest protocol.MessageList
+	if err := json.Unmarshal(body, &newest); err != nil {
+		t.Fatal(err)
+	}
+	if len(newest.Messages) != 1 || newest.Messages[0].Kind != "report.artifact" ||
+		newest.Messages[0].EntityRef != artifactID {
+		t.Fatalf("newest artifact message = %+v", newest.Messages)
+	}
+
+	// Reading is read-only: it does not append events or change high water.
+	before := e.snapshot(e.macToken).HighWater
+	if status, _ := e.do("GET", base+"?limit=10", e.macToken, nil); status != http.StatusOK {
+		t.Fatalf("read-only check status=%d", status)
+	}
+	if after := e.snapshot(e.macToken).HighWater; after != before {
+		t.Fatalf("message reads changed high water: %d -> %d", before, after)
+	}
+
+	// Unknown mission is 404 with a structured protocol error.
+	missing := "/v0/missions/mis_does_not_exist/messages"
+	status, body = e.do("GET", missing, e.macToken, nil)
+	if status != http.StatusNotFound {
+		t.Fatalf("missing mission status=%d body=%s, want 404", status, body)
+	}
+	var nf protocol.CommandResponse
+	if err := json.Unmarshal(body, &nf); err != nil || nf.Error == nil || nf.Error.Code != protocol.CodeNotFound {
+		t.Fatalf("missing mission error envelope = %s", body)
+	}
+	if status, _ := e.do("POST", base, e.macToken, `{}`); status != http.StatusMethodNotAllowed {
+		t.Fatalf("POST message history status=%d, want 405 (read-only route)", status)
+	}
 }

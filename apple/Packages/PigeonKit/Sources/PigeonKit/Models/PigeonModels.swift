@@ -1,0 +1,527 @@
+import Foundation
+
+// MARK: - Frozen sync protocol models (internal/protocol/sync.go, internal/api/ws.go)
+
+public struct PigeonSnapshot: Codable, Equatable, Sendable {
+    public let v: String
+    public let streamID: String
+    public let highWater: Int64
+    public let generatedAt: String
+    public let control: SnapshotControl
+    public let missions: [MissionSnapshot]
+    public let sessions: [SessionSnapshot]
+    public let gates: [GateSnapshot]
+
+    enum CodingKeys: String, CodingKey {
+        case v
+        case streamID = "stream_id"
+        case highWater = "high_water"
+        case generatedAt = "generated_at"
+        case control, missions, sessions, gates
+    }
+}
+
+public struct SnapshotControl: Codable, Equatable, Sendable {
+    public let streamID: String
+    public let epoch: Int64
+    public let stopped: Bool
+    public let rev: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case streamID = "stream_id"
+        case epoch, stopped, rev
+    }
+}
+
+public struct MissionSnapshot: Codable, Equatable, Sendable, Identifiable {
+    public let id: String
+    public let title: String
+    public let workspaceKey: String
+    public let templateRef: String
+    public let ledgerRev: Int64
+    public let state: String
+    public let rev: Int64
+    public let createdAt: String
+    public let updatedAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, title
+        case workspaceKey = "workspace_key"
+        case templateRef = "template_ref"
+        case ledgerRev = "ledger_rev"
+        case state, rev
+        case createdAt = "created_at"
+        case updatedAt = "updated_at"
+    }
+}
+
+public struct SessionSnapshot: Codable, Equatable, Sendable, Identifiable {
+    public let id: String
+    public let missionID: String
+    public let slot: String
+    public let generation: Int64
+    public let active: Bool
+    public let actorID: String
+    public let state: String
+    public let runID: String?
+    public let activeTurnID: String?
+    public let rev: Int64
+    public let updatedAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case missionID = "mission_id"
+        case slot, generation, active
+        case actorID = "actor_id"
+        case state
+        case runID = "run_id"
+        case activeTurnID = "active_turn_id"
+        case rev
+        case updatedAt = "updated_at"
+    }
+}
+
+public struct GateSnapshot: Codable, Equatable, Sendable, Identifiable {
+    public let gateID: String
+    public var missionID: String
+    public let runID: String?
+    public let kind: String
+    public let state: String
+    public let rev: Int64
+    public let blocked: Bool
+    public let subject: String
+    public let expiresAt: String?
+    public let question: String?
+    public let options: [String]?
+    public let proposalRef: String?
+    public let reason: String?
+    public let decision: String?
+    public let replyText: String
+    public let selectedOption: String
+    public let deciderID: String?
+    public let decidedAt: String?
+
+    public var id: String { gateID }
+
+    enum CodingKeys: String, CodingKey {
+        case gateID = "gate_id"
+        case missionID = "mission_id"
+        case runID = "run_id"
+        case kind, state, rev, blocked, subject
+        case expiresAt = "expires_at"
+        case question, options
+        case proposalRef = "proposal_ref"
+        case reason, decision
+        case replyText = "reply_text"
+        case selectedOption = "selected_option"
+        case deciderID = "decider_id"
+        case decidedAt = "decided_at"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        gateID = try c.decode(String.self, forKey: .gateID)
+        // GateView projections (gate.card bodies) omit mission_id; the
+        // snapshot response includes it. Callers that know the event/message
+        // mission attach it in the reducer.
+        missionID = try c.decodeIfPresent(String.self, forKey: .missionID) ?? ""
+        runID = try c.decodeIfPresent(String.self, forKey: .runID)
+        kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? ""
+        state = try c.decodeIfPresent(String.self, forKey: .state) ?? ""
+        rev = try c.decodeIfPresent(Int64.self, forKey: .rev) ?? 0
+        blocked = try c.decodeIfPresent(Bool.self, forKey: .blocked) ?? false
+        subject = try c.decodeIfPresent(String.self, forKey: .subject) ?? ""
+        expiresAt = try c.decodeIfPresent(String.self, forKey: .expiresAt)
+        question = try c.decodeIfPresent(String.self, forKey: .question)
+        options = try c.decodeIfPresent([String].self, forKey: .options)
+        proposalRef = try c.decodeIfPresent(String.self, forKey: .proposalRef)
+        reason = try c.decodeIfPresent(String.self, forKey: .reason)
+        decision = try c.decodeIfPresent(String.self, forKey: .decision)
+        replyText = try c.decodeIfPresent(String.self, forKey: .replyText) ?? ""
+        selectedOption = try c.decodeIfPresent(String.self, forKey: .selectedOption) ?? ""
+        deciderID = try c.decodeIfPresent(String.self, forKey: .deciderID)
+        decidedAt = try c.decodeIfPresent(String.self, forKey: .decidedAt)
+    }
+}
+
+public struct EventView: Codable, Equatable, Sendable {
+    public let seq: Int64
+    public let missionID: String?
+    public let kind: String
+    public let entityRef: String
+    public let entityRev: Int64
+    public let opID: String?
+    public let projection: JSONValue?
+    public let at: String
+
+    enum CodingKeys: String, CodingKey {
+        case seq
+        case missionID = "mission_id"
+        case kind
+        case entityRef = "entity_ref"
+        case entityRev = "entity_rev"
+        case opID = "op_id"
+        case projection, at
+    }
+}
+
+public struct EventsBatch: Codable, Equatable, Sendable {
+    public let v: String
+    public let streamID: String
+    public let after: Int64
+    public let highWater: Int64
+    public let hasMore: Bool
+    public let events: [EventView]
+
+    enum CodingKeys: String, CodingKey {
+        case v
+        case streamID = "stream_id"
+        case after
+        case highWater = "high_water"
+        case hasMore = "has_more"
+        case events
+    }
+}
+
+public struct ArtifactPreview: Codable, Equatable, Sendable {
+    public let v: String
+    public let artifactID: String
+    public let missionID: String
+    public let mediaType: String
+    public let digest: String
+    public let bytes: Int64
+    public let preview: String
+    public let previewBytes: Int
+    public let previewSHA256: String
+    public let truncated: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case v
+        case artifactID = "artifact_id"
+        case missionID = "mission_id"
+        case mediaType = "media_type"
+        case digest = "sha256"
+        case bytes, preview
+        case previewBytes = "preview_bytes"
+        case previewSHA256 = "preview_sha256"
+        case truncated
+    }
+}
+
+public struct MessageView: Codable, Equatable, Sendable, Identifiable {
+    public let id: String
+    public let missionID: String
+    public let runID: String?
+    public let sessionID: String?
+    public let turnID: String?
+    public let authorID: String
+    public let kind: String
+    public let body: JSONValue
+    public let entityRef: String?
+    public let replyTo: String?
+    public let opID: String?
+    public let createdAt: String
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case missionID = "mission_id"
+        case runID = "run_id"
+        case sessionID = "session_id"
+        case turnID = "turn_id"
+        case authorID = "author_id"
+        case kind, body
+        case entityRef = "entity_ref"
+        case replyTo = "reply_to"
+        case opID = "op_id"
+        case createdAt = "created_at"
+    }
+}
+
+public struct MessageList: Codable, Equatable, Sendable {
+    public let v: String
+    public let streamID: String
+    public let missionID: String
+    public let limit: Int
+    public let highWater: Int64
+    public let hasMore: Bool
+    public let messages: [MessageView]
+
+    enum CodingKeys: String, CodingKey {
+        case v
+        case streamID = "stream_id"
+        case missionID = "mission_id"
+        case limit
+        case highWater = "high_water"
+        case hasMore = "has_more"
+        case messages
+    }
+}
+
+public struct DeviceView: Codable, Equatable, Sendable, Identifiable {
+    public let id: String
+    public let name: String
+    public let platform: String
+    public let apnsToken: String?
+    public let revokedAt: String?
+    public let lastSeenAt: String?
+    public let active: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, platform
+        case apnsToken = "apns_token"
+        case revokedAt = "revoked_at"
+        case lastSeenAt = "last_seen_at"
+        case active
+    }
+}
+
+public struct PairingInfo: Codable, Equatable, Sendable {
+    public let code: String
+    public let expiresAt: String
+    public let ttlSeconds: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case code
+        case expiresAt = "expires_at"
+        case ttlSeconds = "ttl_seconds"
+    }
+}
+
+public struct PairCompleteRequest: Codable, Equatable, Sendable {
+    public let code: String
+    public let name: String
+    public let platform: String
+}
+
+public struct PairCompleteResponse: Codable, Equatable, Sendable {
+    public let v: String
+    public let device: DeviceView
+    public let token: String
+}
+
+public struct DeviceCommand: Codable, Equatable, Sendable {
+    public var v: String?
+    public var msgID: String
+    public var action: String
+    public var expectedRev: Int64
+    public var missionID: String?
+    public var title: String?
+    public var workspaceKey: String?
+    public var templateRef: String?
+    public var text: String?
+    public var gateID: String?
+    public var subject: String?
+    public var decision: String?
+    public var replyText: String?
+    public var selectedOption: String?
+    public var slot: String?
+    public var objectiveRef: String?
+    public var expectedEpoch: Int64?
+
+    public init(
+        v: String? = "0.1", msgID: String, action: String, expectedRev: Int64,
+        missionID: String? = nil, title: String? = nil, workspaceKey: String? = nil,
+        templateRef: String? = nil, text: String? = nil, gateID: String? = nil,
+        subject: String? = nil, decision: String? = nil, replyText: String? = nil,
+        selectedOption: String? = nil, slot: String? = nil,
+        objectiveRef: String? = nil, expectedEpoch: Int64? = nil
+    ) {
+        self.v = v
+        self.msgID = msgID
+        self.action = action
+        self.expectedRev = expectedRev
+        self.missionID = missionID
+        self.title = title
+        self.workspaceKey = workspaceKey
+        self.templateRef = templateRef
+        self.text = text
+        self.gateID = gateID
+        self.subject = subject
+        self.decision = decision
+        self.replyText = replyText
+        self.selectedOption = selectedOption
+        self.slot = slot
+        self.objectiveRef = objectiveRef
+        self.expectedEpoch = expectedEpoch
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case v, msgID = "msg_id", action
+        case expectedRev = "expected_rev"
+        case missionID = "mission_id"
+        case title
+        case workspaceKey = "workspace_key"
+        case templateRef = "template_ref"
+        case text
+        case gateID = "gate_id"
+        case subject, decision
+        case replyText = "reply_text"
+        case selectedOption = "selected_option"
+        case slot
+        case objectiveRef = "objective_ref"
+        case expectedEpoch = "expected_epoch"
+    }
+}
+
+public enum CommandAction {
+    public static let createMission = "create_mission"
+    public static let post = "post"
+    public static let dispatch = "dispatch"
+    public static let decide = "decide"
+    public static let rearm = "rearm"
+}
+
+public struct CommandResponse: Codable, Equatable, Sendable {
+    public let v: String?
+    public let msgID: String?
+    public let status: String
+    public let result: JSONValue?
+    public let error: PigeonError?
+    public let eventSeq: Int64?
+    public let replay: Bool?
+
+    enum CodingKeys: String, CodingKey {
+        case v
+        case msgID = "msg_id"
+        case status, result, error
+        case eventSeq = "event_seq"
+        case replay
+    }
+}
+
+public struct StopResponse: Codable, Equatable, Sendable {
+    public let v: String
+    public let status: String
+    public let streamID: String
+    public let epoch: Int64
+    public let stopped: Bool
+    public let rev: Int64
+    public let eventSeq: Int64?
+
+    enum CodingKeys: String, CodingKey {
+        case v, status
+        case streamID = "stream_id"
+        case epoch, stopped, rev
+        case eventSeq = "event_seq"
+    }
+}
+
+public struct QuotaWindow: Codable, Equatable, Sendable {
+    public let name: String
+    public let id: String?
+    public let group: String?
+    public let remainingPercent: Double
+    public let resetsAt: String?
+
+    enum CodingKeys: String, CodingKey {
+        case name, id, group
+        case remainingPercent = "remaining_percent"
+        case resetsAt = "resets_at"
+    }
+}
+
+public struct QuotaSnapshot: Codable, Equatable, Sendable {
+    public let slot: String
+    public let provider: String
+    public let status: String
+    public let windows: [QuotaWindow]
+    public let balance: Double?
+    public let sampledAt: String?
+    public let expiresAt: String?
+    public let source: String
+    public let note: String?
+
+    enum CodingKeys: String, CodingKey {
+        case slot, provider, status, windows, balance
+        case sampledAt = "sampled_at"
+        case expiresAt = "expires_at"
+        case source, note
+    }
+}
+
+public struct QuotaList: Codable, Equatable, Sendable {
+    public let v: String
+    public let generatedAt: String
+    public let quotas: [QuotaSnapshot]
+
+    enum CodingKeys: String, CodingKey {
+        case v
+        case generatedAt = "generated_at"
+        case quotas
+    }
+}
+
+// MARK: - Errors and frozen common card
+
+public struct PigeonError: Codable, Equatable, Sendable, Error, LocalizedError {
+    public let code: String
+    public let message: String
+    public let retryable: Bool
+
+    public var errorDescription: String? { "\(code): \(message)" }
+}
+
+public struct CardField: Codable, Equatable, Sendable {
+    public let label: String
+    public let value: String
+}
+
+public struct CardAction: Codable, Equatable, Sendable {
+    public let kind: String
+    public let label: String
+}
+
+public struct PigeonCard: Codable, Equatable, Sendable {
+    public let kind: String
+    public let title: String
+    public let fields: [CardField]
+    public let artifactRefs: [String]
+    public let actions: [CardAction]
+    public let entityRef: String
+    public let rev: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case kind, title, fields
+        case artifactRefs = "artifact_refs"
+        case actions
+        case entityRef = "entity_ref"
+        case rev
+    }
+}
+
+
+public struct ControlView: Codable, Equatable, Sendable {
+    public let streamID: String
+    public let epoch: Int64
+    public let stopped: Bool
+    public let rev: Int64
+    public let eventSeq: Int64?
+
+    enum CodingKeys: String, CodingKey {
+        case streamID = "stream_id"
+        case epoch, stopped, rev
+        case eventSeq = "event_seq"
+    }
+}
+
+public struct PostMessageResult: Codable, Equatable, Sendable {
+    public let message: MessageView
+    public let rev: Int64
+    public let eventSeq: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case message, rev
+        case eventSeq = "event_seq"
+    }
+}
+
+public extension GateSnapshot {
+    /// GateView projections omit mission_id; attach the mission known from the
+    /// event/message envelope.
+    func withMissionID(_ missionID: String) -> GateSnapshot {
+        guard self.missionID.isEmpty, !missionID.isEmpty else { return self }
+        var copy = self
+        copy.missionID = missionID
+        return copy
+    }
+}

@@ -276,6 +276,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /v0/snapshot", s.authed(s.handleSnapshot))
 	mux.HandleFunc("GET /v0/events", s.authed(s.handleEvents))
 	mux.HandleFunc("GET /v0/events/ws", s.authed(s.handleWS))
+	mux.HandleFunc("GET /v0/missions/{id}/messages", s.authed(s.handleMissionMessages))
 	mux.HandleFunc("GET /v0/artifacts/{id}", s.authed(s.handleArtifact))
 	mux.HandleFunc("GET /v0/quotas", s.authed(s.handleQuotas))
 	mux.HandleFunc("POST /v0/commands", s.authed(s.handleCommands))
@@ -404,6 +405,24 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request, _ protocol
 		return
 	}
 	writeJSON(w, http.StatusOK, batch)
+}
+
+func (s *Server) handleMissionMessages(w http.ResponseWriter, r *http.Request, _ protocol.DeviceView) {
+	limit := 100
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > 500 {
+			writeProtocolError(w, protocol.E(protocol.CodeInvalidArgument, "limit must be between 1 and 500"))
+			return
+		}
+		limit = n
+	}
+	list, err := s.hub.ListMissionMessages(r.Context(), r.PathValue("id"), limit)
+	if err != nil {
+		writeProtocolError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
 }
 
 func (s *Server) handleArtifact(w http.ResponseWriter, r *http.Request, _ protocol.DeviceView) {
