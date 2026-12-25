@@ -1,0 +1,248 @@
+package protocol
+
+import "encoding/json"
+
+// Snapshot is the single-read-transaction view consumed by both SwiftUI
+// clients. It intentionally carries only control-plane identity: no bearer
+// tokens, token hashes, host paths or quota balances.
+type Snapshot struct {
+	V           string            `json:"v"`
+	StreamID    string            `json:"stream_id"`
+	HighWater   int64             `json:"high_water"`
+	GeneratedAt string            `json:"generated_at"`
+	Control     SnapshotControl   `json:"control"`
+	Missions    []MissionSnapshot `json:"missions"`
+	Sessions    []SessionSnapshot `json:"sessions"`
+	Gates       []GateSnapshot    `json:"gates"`
+}
+
+type SnapshotControl struct {
+	StreamID string `json:"stream_id"`
+	Epoch    int64  `json:"epoch"`
+	Stopped  bool   `json:"stopped"`
+	Rev      int64  `json:"rev"`
+}
+
+type MissionSnapshot struct {
+	ID           string `json:"id"`
+	Title        string `json:"title"`
+	WorkspaceKey string `json:"workspace_key"`
+	TemplateRef  string `json:"template_ref"`
+	LedgerRev    int64  `json:"ledger_rev"`
+	State        string `json:"state"`
+	Rev          int64  `json:"rev"`
+	CreatedAt    string `json:"created_at"`
+	UpdatedAt    string `json:"updated_at"`
+}
+
+type SessionSnapshot struct {
+	ID           string `json:"id"`
+	MissionID    string `json:"mission_id"`
+	Slot         string `json:"slot"`
+	Generation   int64  `json:"generation"`
+	Active       bool   `json:"active"`
+	ActorID      string `json:"actor_id"`
+	State        string `json:"state"`
+	RunID        string `json:"run_id,omitempty"`
+	ActiveTurnID string `json:"active_turn_id,omitempty"`
+	Rev          int64  `json:"rev"`
+	UpdatedAt    string `json:"updated_at"`
+}
+
+// GateSnapshot mirrors the core GateView card state plus its mission binding.
+type GateSnapshot struct {
+	GateID         string   `json:"gate_id"`
+	MissionID      string   `json:"mission_id"`
+	RunID          string   `json:"run_id,omitempty"`
+	Kind           string   `json:"kind"`
+	State          string   `json:"state"`
+	Rev            int64    `json:"rev"`
+	Blocked        bool     `json:"blocked"`
+	Subject        string   `json:"subject"`
+	ExpiresAt      string   `json:"expires_at,omitempty"`
+	Question       string   `json:"question,omitempty"`
+	Options        []string `json:"options,omitempty"`
+	ProposalRef    string   `json:"proposal_ref,omitempty"`
+	Reason         string   `json:"reason,omitempty"`
+	Decision       string   `json:"decision,omitempty"`
+	ReplyText      string   `json:"reply_text"`
+	SelectedOption string   `json:"selected_option"`
+	DeciderID      string   `json:"decider_id,omitempty"`
+	DecidedAt      string   `json:"decided_at,omitempty"`
+}
+
+// EventView is one row of the global, monotonically sequenced event log.
+type EventView struct {
+	Seq        int64           `json:"seq"`
+	MissionID  string          `json:"mission_id,omitempty"`
+	Kind       string          `json:"kind"`
+	EntityRef  string          `json:"entity_ref"`
+	EntityRev  int64           `json:"entity_rev"`
+	OpID       string          `json:"op_id,omitempty"`
+	Projection json.RawMessage `json:"projection,omitempty"`
+	At         string          `json:"at"`
+}
+
+type EventsBatch struct {
+	V         string      `json:"v"`
+	StreamID  string      `json:"stream_id"`
+	After     int64       `json:"after"`
+	HighWater int64       `json:"high_water"`
+	HasMore   bool        `json:"has_more"`
+	Events    []EventView `json:"events"`
+}
+
+// ArtifactPreview is a bounded, read-only text view of an immutable object.
+type ArtifactPreview struct {
+	V             string `json:"v"`
+	ArtifactID    string `json:"artifact_id"`
+	MissionID     string `json:"mission_id"`
+	MediaType     string `json:"media_type"`
+	Digest        string `json:"sha256"`
+	Bytes         int64  `json:"bytes"`
+	Preview       string `json:"preview"`
+	PreviewBytes  int    `json:"preview_bytes"`
+	PreviewSHA256 string `json:"preview_sha256"`
+	Truncated     bool   `json:"truncated"`
+}
+
+// MessageView is the client-safe projection of a chat message.
+type MessageView struct {
+	ID        string          `json:"id"`
+	MissionID string          `json:"mission_id"`
+	RunID     string          `json:"run_id,omitempty"`
+	SessionID string          `json:"session_id,omitempty"`
+	TurnID    string          `json:"turn_id,omitempty"`
+	AuthorID  string          `json:"author_id"`
+	Kind      string          `json:"kind"`
+	Body      json.RawMessage `json:"body"`
+	EntityRef string          `json:"entity_ref,omitempty"`
+	ReplyTo   string          `json:"reply_to,omitempty"`
+	OpID      string          `json:"op_id,omitempty"`
+	CreatedAt string          `json:"created_at"`
+}
+
+// DeviceView never contains the bearer token or its digest.
+type DeviceView struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	Platform   string `json:"platform"`
+	APNSToken  string `json:"apns_token,omitempty"`
+	RevokedAt  string `json:"revoked_at,omitempty"`
+	LastSeenAt string `json:"last_seen_at,omitempty"`
+	Active     bool   `json:"active"`
+}
+
+// Pairing is returned once by the local admin command. Only its SHA-256
+// digest is persisted; the plaintext code is never logged.
+type Pairing struct {
+	Code       string `json:"code"`
+	ExpiresAt  string `json:"expires_at"`
+	TTLSeconds int64  `json:"ttl_seconds"`
+}
+
+type PairCompleteRequest struct {
+	Code     string `json:"code"`
+	Name     string `json:"name"`
+	Platform string `json:"platform"`
+}
+
+type PairCompleteResponse struct {
+	V      string     `json:"v"`
+	Device DeviceView `json:"device"`
+	Token  string     `json:"token"`
+}
+
+// DeviceCommand is the single mutation envelope of POST /v0/commands. Every
+// action carries msg_id (idempotency) and expected_rev (optimistic concurrency).
+// expected_rev means: create_mission -> 0; post/dispatch -> missions.rev;
+// decide -> gates.rev; rearm -> control.rev (with expected_epoch).
+type DeviceCommand struct {
+	V              string `json:"v,omitempty"`
+	MsgID          string `json:"msg_id"`
+	Action         string `json:"action"`
+	ExpectedRev    int64  `json:"expected_rev"`
+	MissionID      string `json:"mission_id,omitempty"`
+	Title          string `json:"title,omitempty"`
+	WorkspaceKey   string `json:"workspace_key,omitempty"`
+	TemplateRef    string `json:"template_ref,omitempty"`
+	Text           string `json:"text,omitempty"`
+	GateID         string `json:"gate_id,omitempty"`
+	Subject        string `json:"subject,omitempty"`
+	Decision       string `json:"decision,omitempty"`
+	ReplyText      string `json:"reply_text,omitempty"`
+	SelectedOption string `json:"selected_option,omitempty"`
+	Slot           string `json:"slot,omitempty"`
+	ObjectiveRef   string `json:"objective_ref,omitempty"`
+	ExpectedEpoch  int64  `json:"expected_epoch,omitempty"`
+}
+
+const (
+	CommandCreateMission = "create_mission"
+	CommandPost          = "post"
+	CommandDispatch      = "dispatch"
+	CommandDecide        = "decide"
+	CommandRearm         = "rearm"
+)
+
+var CommandActions = []string{
+	CommandCreateMission, CommandPost, CommandDispatch, CommandDecide, CommandRearm,
+}
+
+func ValidCommandAction(action string) bool {
+	for _, a := range CommandActions {
+		if a == action {
+			return true
+		}
+	}
+	return false
+}
+
+// CommandResponse is the uniform device-command receipt.
+type CommandResponse struct {
+	V        string          `json:"v"`
+	MsgID    string          `json:"msg_id,omitempty"`
+	Status   string          `json:"status"`
+	Result   json.RawMessage `json:"result,omitempty"`
+	Error    *Error          `json:"error,omitempty"`
+	EventSeq int64           `json:"event_seq,omitempty"`
+	Replay   bool            `json:"replay,omitempty"`
+}
+
+// QuotaWindow is one subscription window. RemainingPercent is always a
+// remaining fraction (not a currency balance) so clients cannot confuse the
+// two concepts.
+type QuotaWindow struct {
+	Name             string  `json:"name"`
+	ID               string  `json:"id,omitempty"`
+	Group            string  `json:"group,omitempty"`
+	RemainingPercent float64 `json:"remaining_percent"`
+	ResetsAt         string  `json:"resets_at,omitempty"`
+}
+
+// QuotaSnapshot is the unified read-only quota shape shared by every native
+// Provider. status is one of ok, stale, unavailable or unconfigured.
+type QuotaSnapshot struct {
+	Slot      string        `json:"slot"`
+	Provider  string        `json:"provider"`
+	Status    string        `json:"status"`
+	Windows   []QuotaWindow `json:"windows"`
+	Balance   *float64      `json:"balance,omitempty"`
+	SampledAt string        `json:"sampled_at,omitempty"`
+	ExpiresAt string        `json:"expires_at,omitempty"`
+	Source    string        `json:"source"`
+	Note      string        `json:"note,omitempty"`
+}
+
+type QuotaList struct {
+	V           string          `json:"v"`
+	GeneratedAt string          `json:"generated_at"`
+	Quotas      []QuotaSnapshot `json:"quotas"`
+}
+
+const (
+	QuotaStatusOK           = "ok"
+	QuotaStatusStale        = "stale"
+	QuotaStatusUnavailable  = "unavailable"
+	QuotaStatusUnconfigured = "unconfigured"
+)

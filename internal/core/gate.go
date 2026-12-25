@@ -31,11 +31,11 @@ func decideRequestHash(in DecideInput) (string, *protocol.Error) {
 	})
 }
 
-func decideReplay(ctx context.Context, q *store.Queries, msgID, requestHash string) (GateView, bool, *protocol.Error) {
+func decideReplay(ctx context.Context, q *store.Queries, principalID, msgID, requestHash string) (GateView, bool, *protocol.Error) {
 	if msgID == "" {
 		return GateView{}, false, nil
 	}
-	op, err := q.GetOperationByMsg(ctx, localAdminPrincipal, msgID)
+	op, err := q.GetOperationByMsg(ctx, principalID, msgID)
 	if errors.Is(err, store.ErrNotFound) {
 		return GateView{}, false, nil
 	}
@@ -62,6 +62,13 @@ type ConsumeGateInput struct {
 // subject are checked before a conditional SaveGate in one immediate
 // transaction; the single SQLite connection serializes two racing deciders.
 func (h *Hub) Decide(ctx context.Context, in DecideInput) (GateView, error) {
+	return h.decideAs(ctx, in, localAdminPrincipal)
+}
+
+// decideAs applies a decision under an explicit idempotency principal. The
+// local admin path and paired-device command path share the same state machine
+// but keep separate (principal_id, msg_id) namespaces.
+func (h *Hub) decideAs(ctx context.Context, in DecideInput, principalID string) (GateView, error) {
 	if in.GateID == "" || in.ExpectedRev < 1 {
 		return GateView{}, protocol.E(protocol.CodeInvalidArgument, "gate_id and expected_rev are required")
 	}
@@ -93,7 +100,7 @@ func (h *Hub) Decide(ctx context.Context, in DecideInput) (GateView, error) {
 		var found bool
 		if err := h.st.Read(ctx, func(q *store.Queries) error {
 			var pe *protocol.Error
-			cached, found, pe = decideReplay(ctx, q, in.MsgID, reqHash)
+			cached, found, pe = decideReplay(ctx, q, principalID, in.MsgID, reqHash)
 			if pe != nil {
 				return pe
 			}
@@ -111,7 +118,7 @@ func (h *Hub) Decide(ctx context.Context, in DecideInput) (GateView, error) {
 	var out GateView
 	err := h.st.Write(ctx, func(q *store.Queries) error {
 		if in.MsgID != "" {
-			cached, found, pe := decideReplay(ctx, q, in.MsgID, reqHash)
+			cached, found, pe := decideReplay(ctx, q, principalID, in.MsgID, reqHash)
 			if pe != nil {
 				return pe
 			}
@@ -219,7 +226,7 @@ func (h *Hub) Decide(ctx context.Context, in DecideInput) (GateView, error) {
 				"selected_option": in.SelectedOption, "decider_id": in.DeciderID,
 			}))
 			if err := q.InsertOperation(ctx, store.Operation{
-				ID: opID, PrincipalID: localAdminPrincipal, MsgID: in.MsgID,
+				ID: opID, PrincipalID: principalID, MsgID: in.MsgID,
 				RequestHash: reqHash, Kind: "decide", RunID: g.RunID, SessionID: g.OwnerSession,
 				TurnID: g.TurnID, Depth: 0, Epoch: ctrl.Epoch, PayloadJSON: payload,
 				ResultJSON: string(resJSON), State: "completed", Rev: 1, CreatedAt: now, UpdatedAt: now,

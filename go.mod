@@ -3,6 +3,7 @@ module pigeon
 go 1.27.5
 
 require (
+	github.com/coder/websocket v1.8.17
 	github.com/modelcontextprotocol/go-sdk v1.9.1
 	golang.org/x/sys v0.49.0
 	modernc.org/sqlite v1.64.0

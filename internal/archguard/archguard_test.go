@@ -190,6 +190,7 @@ func TestDependencySurfaceIsMinimal(t *testing.T) {
 	}
 	sort.Strings(direct)
 	wantDirect := []string{
+		"github.com/coder/websocket",
 		"github.com/modelcontextprotocol/go-sdk",
 		"golang.org/x/sys",
 		"modernc.org/sqlite",
@@ -210,7 +211,7 @@ func TestDependencySurfaceIsMinimal(t *testing.T) {
 	for _, mod := range all {
 		l := strings.ToLower(mod)
 		for _, bad := range []string{
-			"mattn/go-sqlite3", "websocket", "redis", "kafka", "quota", "harness",
+			"mattn/go-sqlite3", "redis", "kafka", "quota", "harness",
 			"magpie", "minimax", "codex",
 		} {
 			if strings.Contains(l, bad) {
@@ -311,60 +312,280 @@ func TestMCPIsStatelessAndDoesNotWriteLogsToStdout(t *testing.T) {
 		case dep == "database/sql" || strings.HasPrefix(dep, "database/sql/"),
 			dep == "pigeon/internal/core" || strings.HasPrefix(dep, "pigeon/internal/core/"),
 			dep == "pigeon/internal/store" || strings.HasPrefix(dep, "pigeon/internal/store/"),
+			dep == "pigeon/internal/api" || strings.HasPrefix(dep, "pigeon/internal/api/"),
+			dep == "pigeon/internal/quota" || strings.HasPrefix(dep, "pigeon/internal/quota/"),
 			dep == "pigeon/internal/uds",
+			dep == "github.com/coder/websocket" || strings.HasPrefix(dep, "github.com/coder/websocket/"),
 			dep == "modernc.org/sqlite" || strings.HasPrefix(dep, "modernc.org/sqlite/"):
 			t.Errorf("internal/mcp transitively depends on stateful package %q", dep)
 		}
 	}
 }
 
-// Wave 1 explicitly excludes HTTP/WS dual-end APIs. The only listener may be
-// the Unix-domain socket; string literals for TCP/WS endpoints and banned API
-// paths must not exist.
-func TestWave1HasNoTCPOrWebSocketSurface(t *testing.T) {
+// Wave 2 admits exactly one TCP/WebSocket surface: internal/api. The UDS
+// server may still listen only on "unix"; every other package stays
+// listener-free. The API route literals must all be present.
+func TestWave2NetworkBoundaryIsConfinedToAPI(t *testing.T) {
 	root := rootDir(t)
 	files := loadGoFiles(t, root, ".", true, false)
-	bannedLiteralParts := []string{"/v0/snapshot", "/v0/events", "/v0/quotas", "/v0/ws"}
+	routeLiterals := []string{
+		"/v0/snapshot", "/v0/events", "/v0/events/ws", "/v0/artifacts/",
+		"/v0/quotas", "/v0/commands", "/v0/stop", "/v0/pair/complete",
+	}
+	foundRoutes := map[string]bool{}
+	apiPrefix := filepath.ToSlash(filepath.Join("internal", "api")) + "/"
 	for _, f := range files {
+		inAPI := strings.HasPrefix(filepath.ToSlash(f.path), apiPrefix)
 		for _, imp := range f.f.Imports {
 			p := strings.ToLower(importPath(imp))
-			if strings.Contains(p, "websocket") {
-				t.Errorf("%s imports WebSocket package %q in Wave 1", f.path, p)
+			if strings.Contains(p, "websocket") && !inAPI {
+				t.Errorf("%s imports WebSocket package %q outside internal/api", f.path, p)
 			}
 		}
 		ast.Inspect(f.f, func(n ast.Node) bool {
-			call, ok := n.(*ast.CallExpr)
-			if ok {
+			if call, ok := n.(*ast.CallExpr); ok {
 				if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
 					if id, ok := sel.X.(*ast.Ident); ok && id.Name == "net" && (sel.Sel.Name == "Listen" || sel.Sel.Name == "ListenPacket") {
-						if len(call.Args) == 0 {
-							t.Errorf("%s calls net.%s without literal unix network", f.path, sel.Sel.Name)
-						} else if lit, ok := call.Args[0].(*ast.BasicLit); !ok || lit.Kind != token.STRING {
-							t.Errorf("%s calls net.%s with a non-literal network", f.path, sel.Sel.Name)
-						} else if netName, _ := strconv.Unquote(lit.Value); netName != "unix" {
-							t.Errorf("%s listens on %q; Wave 1 may only bind a Unix socket", f.path, netName)
+						if !inAPI {
+							if len(call.Args) == 0 {
+								t.Errorf("%s calls net.%s without literal unix network", f.path, sel.Sel.Name)
+							} else if lit, ok := call.Args[0].(*ast.BasicLit); !ok || lit.Kind != token.STRING {
+								t.Errorf("%s calls net.%s with a non-literal network outside internal/api", f.path, sel.Sel.Name)
+							} else if netName, _ := strconv.Unquote(lit.Value); netName != "unix" {
+								t.Errorf("%s listens on %q; only internal/api may bind TCP", f.path, netName)
+							}
 						}
 					}
 					if sel.Sel.Name == "ListenAndServe" || sel.Sel.Name == "ListenAndServeTLS" {
-						t.Errorf("%s calls %s; Wave 1 must not expose an HTTP listener", f.path, sel.Sel.Name)
+						if !inAPI {
+							t.Errorf("%s calls %s outside internal/api", f.path, sel.Sel.Name)
+						}
 					}
 				}
 			}
-			if lit, ok := n.(*ast.BasicLit); ok && lit.Kind == token.STRING {
-				s, _ := strconv.Unquote(lit.Value)
-				for _, bad := range []string{"tcp", "tcp4", "tcp6"} {
-					if s == bad {
-						t.Errorf("%s has TCP network literal %q in Wave 1", f.path, s)
-					}
-				}
-				for _, part := range bannedLiteralParts {
-					if strings.Contains(s, part) {
-						t.Errorf("%s contains banned Wave 2/3 API path %q", f.path, s)
+			if inAPI {
+				if lit, ok := n.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+					s, _ := strconv.Unquote(lit.Value)
+					for _, r := range routeLiterals {
+						if strings.Contains(s, r) {
+							foundRoutes[r] = true
+						}
 					}
 				}
 			}
 			return true
 		})
+	}
+	for _, r := range routeLiterals {
+		if !foundRoutes[r] {
+			t.Errorf("internal/api is missing the %q route surface", r)
+		}
+	}
+	apiSrc := sourceOf(t, root, "internal/api")
+	for _, needle := range []string{"ValidateBindAddr", "IsUnspecified", "authed", "handleWS", "handleStop", "handlePairComplete"} {
+		if !strings.Contains(apiSrc, needle) {
+			t.Errorf("internal/api is missing expected Wave 2 guard/selector %q", needle)
+		}
+	}
+	mainSrc := mustReadFile(t, root, "cmd/pigeond/main.go")
+	for _, needle := range []string{`"http-addr"`, `"agy-proxy"`, `"codex-sessions-dir"`, "api.ValidateBindAddr", "quota.EmptyProvider"} {
+		if !strings.Contains(mainSrc, needle) {
+			t.Errorf("cmd/pigeond/main.go is missing Wave 2 flag/wiring %q", needle)
+		}
+	}
+	if !strings.Contains(mainSrc, `fs.String("http-addr", "",`) {
+		t.Error("--http-addr must default to empty (HTTP/WS off by default)")
+	}
+	// Every /v0/* route except the one-time pair completion must be wrapped by
+	// the device auth middleware.
+	routeRE := regexp.MustCompile(`mux\.HandleFunc\("([^"]+)",\s*([^\n]+)\)`)
+	apiServerSrc := mustReadFile(t, root, "internal/api/server.go")
+	routes := routeRE.FindAllStringSubmatch(apiServerSrc, -1)
+	if len(routes) < 8 {
+		t.Errorf("found %d API routes, want the full Wave 2 surface", len(routes))
+	}
+	for _, m := range routes {
+		path, handler := m[1], m[2]
+		if strings.HasSuffix(path, "/v0/pair/complete") {
+			if strings.Contains(handler, "authed") {
+				t.Errorf("pair completion must be the only unauthenticated /v0 route")
+			}
+			continue
+		}
+		if !strings.Contains(handler, "s.authed(") {
+			t.Errorf("route %q is not wrapped by the device auth middleware", path)
+		}
+	}
+}
+
+func sourceOf(t *testing.T, root, relDir string) string {
+	t.Helper()
+	files := loadGoFiles(t, root, relDir, false, false)
+	var b strings.Builder
+	for _, f := range files {
+		b.Write(f.src)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+func mustReadFile(t *testing.T, root, rel string) string {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// The quota package is a read-only leaf: stdlib plus protocol only. It can
+// never read the group chat, ledger, workspace or capability-token state,
+// and its Provider interface stays a single Snapshot method.
+func TestQuotaBoundaryIsReadOnlyAndIsolated(t *testing.T) {
+	root := rootDir(t)
+	files := loadGoFiles(t, root, "internal/quota", false, true)
+	if len(files) == 0 {
+		t.Fatal("no internal/quota files found")
+	}
+	providerMethods := -1
+	for _, f := range files {
+		for _, imp := range f.f.Imports {
+			p := importPath(imp)
+			if strings.HasPrefix(p, "pigeon/") {
+				if p != "pigeon/internal/protocol" {
+					t.Errorf("%s imports forbidden quota dependency %q", f.path, p)
+				}
+				continue
+			}
+			if !isStdlib(p) {
+				t.Errorf("%s imports external package %q; quota is zero-dependency", f.path, p)
+			}
+			if p == "net/http" || p == "database/sql" {
+				t.Errorf("%s imports network/database package %q", f.path, p)
+			}
+		}
+		if strings.HasSuffix(f.path, "_test.go") {
+			continue
+		}
+		ast.Inspect(f.f, func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.BasicLit:
+				if x.Kind != token.STRING {
+					return true
+				}
+				s, _ := strconv.Unquote(x.Value)
+				low := strings.ToLower(s)
+				for _, bad := range []string{"ledger", "messages", "workspace", "pigeon_token", "authorization", "capability"} {
+					if strings.Contains(low, bad) {
+						t.Errorf("%s has forbidden quota-side domain literal %q", f.path, s)
+					}
+				}
+			case *ast.CallExpr:
+				if sel, ok := x.Fun.(*ast.SelectorExpr); ok {
+					if id, ok := sel.X.(*ast.Ident); ok && id.Name == "os" &&
+						(sel.Sel.Name == "Setenv" || sel.Sel.Name == "Unsetenv") {
+						t.Errorf("%s mutates the process environment (%s); proxy env must be child-scoped", f.path, sel.Sel.Name)
+					}
+				}
+			case *ast.TypeSpec:
+				if x.Name.Name != "Provider" {
+					return true
+				}
+				it, ok := x.Type.(*ast.InterfaceType)
+				if !ok || it.Methods == nil {
+					return true
+				}
+				n := 0
+				for _, field := range it.Methods.List {
+					n += len(field.Names)
+				}
+				providerMethods = n
+			}
+			return true
+		})
+	}
+	if providerMethods != 1 {
+		t.Errorf("quota.Provider interface has %d methods, want exactly one Snapshot(ctx)", providerMethods)
+	}
+	quotaSrc := sourceOf(t, root, "internal/quota")
+	for _, needle := range []string{"EmptyProvider", "QuotaStatusUnconfigured", "HTTP_PROXY", "NO_PROXY", "codex"} {
+		if !strings.Contains(quotaSrc, needle) {
+			t.Errorf("internal/quota source missing %q", needle)
+		}
+	}
+}
+
+// Repository redaction gate (architecture baseline §3.2 invariant 0). This
+// scanner runs over Wave 2 code, fixtures, templates and evidence. The banned
+// username is derived at runtime from the host directory rather than embedded
+// in this repository.
+func TestWave2RedactionGuard(t *testing.T) {
+	root := rootDir(t)
+	skip := map[string]bool{
+		filepath.ToSlash(filepath.Join("internal", "archguard", "archguard_test.go")): true,
+	}
+	var files []string
+	exts := map[string]bool{".go": true, ".md": true, ".yml": true, ".yaml": true, ".json": true, ".txt": true}
+	for _, relDir := range []string{"cmd", "internal", "docs/templates", "docs/evidence/wave2"} {
+		base := filepath.Join(root, filepath.FromSlash(relDir))
+		if _, err := os.Stat(base); os.IsNotExist(err) {
+			continue
+		}
+		err := filepath.WalkDir(base, func(path string, d os.DirEntry, err error) error {
+			if err != nil {
+				return err
+			}
+			if d.IsDir() {
+				return nil
+			}
+			if !exts[strings.ToLower(filepath.Ext(path))] {
+				return nil
+			}
+			rel, _ := filepath.Rel(root, path)
+			rel = filepath.ToSlash(rel)
+			if skip[rel] {
+				return nil
+			}
+			files = append(files, rel)
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	home, _ := os.UserHomeDir()
+	username := filepath.Base(home)
+	userRE := regexp.MustCompile(`(?i)(^|[^A-Za-z0-9])` + regexp.QuoteMeta(username) + `([^A-Za-z0-9]|$)`)
+	homePathRE := regexp.MustCompile(`/(Users|home)/[A-Za-z0-9._-]+`)
+	winPathRE := regexp.MustCompile(`[A-Za-z]:\\Users\\`)
+	hwRE := regexp.MustCompile(`(?i)\b(macbook(pro|air)?|iphone|ipad|imac|macmini|mac)[0-9]{1,2},[0-9]{1,2}\b`)
+	moneyRE := regexp.MustCompile(`[$¥￥€]\s?[0-9]`)
+	balanceRE := regexp.MustCompile(`(?i)(余额|balance|credit)[^\n]{0,24}\b-?[0-9]+(\.[0-9]+)?\b`)
+	emailRE := regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
+	scanned := 0
+	for _, rel := range files {
+		src := mustReadFile(t, root, rel)
+		scanned++
+		checks := []struct {
+			name string
+			re   *regexp.Regexp
+		}{
+			{"absolute home path", homePathRE},
+			{"windows home path", winPathRE},
+			{"local username", userRE},
+			{"email/account handle", emailRE},
+			{"hardware model code", hwRE},
+			{"currency amount", moneyRE},
+			{"concrete balance", balanceRE},
+		}
+		for _, c := range checks {
+			if c.re != nil && c.re.MatchString(src) {
+				t.Errorf("redaction guard: %s contains %s: %q", rel, c.name, c.re.FindString(src))
+			}
+		}
+	}
+	if scanned < 20 {
+		t.Fatalf("redaction guard scanned only %d files; expected the full Wave 2 tree", scanned)
 	}
 }
 

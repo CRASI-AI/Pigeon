@@ -127,15 +127,24 @@ func (s *Store) migrate(ctx context.Context) error {
 		return fmt.Errorf("store: begin migration: %w", err)
 	}
 	defer tx.Rollback()
-	for _, stmt := range splitStatements(schemaV1) {
-		if _, err := tx.ExecContext(ctx, stmt); err != nil {
-			return fmt.Errorf("store: apply schema: %w", err)
+	if version < 1 {
+		for _, stmt := range splitStatements(schemaV1) {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				return fmt.Errorf("store: apply schema v1: %w", err)
+			}
+		}
+		if _, err := tx.ExecContext(ctx,
+			`INSERT OR IGNORE INTO control_state(singleton, stream_id, epoch, stopped, rev)
+			 VALUES (1, 'hub_' || lower(hex(randomblob(16))), 1, 0, 1)`); err != nil {
+			return fmt.Errorf("store: seed control state: %w", err)
 		}
 	}
-	if _, err := tx.ExecContext(ctx,
-		`INSERT OR IGNORE INTO control_state(singleton, stream_id, epoch, stopped, rev)
-		 VALUES (1, 'hub_' || lower(hex(randomblob(16))), 1, 0, 1)`); err != nil {
-		return fmt.Errorf("store: seed control state: %w", err)
+	if version < 2 {
+		for _, stmt := range splitStatements(schemaV2) {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				return fmt.Errorf("store: apply schema v2: %w", err)
+			}
+		}
 	}
 	if _, err := tx.ExecContext(ctx, "PRAGMA user_version = "+strconv.Itoa(currentSchemaVersion)); err != nil {
 		return fmt.Errorf("store: set schema version: %w", err)

@@ -13,9 +13,11 @@ import (
 	"syscall"
 	"time"
 
+	"pigeon/internal/api"
 	"pigeon/internal/core"
 	pigeonmcp "pigeon/internal/mcp"
 	"pigeon/internal/protocol"
+	"pigeon/internal/quota"
 	"pigeon/internal/store"
 	"pigeon/internal/uds"
 	udsclient "pigeon/internal/uds/client"
@@ -25,15 +27,17 @@ import (
 
 const noProxyValue = "localhost,127.0.0.1,::1,*.local"
 
-const mainUsage = `pigeond — Pigeon Phase 1a Wave 1 local Hub
+const mainUsage = `pigeond — Pigeon Phase 1a Wave 2 local Hub
 
 Usage:
-  pigeond serve --data-dir <dir>
+  pigeond serve --data-dir <dir> [--http-addr <loopback-or-private-ip:port>]
       Start the single-instance Hub (SQLite WAL + private UDS at <dir>/pigeond.sock).
+      HTTP/WS sync API is OFF unless --http-addr is given; wildcard binds are rejected.
   pigeond mcp --socket <path>
       Start the stateless stdio MCP server. Capability token is read from PIGEON_TOKEN.
   pigeond admin <command> --socket <path> [flags]
-      Commands: create-mission, create-run, attach-observe, decide, stop, rearm.
+      Commands: create-mission, create-run, attach-observe, pair, devices,
+      revoke-device, update-device-apns, decide, stop, rearm.
       Run "pigeond admin help" for flags.
 
 Commands:
@@ -48,12 +52,20 @@ Environment:
   traffic uses the Unix socket and never an HTTP proxy.
 `
 
-const adminUsage = `pigeond admin — local-only smoke operations over the private UDS
+const adminUsage = `pigeond admin — local-only operations over the private UDS / Hub database
 
 Usage:
   pigeond admin create-mission --socket <path> --title <title> --workspace-key <key> [--template-ref <ref>]
   pigeond admin create-run --socket <path> --mission-id <id> [--policy-ref <ref>] [--scope-ref <ref>] [--baseline-ref <ref>] [--limits '<json>']
   pigeond admin attach-observe --socket <path> --mission-id <id> --run-id <id> --slot <slot> [--actor-id <id>] [--native-ref <ref>] [--binding-ref <ref>] [--ttl-seconds <n>]
+  pigeond admin pair --socket <path> [--ttl-seconds <n>] [--name <name>] [--platform macos|ios]
+      Print a one-time pairing code (<=180s TTL) and its expiry; the code is never logged.
+  pigeond admin devices --socket <path>
+      List paired devices without token material.
+  pigeond admin revoke-device --socket <path> --device-id <id>
+      Revoke one device; its active WebSocket is dropped promptly.
+  pigeond admin update-device-apns --socket <path> --device-id <id> --apns-token <token>
+      Store/clear the APNs token (no push is sent in Wave 2).
   pigeond admin decide --socket <path> --gate-id <id> --expected-rev <n> --subject <sha256> --decision approve|reject [--msg-id <id>] [--reply-text <text>] [--selected-option <text>] [--decider-id <id>]
   pigeond admin stop --socket <path> [--reason <text>]
   pigeond admin rearm --socket <path> --epoch <current-epoch>
@@ -61,7 +73,8 @@ Usage:
 
 All commands print {"ok":true,"result":...} on stdout. A business rejection prints
 {"ok":false,"error":{...}} on stderr and exits 1. Tokens are returned only by
-attach-observe; the Hub stores only an in-memory SHA-256 digest.
+attach-observe (capability token) and pair completion (device bearer token); the
+Hub stores only SHA-256 digests. Device commands are authenticated over HTTP.
 `
 
 var errReported = errors.New("error already reported")
@@ -109,13 +122,23 @@ func newFlagSet(name, usage string) *flag.FlagSet {
 }
 
 func runServe(args []string) error {
-	fs := newFlagSet("pigeond serve", `Usage: pigeond serve --data-dir <dir>
+	fs := newFlagSet("pigeond serve", `Usage: pigeond serve --data-dir <dir> [--http-addr <host:port>]
 
 Starts one local Hub: instance lock, SQLite WAL kernel, crash recovery scan,
 and private Unix-domain socket at <dir>/pigeond.sock (directory 0700, socket
 0600). State, including stopped=true after a Kill, survives restart.
+
+The HTTP/WebSocket sync API is disabled unless --http-addr is supplied. That
+address must be loopback or an explicit private unicast IP (RFC1918, Tailscale
+100.64.0.0/10, or IPv6 ULA); wildcard 0.0.0.0, :: and empty-host binds are
+rejected before any socket is opened. --agy-proxy and --codex-sessions-dir are
+optional native quota source settings. The quota cache is refreshed in the
+background and never blocks the control plane.
 `)
 	dataDir := fs.String("data-dir", "", "private Hub data directory (required)")
+	httpAddr := fs.String("http-addr", "", "optional loopback/private unicast HTTP+WS address; empty disables HTTP")
+	agyProxy := fs.String("agy-proxy", "", "optional proxy URL injected only into the agy usage child process")
+	codexSessionsDir := fs.String("codex-sessions-dir", "", "optional Codex rollout sessions root for read-only quota scan (default ~/.codex/sessions)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -125,6 +148,11 @@ and private Unix-domain socket at <dir>/pigeond.sock (directory 0700, socket
 	if fs.NArg() != 0 || *dataDir == "" {
 		fs.Usage()
 		return errors.New("serve requires --data-dir and no positional arguments")
+	}
+	if *httpAddr != "" {
+		if err := api.ValidateBindAddr(*httpAddr); err != nil {
+			return fmt.Errorf("refusing --http-addr: %w", err)
+		}
 	}
 	abs, err := uds.PrepareDataDir(*dataDir)
 	if err != nil {
@@ -191,6 +219,33 @@ and private Unix-domain socket at <dir>/pigeond.sock (directory 0700, socket
 	ctrl, _ := hub.ControlState(ctx)
 	logger.Printf("serving socket=%s db=%s epoch=%d stopped=%v recovered=%+v", srv.SocketPath(), st.Path(), ctrl.Epoch, ctrl.Stopped, recovery)
 
+	var (
+		apiSrv    *api.Server
+		apiDone   chan struct{}
+		quotaStop context.CancelFunc
+	)
+	if *httpAddr != "" {
+		qctx, qcancel := context.WithCancel(context.Background())
+		quotaStop = qcancel
+		agg := buildQuotaAggregator(*agyProxy, *codexSessionsDir)
+		agg.Start(qctx)
+		apiSrv, err = api.Listen(*httpAddr, hub, api.Options{Quota: agg, Logger: logger})
+		if err != nil {
+			qcancel()
+			_ = srv.Close()
+			_ = st.Close()
+			return fmt.Errorf("start HTTP API: %w", err)
+		}
+		apiDone = make(chan struct{})
+		go func() {
+			defer close(apiDone)
+			if err := apiSrv.Serve(); err != nil {
+				logger.Printf("http api: %v", err)
+			}
+		}()
+		logger.Printf("http api listening on %s", apiSrv.Addr())
+	}
+
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	shutdownDone := make(chan struct{})
@@ -199,6 +254,11 @@ and private Unix-domain socket at <dir>/pigeond.sock (directory 0700, socket
 		<-sigCtx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		defer cancel()
+		if apiSrv != nil {
+			if err := apiSrv.Shutdown(shutdownCtx); err != nil {
+				logger.Printf("http api shutdown: %v", err)
+			}
+		}
 		if err := srv.Shutdown(shutdownCtx); err != nil {
 			logger.Printf("shutdown: %v", err)
 		}
@@ -206,11 +266,38 @@ and private Unix-domain socket at <dir>/pigeond.sock (directory 0700, socket
 	serveErr := srv.Serve()
 	stop()
 	<-shutdownDone
+	if apiDone != nil {
+		<-apiDone
+	}
+	if quotaStop != nil {
+		quotaStop()
+	}
 	_ = st.Close()
 	if serveErr != nil {
 		return serveErr
 	}
 	return nil
+}
+
+// buildQuotaAggregator wires the two native providers plus honest
+// unconfigured placeholders. It never reads message, ledger or token data.
+func buildQuotaAggregator(agyProxy, codexSessionsDir string) *quota.Aggregator {
+	if codexSessionsDir == "" {
+		if home, err := os.UserHomeDir(); err == nil {
+			codexSessionsDir = filepath.Join(home, ".codex", "sessions")
+		}
+	}
+	entries := []quota.Entry{
+		{Slot: "orchestrator", ProviderName: "agy", Provider: quota.NewAgyProvider(quota.AgyOptions{Proxy: agyProxy})},
+		{Slot: "reviewer", ProviderName: "codex", Provider: quota.NewCodexProvider(quota.CodexOptions{Dir: codexSessionsDir})},
+		{Slot: "executor", ProviderName: "dsf", Provider: quota.EmptyProvider{
+			ProviderName: "dsf", Note: "native quota for this slot is not integrated in Wave 2",
+		}},
+		{Slot: "mapper", ProviderName: "m4", Provider: quota.EmptyProvider{
+			ProviderName: "m4", Note: "native quota for this slot is not integrated in Wave 2",
+		}},
+	}
+	return quota.NewAggregator(entries, quota.AggregatorOptions{})
 }
 
 func runMCP(args []string) error {
@@ -265,6 +352,14 @@ func runAdmin(args []string) error {
 		return adminCreateRun(rest)
 	case "attach-observe":
 		return adminAttachObserve(rest)
+	case "pair":
+		return adminPair(rest)
+	case "devices":
+		return adminDevices(rest)
+	case "revoke-device":
+		return adminRevokeDevice(rest)
+	case "update-device-apns":
+		return adminUpdateDeviceAPNS(rest)
 	case "decide":
 		return adminDecide(rest)
 	case "stop":
@@ -470,4 +565,148 @@ func adminRearm(args []string) error {
 		return err
 	}
 	return printAdmin(resp)
+}
+
+// localAdminHub opens the Hub database directly for device administration.
+// Pairing codes and revocations are durable there, so the running serve
+// process observes them without a second control protocol.
+func localAdminHub(socket string) (*core.Hub, func(), error) {
+	if socket == "" {
+		return nil, nil, errors.New("--socket is required")
+	}
+	dataDir := filepath.Dir(socket)
+	st, err := store.Open(context.Background(), filepath.Join(dataDir, "pigeond.db"))
+	if err != nil {
+		return nil, nil, err
+	}
+	hub, err := core.NewHub(st, core.Options{})
+	if err != nil {
+		_ = st.Close()
+		return nil, nil, err
+	}
+	return hub, func() { _ = st.Close() }, nil
+}
+
+func localAdminError(err error) *protocol.Error {
+	var pe *protocol.Error
+	if errors.As(err, &pe) {
+		return pe
+	}
+	return protocol.E(protocol.CodeInternal, "local admin operation failed")
+}
+
+func printLocalAdmin(result any, err error) error {
+	if err != nil {
+		b, _ := json.Marshal(uds.AdminResponse{OK: false, Error: localAdminError(err)})
+		fmt.Fprintln(os.Stderr, string(b))
+		return errReported
+	}
+	rb, merr := json.Marshal(result)
+	if merr != nil {
+		return merr
+	}
+	b, merr := json.Marshal(uds.AdminResponse{OK: true, Result: rb})
+	if merr != nil {
+		return merr
+	}
+	fmt.Println(string(b))
+	return nil
+}
+
+func adminPair(args []string) error {
+	fs := newFlagSet("pigeond admin pair", adminUsage)
+	socket := fs.String("socket", "", "pigeond UDS socket (required; its directory holds the Hub database)")
+	ttl := fs.Int64("ttl-seconds", 0, "pairing code lifetime in seconds (default 180, max 180)")
+	name := fs.String("name", "", "optional default device name")
+	platform := fs.String("platform", "", "optional default platform (macos or ios)")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if fs.NArg() != 0 || *socket == "" {
+		return errors.New("pair requires --socket")
+	}
+	hub, closeHub, err := localAdminHub(*socket)
+	if err != nil {
+		return err
+	}
+	defer closeHub()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	out, err := hub.CreatePairing(ctx, core.CreatePairingInput{TTLSeconds: *ttl, Name: *name, Platform: *platform})
+	return printLocalAdmin(out, err)
+}
+
+func adminDevices(args []string) error {
+	fs := newFlagSet("pigeond admin devices", adminUsage)
+	socket := fs.String("socket", "", "pigeond UDS socket (required)")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if fs.NArg() != 0 || *socket == "" {
+		return errors.New("devices requires --socket")
+	}
+	hub, closeHub, err := localAdminHub(*socket)
+	if err != nil {
+		return err
+	}
+	defer closeHub()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	out, err := hub.ListDevices(ctx)
+	return printLocalAdmin(out, err)
+}
+
+func adminRevokeDevice(args []string) error {
+	fs := newFlagSet("pigeond admin revoke-device", adminUsage)
+	socket := fs.String("socket", "", "pigeond UDS socket (required)")
+	deviceID := fs.String("device-id", "", "device id to revoke (required)")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if fs.NArg() != 0 || *socket == "" || *deviceID == "" {
+		return errors.New("revoke-device requires --socket and --device-id")
+	}
+	hub, closeHub, err := localAdminHub(*socket)
+	if err != nil {
+		return err
+	}
+	defer closeHub()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	out, err := hub.RevokeDevice(ctx, *deviceID)
+	return printLocalAdmin(out, err)
+}
+
+func adminUpdateDeviceAPNS(args []string) error {
+	fs := newFlagSet("pigeond admin update-device-apns", adminUsage)
+	socket := fs.String("socket", "", "pigeond UDS socket (required)")
+	deviceID := fs.String("device-id", "", "device id (required)")
+	apnsToken := fs.String("apns-token", "", "APNs token to store; empty clears it (no push is sent in Wave 2)")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if fs.NArg() != 0 || *socket == "" || *deviceID == "" {
+		return errors.New("update-device-apns requires --socket and --device-id")
+	}
+	hub, closeHub, err := localAdminHub(*socket)
+	if err != nil {
+		return err
+	}
+	defer closeHub()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	out, err := hub.UpdateDeviceAPNS(ctx, *deviceID, *apnsToken)
+	return printLocalAdmin(out, err)
 }

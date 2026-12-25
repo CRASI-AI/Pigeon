@@ -1,0 +1,345 @@
+package core
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"unicode/utf8"
+
+	"pigeon/internal/protocol"
+	"pigeon/internal/store"
+)
+
+const (
+	defaultArtifactPreviewBytes = 256 << 10
+	maxArtifactPreviewBytes     = 1 << 20
+	maxPostMessageBytes         = 32 << 10
+)
+
+var artifactIDRE = regexp.MustCompile(`^art_[0-9a-f]{32}$`)
+
+// Snapshot returns the whole client-visible control plane from one SQLite read
+// transaction: stream id, high water, control state, missions, active sessions
+// and open gates all agree on the same point in time.
+func (h *Hub) Snapshot(ctx context.Context) (protocol.Snapshot, error) {
+	var out protocol.Snapshot
+	err := h.st.Read(ctx, func(q *store.Queries) error {
+		data, err := q.Snapshot(ctx)
+		if err != nil {
+			return err
+		}
+		out = protocol.Snapshot{
+			V: protocol.Version, StreamID: data.Control.StreamID, HighWater: data.HighWater,
+			GeneratedAt: nowRFC(h.nowMS()),
+			Control: protocol.SnapshotControl{
+				StreamID: data.Control.StreamID, Epoch: data.Control.Epoch,
+				Stopped: data.Control.Stopped, Rev: data.Control.Rev,
+			},
+			Missions: make([]protocol.MissionSnapshot, 0, len(data.Missions)),
+			Sessions: make([]protocol.SessionSnapshot, 0, len(data.Sessions)),
+			Gates:    make([]protocol.GateSnapshot, 0, len(data.Gates)),
+		}
+		for _, m := range data.Missions {
+			out.Missions = append(out.Missions, protocol.MissionSnapshot{
+				ID: m.ID, Title: m.Title, WorkspaceKey: m.WorkspaceKey, TemplateRef: m.TemplateRef,
+				LedgerRev: m.LedgerRev, State: m.State, Rev: m.Rev,
+				CreatedAt: nowRFC(m.CreatedAt), UpdatedAt: nowRFC(m.UpdatedAt),
+			})
+		}
+		for _, s := range data.Sessions {
+			out.Sessions = append(out.Sessions, protocol.SessionSnapshot{
+				ID: s.ID, MissionID: s.MissionID, Slot: s.Slot, Generation: s.Generation,
+				Active: s.Active, ActorID: s.ActorID, State: s.State, RunID: s.RunID,
+				ActiveTurnID: s.ActiveTurnID, Rev: s.Rev, UpdatedAt: nowRFC(s.UpdatedAt),
+			})
+		}
+		for _, g := range data.Gates {
+			out.Gates = append(out.Gates, gateSnapshot(g))
+		}
+		return nil
+	})
+	if err != nil {
+		return protocol.Snapshot{}, protocol.E(protocol.CodeUnavailable, "snapshot unavailable")
+	}
+	return out, nil
+}
+
+func gateSnapshot(g store.Gate) protocol.GateSnapshot {
+	v := gateView(g)
+	return protocol.GateSnapshot{
+		GateID: v.GateID, MissionID: g.MissionID, RunID: g.RunID, Kind: v.Kind, State: v.State,
+		Rev: v.Rev, Blocked: v.Blocked, Subject: v.Subject, ExpiresAt: v.ExpiresAt,
+		Question: v.Question, Options: v.Options, ProposalRef: v.ProposalRef, Reason: v.Reason,
+		Decision: v.Decision, ReplyText: v.ReplyText, SelectedOption: v.SelectedOption,
+		DeciderID: v.DeciderID, DecidedAt: v.DecidedAt,
+	}
+}
+
+// HighWater returns the current global event sequence.
+func (h *Hub) HighWater(ctx context.Context) (int64, error) {
+	var n int64
+	err := h.st.Read(ctx, func(q *store.Queries) error {
+		var e error
+		n, e = q.HighWater(ctx)
+		return e
+	})
+	if err != nil {
+		return 0, protocol.E(protocol.CodeUnavailable, "event high water unavailable")
+	}
+	return n, nil
+}
+
+// EventsAfter is the cursor-paginated event replay API. Reading the page and
+// its high-water mark in one transaction prevents torn pages.
+func (h *Hub) EventsAfter(ctx context.Context, after int64, limit int) (protocol.EventsBatch, error) {
+	if after < 0 {
+		return protocol.EventsBatch{}, protocol.E(protocol.CodeInvalidArgument, "after must be non-negative")
+	}
+	if limit <= 0 {
+		limit = 200
+	}
+	if limit > 1000 {
+		limit = 1000
+	}
+	var out protocol.EventsBatch
+	err := h.st.Read(ctx, func(q *store.Queries) error {
+		ctrl, err := q.GetControl(ctx)
+		if err != nil {
+			return err
+		}
+		events, hw, more, err := q.EventsAfterPage(ctx, after, limit)
+		if err != nil {
+			return err
+		}
+		out = protocol.EventsBatch{
+			V: protocol.Version, StreamID: ctrl.StreamID, After: after, HighWater: hw,
+			HasMore: more, Events: make([]protocol.EventView, 0, len(events)),
+		}
+		for _, e := range events {
+			proj := json.RawMessage(e.ProjectionJSON)
+			if !json.Valid(proj) {
+				proj = json.RawMessage(`{}`)
+			}
+			out.Events = append(out.Events, protocol.EventView{
+				Seq: e.Seq, MissionID: e.MissionID, Kind: e.Kind, EntityRef: e.EntityRef,
+				EntityRev: e.EntityRev, OpID: e.OpID, Projection: proj, At: nowRFC(e.At),
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		return protocol.EventsBatch{}, protocol.E(protocol.CodeUnavailable, "events unavailable")
+	}
+	return out, nil
+}
+
+func previewableMediaType(mediaType string) bool {
+	mt := strings.ToLower(strings.TrimSpace(mediaType))
+	if semi := strings.IndexByte(mt, ';'); semi >= 0 {
+		mt = strings.TrimSpace(mt[:semi])
+	}
+	switch mt {
+	case "application/json", "application/x-diff", "application/diff":
+		return true
+	}
+	return strings.HasPrefix(mt, "text/")
+}
+
+// ArtifactPreview reads an immutable Hub-owned object and returns a bounded
+// text preview. It verifies the full-object SHA-256, reports the preview's own
+// digest and truncation flag, and never echoes a host path.
+func (h *Hub) ArtifactPreview(ctx context.Context, id string, maxBytes int) (protocol.ArtifactPreview, error) {
+	if !artifactIDRE.MatchString(id) {
+		return protocol.ArtifactPreview{}, protocol.E(protocol.CodeInvalidArgument, "artifact id is invalid")
+	}
+	if maxBytes <= 0 {
+		maxBytes = defaultArtifactPreviewBytes
+	}
+	if maxBytes > maxArtifactPreviewBytes {
+		maxBytes = maxArtifactPreviewBytes
+	}
+	var a store.Artifact
+	err := h.st.Read(ctx, func(q *store.Queries) error {
+		var e error
+		a, e = q.GetArtifact(ctx, id)
+		return e
+	})
+	if errors.Is(err, store.ErrNotFound) {
+		return protocol.ArtifactPreview{}, protocol.E(protocol.CodeNotFound, "artifact not found")
+	}
+	if err != nil {
+		return protocol.ArtifactPreview{}, protocol.E(protocol.CodeUnavailable, "artifact metadata unavailable")
+	}
+	if !previewableMediaType(a.MediaType) {
+		return protocol.ArtifactPreview{}, protocol.E(protocol.CodeInvalidArgument, "artifact media type is not a text preview type")
+	}
+	if !isHexDigest(a.ObjectKey) {
+		return protocol.ArtifactPreview{}, protocol.E(protocol.CodeArtifactUnavailable, "artifact object is unavailable")
+	}
+	objectPath := filepath.Join(h.opts.ObjectsDir, a.ObjectKey)
+	info, statErr := os.Lstat(objectPath)
+	if statErr != nil || !info.Mode().IsRegular() {
+		return protocol.ArtifactPreview{}, protocol.E(protocol.CodeArtifactUnavailable, "artifact object is unavailable")
+	}
+	f, openErr := os.Open(objectPath)
+	if openErr != nil {
+		return protocol.ArtifactPreview{}, protocol.E(protocol.CodeArtifactUnavailable, "artifact object is unavailable")
+	}
+	defer f.Close()
+	limit := h.opts.MaxArtifactBytes
+	if limit <= 0 {
+		limit = defaultMaxArtifactBytes
+	}
+	if a.Bytes < 0 || a.Bytes > limit {
+		return protocol.ArtifactPreview{}, protocol.E(protocol.CodeArtifactUnavailable, "artifact object is unavailable")
+	}
+	data, readErr := io.ReadAll(io.LimitReader(f, limit+1))
+	if readErr != nil || int64(len(data)) > limit {
+		return protocol.ArtifactPreview{}, protocol.E(protocol.CodeArtifactUnavailable, "artifact object is unavailable")
+	}
+	sum := sha256.Sum256(data)
+	if hex.EncodeToString(sum[:]) != a.Digest {
+		return protocol.ArtifactPreview{}, protocol.E(protocol.CodeArtifactUnavailable, "artifact integrity check failed")
+	}
+	truncated := len(data) > maxBytes
+	raw := data
+	if truncated {
+		raw = data[:maxBytes]
+		for len(raw) > 0 {
+			r, size := utf8.DecodeLastRune(raw)
+			if r == utf8.RuneError && size == 1 {
+				raw = raw[:len(raw)-1]
+				continue
+			}
+			break
+		}
+	}
+	preview := string(raw)
+	if !utf8.ValidString(preview) {
+		preview = strings.ToValidUTF8(preview, "\uFFFD")
+	}
+	previewSum := sha256.Sum256([]byte(preview))
+	return protocol.ArtifactPreview{
+		V: protocol.Version, ArtifactID: a.ID, MissionID: a.MissionID, MediaType: a.MediaType,
+		Digest: a.Digest, Bytes: a.Bytes, Preview: preview, PreviewBytes: len(preview),
+		PreviewSHA256: hex.EncodeToString(previewSum[:]), Truncated: truncated,
+	}, nil
+}
+
+type PostMessageInput struct {
+	MissionID   string `json:"mission_id"`
+	AuthorID    string `json:"author_id,omitempty"`
+	Text        string `json:"text"`
+	ExpectedRev int64  `json:"expected_rev"`
+}
+
+type PostMessageResult struct {
+	Message  protocol.MessageView `json:"message"`
+	Rev      int64                `json:"rev"`
+	EventSeq int64                `json:"event_seq"`
+}
+
+// PostMessage appends a human chat message with optimistic mission revision
+// checking. Device command idempotency lives in the unified command router.
+func (h *Hub) PostMessage(ctx context.Context, in PostMessageInput) (PostMessageResult, error) {
+	if in.AuthorID == "" {
+		in.AuthorID = "local-human"
+	}
+	var out PostMessageResult
+	err := h.st.Write(ctx, func(q *store.Queries) error {
+		var pe *protocol.Error
+		out, pe = h.postMessageTx(ctx, q, in, h.nowMS())
+		if pe != nil {
+			return pe
+		}
+		return nil
+	})
+	if err != nil {
+		return PostMessageResult{}, err
+	}
+	h.notify.Broadcast()
+	return out, nil
+}
+
+func (h *Hub) postMessageTx(ctx context.Context, q *store.Queries, in PostMessageInput, now int64) (PostMessageResult, *protocol.Error) {
+	if !protocol.IsSafeRef(in.MissionID, 128) {
+		return PostMessageResult{}, protocol.E(protocol.CodeInvalidArgument, "mission_id is required")
+	}
+	if strings.TrimSpace(in.Text) == "" || len(in.Text) > maxPostMessageBytes {
+		return PostMessageResult{}, protocol.E(protocol.CodeInvalidArgument, "text is required and bounded")
+	}
+	if !protocol.IsSafeRef(in.AuthorID, 128) {
+		return PostMessageResult{}, protocol.E(protocol.CodeInvalidArgument, "author_id is invalid")
+	}
+	ctrl, err := q.GetControl(ctx)
+	if err != nil {
+		return PostMessageResult{}, protocol.E(protocol.CodeUnavailable, "control state unavailable")
+	}
+	if ctrl.Stopped {
+		return PostMessageResult{}, protocol.E(protocol.CodeStopped, "hub is stopped")
+	}
+	m, err := q.GetMission(ctx, in.MissionID)
+	if errors.Is(err, store.ErrNotFound) {
+		return PostMessageResult{}, protocol.E(protocol.CodeNotFound, "mission not found")
+	}
+	if err != nil {
+		return PostMessageResult{}, protocol.E(protocol.CodeUnavailable, "mission unavailable")
+	}
+	if m.Rev != in.ExpectedRev {
+		return PostMessageResult{}, protocol.E(protocol.CodeStaleRev, "mission revision is stale")
+	}
+	msgID, err := idOrError("msg")
+	if err != nil {
+		return PostMessageResult{}, protocol.E(protocol.CodeInternal, "message id could not be generated")
+	}
+	opID, err := idOrError("op")
+	if err != nil {
+		return PostMessageResult{}, protocol.E(protocol.CodeInternal, "operation id could not be generated")
+	}
+	body := string(marshalRaw(map[string]any{"text": in.Text}))
+	if err := q.InsertMessage(ctx, store.Message{
+		ID: msgID, MissionID: m.ID, AuthorID: in.AuthorID, Kind: "chat.human",
+		BodyJSON: body, OpID: opID, CreatedAt: now,
+	}); err != nil {
+		return PostMessageResult{}, protocol.E(protocol.CodeUnavailable, "message could not be stored")
+	}
+	m.Rev++
+	m.UpdatedAt = now
+	if err := q.SaveMission(ctx, m); err != nil {
+		return PostMessageResult{}, protocol.E(protocol.CodeUnavailable, "mission could not be updated")
+	}
+	view := protocol.MessageView{
+		ID: msgID, MissionID: m.ID, AuthorID: in.AuthorID, Kind: "chat.human",
+		Body: json.RawMessage(body), OpID: opID, CreatedAt: nowRFC(now),
+	}
+	evt := &store.Event{
+		MissionID: m.ID, Kind: "message.appended", EntityRef: msgID, EntityRev: 1, OpID: opID,
+		ProjectionJSON: string(marshalRaw(map[string]any{"message": view})), At: now,
+	}
+	if err := q.AppendEvent(ctx, evt); err != nil {
+		return PostMessageResult{}, protocol.E(protocol.CodeUnavailable, "message event could not be stored")
+	}
+	return PostMessageResult{Message: view, Rev: m.Rev, EventSeq: evt.Seq}, nil
+}
+
+// gateDecisionEventSeq returns the newest approval/rejection event sequence
+// for an exact gate revision, used to align blocking ask_human receipts.
+func (h *Hub) gateDecisionEventSeq(ctx context.Context, g store.Gate) int64 {
+	var seq int64
+	err := h.st.Read(ctx, func(q *store.Queries) error {
+		var e error
+		seq, e = q.EventSeqForEntityRev(ctx, "gate.changed", g.ID, g.Rev)
+		return e
+	})
+	if err != nil {
+		return 0
+	}
+	return seq
+}

@@ -51,6 +51,11 @@ type Hub struct {
 	// never happened.
 	failClosed atomic.Bool
 	closeOnce  sync.Once
+	// cmdMu serializes unified device commands so the idempotency check and
+	// mutation cannot race within this process.
+	cmdMu        sync.Mutex
+	revokeHookMu sync.Mutex
+	revokeHook   func(deviceID string)
 }
 
 func NewHub(st *store.Store, opts Options) (*Hub, error) {

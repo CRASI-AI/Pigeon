@@ -3,7 +3,7 @@ package store
 // currentSchemaVersion is stored in SQLite's PRAGMA user_version. Wave 1 ships
 // one additive baseline schema; future waves bump this constant and append
 // migrations rather than editing historical DDL in place.
-const currentSchemaVersion = 1
+const currentSchemaVersion = 2
 
 const schemaV1 = `
 CREATE TABLE IF NOT EXISTS control_state (
@@ -200,4 +200,20 @@ CREATE INDEX IF NOT EXISTS ix_operations_run_turn ON operations(run_id, turn_id)
 CREATE INDEX IF NOT EXISTS ix_operations_run_kind ON operations(run_id, kind, state);
 CREATE INDEX IF NOT EXISTS ix_events_mission_seq ON events(mission_id, seq);
 CREATE INDEX IF NOT EXISTS ix_events_entity ON events(kind, entity_ref);
+`
+
+// schemaV2 is additive only: Wave 1's historical DDL above stays untouched.
+// Pairing codes are short-lived, single-use secrets, so only their SHA-256
+// digests are stored.
+const schemaV2 = `
+CREATE TABLE IF NOT EXISTS pairings (
+  code_hash TEXT PRIMARY KEY,
+  expires_at INTEGER NOT NULL,
+  name TEXT NOT NULL DEFAULT '',
+  platform TEXT NOT NULL DEFAULT '',
+  used_at INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS ix_pairings_expires ON pairings(expires_at);
 `

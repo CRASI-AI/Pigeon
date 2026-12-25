@@ -200,7 +200,14 @@ func (h *Hub) handleAskHuman(ctx context.Context, claims tokenClaims, req *proto
 	}
 	// The gate became terminal during the bounded wait. Update the receipt in
 	// a new short transaction so idempotent replay returns the resolved view.
-	final := protocol.NewReceipt(req.MsgID, opID, protocol.StatusOK, gateView(g), initial.EventSeq)
+	// Use the decision event sequence (not the original gate-created sequence)
+	// so a device that resumes from the receipt's cursor also observes the
+	// gate.changed event it just learned about.
+	finalSeq := initial.EventSeq
+	if seq := h.gateDecisionEventSeq(ctx, g); seq > 0 {
+		finalSeq = seq
+	}
+	final := protocol.NewReceipt(req.MsgID, opID, protocol.StatusOK, gateView(g), finalSeq)
 	if ctx.Err() == nil {
 		_ = h.storeFinalGateReceipt(ctx, claims, opID, g, final)
 	}
