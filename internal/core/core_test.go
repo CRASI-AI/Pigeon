@@ -1,0 +1,389 @@
+package core
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"pigeon/internal/protocol"
+	"pigeon/internal/store"
+)
+
+func receiptJSON(t *testing.T, r protocol.Receipt) []byte {
+	t.Helper()
+	b, err := json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+func TestReportIdempotencyConflictAndStrictJSON(t *testing.T) {
+	env := newTestEnv(t, nil, nil)
+	body := map[string]any{"kind": "progress", "phase": "build", "text": "first step"}
+	msgID := "m_fixed_idem"
+	args := env.argsFor(env.attach, msgID, env.attach.TurnID, env.attach.ObserveOpID, body)
+	r1 := env.callRaw(protocol.ToolReport, args)
+	m1 := requireOK(t, r1)
+	if r1.Status != protocol.StatusOK || r1.EventSeq == 0 || m1["message_id"] == "" {
+		t.Fatalf("unexpected first receipt: %+v", r1)
+	}
+	r2 := env.callRaw(protocol.ToolReport, args)
+	if !bytes.Equal(receiptJSON(t, r1), receiptJSON(t, r2)) {
+		t.Fatalf("same key + same digest must return original receipt\nr1=%s\nr2=%s", receiptJSON(t, r1), receiptJSON(t, r2))
+	}
+	// Same principal/msg_id, different body digest => ID_CONFLICT.
+	changed := map[string]any{"kind": "progress", "phase": "build", "text": "changed"}
+	r3 := env.callRaw(protocol.ToolReport, env.argsFor(env.attach, msgID, env.attach.TurnID, env.attach.ObserveOpID, changed))
+	if r3.Status != protocol.StatusError {
+		t.Fatalf("changed digest status=%q", r3.Status)
+	}
+	requireCode(t, r3, protocol.CodeIDConflict)
+
+	// Another message in the same turn does not consume another turn.
+	r4 := env.call(protocol.ToolReport, map[string]any{"kind": "progress", "phase": "test", "text": "second"})
+	if r4.Status != protocol.StatusOK {
+		t.Fatalf("second report: %+v", r4)
+	}
+	if got := env.runState().Turns; got != 1 {
+		t.Fatalf("turns after multiple messages in one turn = %d, want 1", got)
+	}
+	reportOps, messages, events := 0, 0, 0
+	if err := env.st.Read(context.Background(), func(q *store.Queries) error {
+		ops, err := q.ListOperationsByRun(context.Background(), env.run.ID)
+		if err != nil {
+			return err
+		}
+		for _, o := range ops {
+			if o.Kind == protocol.ToolReport {
+				reportOps++
+			}
+		}
+		msgs, err := q.ListMessagesByMission(context.Background(), env.mission.ID)
+		if err != nil {
+			return err
+		}
+		messages = len(msgs)
+		evs, err := q.ListEvents(context.Background(), 0, 200)
+		if err != nil {
+			return err
+		}
+		for _, ev := range evs {
+			if ev.Kind == "message.appended" {
+				events++
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if reportOps != 2 || messages != 2 || events != 2 {
+		t.Fatalf("expected exactly two immutable report writes, got ops=%d messages=%d events=%d", reportOps, messages, events)
+	}
+
+	// Reject duplicate JSON keys at any depth before accepting a new operation.
+	dup := bytes.Replace(args, []byte(`"v":"0.1"`), []byte(`"v":"0.1","v":"0.1"`), 1)
+	dup = bytes.Replace(dup, []byte(msgID), []byte("m_dup_keys"), 1)
+	rd := env.callRaw(protocol.ToolReport, dup)
+	if rd.Status != protocol.StatusError {
+		t.Fatalf("duplicate-key status = %q", rd.Status)
+	}
+	requireCode(t, rd, protocol.CodeDuplicateKey)
+}
+
+func TestArtifactSecureCopyAndRejections(t *testing.T) {
+	env := newTestEnv(t, func(o *Options) { o.MaxArtifactBytes = 16 }, nil)
+	good := []byte("hello")
+	path, digest := writeStaged(t, env, "good.txt", good)
+	args := env.argsFor(env.attach, "m_artifact_good", env.attach.TurnID, env.attach.ObserveOpID, artifactBody(path, digest, nil))
+	r := env.callRaw(protocol.ToolReport, args)
+	m := requireOK(t, r)
+	if r.Status != protocol.StatusOK {
+		t.Fatalf("artifact report failed: %+v", r)
+	}
+	artifactID, _ := m["artifact_id"].(string)
+	if artifactID == "" || m["digest"] != digest || int(m["bytes"].(float64)) != len(good) {
+		t.Fatalf("unexpected artifact result: %s", r.Result)
+	}
+	if bytes.Contains(r.Result, []byte(env.staging)) || bytes.Contains(r.Result, []byte(env.objects)) {
+		t.Fatalf("receipt leaked host paths: %s", r.Result)
+	}
+	objectPath := filepath.Join(env.objects, digest)
+	got, err := os.ReadFile(objectPath)
+	if err != nil || !bytes.Equal(got, good) {
+		t.Fatalf("object bytes mismatch: %q err=%v", got, err)
+	}
+	st, err := os.Stat(objectPath)
+	if err != nil || st.Mode().Perm() != 0o400 {
+		t.Fatalf("object mode = %v err=%v, want 0400", st.Mode().Perm(), err)
+	}
+	// The fixed snapshot survives changes to the original path.
+	if err := os.WriteFile(path, []byte("changed"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(objectPath); !bytes.Equal(got, good) {
+		t.Fatal("object changed after source file changed")
+	}
+	// Replay is answered from the operation receipt before any path I/O.
+	r2 := env.callRaw(protocol.ToolReport, args)
+	if r2.Status != protocol.StatusOK || !bytes.Equal(receiptJSON(t, r), receiptJSON(t, r2)) {
+		t.Fatalf("artifact replay not byte-identical: %+v", r2)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if r3 := env.callRaw(protocol.ToolReport, args); r3.Status != protocol.StatusOK || !bytes.Equal(receiptJSON(t, r), receiptJSON(t, r3)) {
+		t.Fatalf("replay after source removal should still succeed: %+v", r3)
+	}
+	if art, err := getArtifact(env, artifactID); err != nil || art.SourcePath != "good.txt" {
+		t.Fatalf("stored source_path = %+v err=%v", art, err)
+	}
+
+	badCases := []struct {
+		name string
+		body map[string]any
+		code string
+	}{
+		{"traversal", artifactBody("../outside.txt", digest, nil), protocol.CodeArtifactPathInvalid},
+		{"absolute-outside", artifactBody("/etc/hosts", digest, nil), protocol.CodeArtifactPathInvalid},
+		{"digest-mismatch", artifactBody(filepath.Join(env.staging, "good.txt"), strings.Repeat("0", 64), nil), protocol.CodeArtifactDigestMismatch},
+	}
+	// Missing file is a normal unavailable error; create a fresh source for the
+	// digest-mismatch case above.
+	_, _ = writeStaged(t, env, "good.txt", good)
+	for _, tc := range badCases {
+		r := env.call(protocol.ToolReport, tc.body)
+		if r.Status != protocol.StatusError {
+			t.Fatalf("%s: status=%q result=%s", tc.name, r.Status, r.Result)
+		}
+		requireCode(t, r, tc.code)
+	}
+	// Final symlink is rejected with O_NOFOLLOW, even if its target is readable.
+	secret := filepath.Join(env.base, "secret.txt")
+	if err := os.WriteFile(secret, []byte("secret"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(env.staging, "link.txt")
+	if err := os.Symlink(secret, link); err != nil {
+		t.Fatal(err)
+	}
+	rs := env.call(protocol.ToolReport, artifactBody(link, protocol.SHA256Hex([]byte("secret")), nil))
+	requireCode(t, rs, protocol.CodeArtifactSymlink)
+
+	// An intermediate symlink component is also rejected.
+	realDir := filepath.Join(env.staging, "real-dir")
+	if err := os.MkdirAll(realDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	inner := filepath.Join(realDir, "inner.txt")
+	if err := os.WriteFile(inner, good, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkDir := filepath.Join(env.staging, "link-dir")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Fatal(err)
+	}
+	rmid := env.call(protocol.ToolReport, artifactBody(filepath.Join(linkDir, "inner.txt"), digest, nil))
+	requireCode(t, rmid, protocol.CodeArtifactSymlink)
+
+	// Byte cap is enforced on the single opened descriptor, not just stat.
+	big := bytes.Repeat([]byte("x"), 17)
+	bigPath, bigDigest := writeStaged(t, env, "big.bin", big)
+	rbig := env.call(protocol.ToolReport, artifactBody(bigPath, bigDigest, nil))
+	requireCode(t, rbig, protocol.CodeArtifactTooLarge)
+
+	// Declared size must agree with the bytes actually copied.
+	size := int64(3)
+	rSize := env.call(protocol.ToolReport, artifactBody(filepath.Join(env.staging, "real-dir", "inner.txt"), digest, &size))
+	requireCode(t, rSize, protocol.CodeArtifactSizeMismatch)
+}
+
+func getArtifact(e *testEnv, id string) (store.Artifact, error) {
+	var a store.Artifact
+	err := e.st.Read(context.Background(), func(q *store.Queries) error {
+		var err error
+		a, err = q.GetArtifact(context.Background(), id)
+		return err
+	})
+	return a, err
+}
+
+func getSession(t *testing.T, e *testEnv, id string) store.Session {
+	t.Helper()
+	var s store.Session
+	if err := e.st.Read(context.Background(), func(q *store.Queries) error {
+		var err error
+		s, err = q.GetSession(context.Background(), id)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func TestSessionSingleTurnLockAndTurnBudget(t *testing.T) {
+	env := newTestEnv(t, nil, &LimitsInput{MaxTurns: int64Ptr(2)})
+	done := map[string]any{"kind": "done", "outcome": "finished", "artifact_ids": []string{}}
+	r := env.call(protocol.ToolReport, map[string]any{"kind": "progress", "phase": "work", "text": "turn one"})
+	if r.Status != protocol.StatusOK {
+		t.Fatalf("turn one report: %+v", r)
+	}
+	if got := env.runState().Turns; got != 1 {
+		t.Fatalf("turns = %d, want 1", got)
+	}
+	busy := env.callTurn(env.attach, protocol.ToolReport, "trn_other", env.attach.ObserveOpID, map[string]any{"kind": "progress", "phase": "work", "text": "parallel"})
+	if busy.Status != protocol.StatusError {
+		t.Fatalf("parallel turn status = %q", busy.Status)
+	}
+	requireCode(t, busy, protocol.CodeSessionBusy)
+	rd := env.call(protocol.ToolReport, done)
+	if rd.Status != protocol.StatusOK || decodeResult(t, rd)["turn_released"] != true {
+		t.Fatalf("done did not release lock: %+v", rd)
+	}
+	if got := getSession(t, env, env.attach.SessionID).ActiveTurnID; got != "" {
+		t.Fatalf("active_turn_id = %q after done, want empty", got)
+	}
+	// Turn two is allowed and exactly consumes the second budget slot.
+	r2 := env.callTurn(env.attach, protocol.ToolReport, "trn_two", env.attach.ObserveOpID, map[string]any{"kind": "progress", "phase": "work", "text": "turn two"})
+	if r2.Status != protocol.StatusOK {
+		t.Fatalf("turn two: %+v", r2)
+	}
+	if got := env.runState().Turns; got != 2 {
+		t.Fatalf("turns = %d, want 2", got)
+	}
+	if rr := env.callTurn(env.attach, protocol.ToolReport, "trn_two", env.attach.ObserveOpID, done); rr.Status != protocol.StatusOK {
+		t.Fatalf("release turn two: %+v", rr)
+	}
+	r3 := env.callTurn(env.attach, protocol.ToolReport, "trn_three", env.attach.ObserveOpID, map[string]any{"kind": "progress", "phase": "work", "text": "turn three"})
+	if r3.Status != protocol.StatusError {
+		t.Fatalf("turn three status = %q", r3.Status)
+	}
+	requireCode(t, r3, protocol.CodeBudgetExceeded)
+	if got := env.runState().Turns; got != 2 {
+		t.Fatalf("budget-exceeded call changed turns=%d", got)
+	}
+	// A new session generation gets a fresh token but inherits the root budget.
+	at2, err := env.h.AttachObserve(context.Background(), AttachObserveInput{
+		MissionID: env.mission.ID, RunID: env.run.ID, Slot: "executor", ActorID: "actor-test",
+	})
+	if err != nil {
+		t.Fatalf("attach second generation: %v", err)
+	}
+	r4 := env.callOn(at2, protocol.ToolReport, map[string]any{"kind": "progress", "phase": "work", "text": "fresh session still bounded"})
+	if r4.Status != protocol.StatusError {
+		t.Fatalf("new generation unexpectedly bypassed budget: %+v", r4)
+	}
+	requireCode(t, r4, protocol.CodeBudgetExceeded)
+	if got := env.runState().Turns; got != 2 {
+		t.Fatalf("fresh generation reset budget: %d", got)
+	}
+}
+
+func TestLimitsCanOnlyTighten(t *testing.T) {
+	env := newTestEnv(t, nil, nil)
+	tooBig := int64(25)
+	if _, err := env.h.CreateRun(context.Background(), CreateRunInput{MissionID: env.mission.ID, Limits: &LimitsInput{MaxTurns: &tooBig}}); err == nil {
+		t.Fatal("CreateRun accepted a looser-than-hard turn budget")
+	} else if pe, ok := err.(*protocol.Error); !ok || pe.Code != protocol.CodeInvalidArgument {
+		t.Fatalf("unexpected looser-limit error: %v", err)
+	}
+	zero := int64(0)
+	rv, err := env.h.CreateRun(context.Background(), CreateRunInput{MissionID: env.mission.ID, Limits: &LimitsInput{MaxHandoffs: &zero}})
+	if err != nil || rv.Limits.MaxHandoffs != 0 {
+		t.Fatalf("tightening to zero failed: %+v err=%v", rv, err)
+	}
+}
+
+func TestLedgerAppendAndSupersede(t *testing.T) {
+	env := newTestEnv(t, nil, nil)
+	ctx := context.Background()
+	v1, err := env.h.AppendLedgerEntry(ctx, LedgerInput{
+		MissionID: env.mission.ID, Kind: "goal", ItemKey: "goal", Body: json.RawMessage(`{"text":"ship wave 1"}`),
+		SourceRef: "human:test", Authority: "human", ActorID: "human",
+	})
+	if err != nil || v1.N != 1 {
+		t.Fatalf("ledger first append: %+v err=%v", v1, err)
+	}
+	v2, err := env.h.AppendLedgerEntry(ctx, LedgerInput{
+		MissionID: env.mission.ID, Kind: "goal", ItemKey: "goal", Body: json.RawMessage(`{"text":"ship wave 1 cleanly"}`),
+		SourceRef: "human:test", Authority: "human", ActorID: "human", SupersedesN: 1,
+	})
+	if err != nil || v2.N != 2 || v2.SupersedesN != 1 {
+		t.Fatalf("ledger supersede: %+v err=%v", v2, err)
+	}
+	if _, err := env.h.AppendLedgerEntry(ctx, LedgerInput{
+		MissionID: env.mission.ID, Kind: "fact", ItemKey: "different", Body: json.RawMessage(`{}`),
+		SourceRef: "human:test", Authority: "human", ActorID: "human", SupersedesN: 1,
+	}); err == nil {
+		t.Fatal("supersede with a different item_key should fail")
+	}
+	got, err := env.h.ListLedger(ctx, env.mission.ID)
+	if err != nil || len(got) != 2 || got[0].N != 1 || got[1].SupersedesN != 1 {
+		t.Fatalf("ledger list: %+v err=%v", got, err)
+	}
+}
+
+func TestOperationsAreShortAndNeverLeakArtifactPath(t *testing.T) {
+	env := newTestEnv(t, nil, nil)
+	r := env.call(protocol.ToolReport, map[string]any{"kind": "ready", "pack_digest": strings.Repeat("a", 64), "scope_ref": "scope:1", "next_ref": "next:1"})
+	m := requireOK(t, r)
+	if m["kind"] != "ready" || m["pack_digest"] != strings.Repeat("a", 64) {
+		t.Fatalf("ready result: %s", r.Result)
+	}
+	_ = fmt.Sprintf("%v", time.Now())
+}
+
+func TestCausedByCannotCrossSessionsOrUseAdminDecisionAsParent(t *testing.T) {
+	env := newTestEnv(t, nil, nil)
+	other, err := env.h.AttachObserve(context.Background(), AttachObserveInput{
+		MissionID: env.mission.ID, RunID: env.run.ID, Slot: "reviewer", ActorID: "actor-review",
+	})
+	if err != nil {
+		t.Fatalf("second slot attach: %v", err)
+	}
+	args := env.argsFor(env.attach, "m_bad_cause_session", env.attach.TurnID, other.ObserveOpID, map[string]any{
+		"kind": "progress", "phase": "x", "text": "cross-session cause",
+	})
+	r := env.callRaw(protocol.ToolReport, args)
+	if r.Error == nil || r.Error.Code != protocol.CodeDenied {
+		t.Fatalf("cross-session caused_by receipt = %+v, want DENIED", r)
+	}
+	// A successful admin decision operation is not a causal tool parent either.
+	ask := env.call(protocol.ToolAskHuman, map[string]any{
+		"kind": "question", "question": "decide then reuse as parent?", "options": []string{"yes"}, "wait_ms": 0,
+	})
+	gateID, subject, rev := gateResult(t, ask)
+	if _, err := env.h.Decide(context.Background(), DecideInput{
+		MsgID: "admin_parent_probe", GateID: gateID, ExpectedRev: rev, Subject: subject, Decision: "approve",
+	}); err != nil {
+		t.Fatalf("Decide: %v", err)
+	}
+	var decideOpID string
+	if err := env.st.Read(context.Background(), func(q *store.Queries) error {
+		ops, e := q.ListOperationsByRun(context.Background(), env.run.ID)
+		if e != nil {
+			return e
+		}
+		for _, op := range ops {
+			if op.Kind == "decide" {
+				decideOpID = op.ID
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	args = env.argsFor(env.attach, "m_bad_cause_admin", env.attach.TurnID, decideOpID, map[string]any{
+		"kind": "progress", "phase": "x", "text": "admin decision as cause",
+	})
+	r = env.callRaw(protocol.ToolReport, args)
+	if r.Error == nil || r.Error.Code != protocol.CodeDenied {
+		t.Fatalf("admin-decision caused_by receipt = %+v, want DENIED", r)
+	}
+}

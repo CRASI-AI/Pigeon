@@ -1,0 +1,287 @@
+package core
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"pigeon/internal/protocol"
+	"pigeon/internal/store"
+)
+
+func leaseCode(err error) string {
+	var pe *protocol.Error
+	if errors.As(err, &pe) {
+		return pe.Code
+	}
+	return ""
+}
+
+func TestLeaseFenceMonotonicOwnershipExpiryAndRelease(t *testing.T) {
+	env := newTestEnv(t, nil, nil)
+	ctx := context.Background()
+	at2, err := env.h.AttachObserve(ctx, AttachObserveInput{
+		MissionID: env.mission.ID, RunID: env.run.ID, Slot: "reviewer", ActorID: "actor-review",
+	})
+	if err != nil {
+		t.Fatalf("second slot attach: %v", err)
+	}
+	w := "repo:test"
+	l1, err := env.h.AcquireLease(ctx, w, env.attach.SessionID, env.attach.TurnID, time.Minute)
+	if err != nil || l1.Fence != 1 {
+		t.Fatalf("first grant: %+v err=%v", l1, err)
+	}
+	same, err := env.h.AcquireLease(ctx, w, env.attach.SessionID, env.attach.TurnID, time.Minute)
+	if err != nil || same.Fence != l1.Fence || same.Rev <= l1.Rev {
+		t.Fatalf("same-owner renewal should keep fence: %+v err=%v", same, err)
+	}
+	if _, err := env.h.AcquireLease(ctx, w, at2.SessionID, at2.TurnID, time.Minute); leaseCode(err) != protocol.CodeLeaseBusy {
+		t.Fatalf("contending writer err=%v, want LEASE_BUSY", err)
+	}
+	if err := env.h.CheckLease(ctx, w, env.attach.SessionID, env.attach.TurnID, l1.Fence); err != nil {
+		t.Fatalf("live lease check: %v", err)
+	}
+	if err := env.h.ReleaseLease(ctx, w, at2.SessionID, at2.TurnID, l1.Fence); leaseCode(err) != protocol.CodeLeaseStale {
+		t.Fatalf("wrong-owner release err=%v", err)
+	}
+	if err := env.h.ReleaseLease(ctx, w, env.attach.SessionID, env.attach.TurnID, l1.Fence); err != nil {
+		t.Fatalf("release first: %v", err)
+	}
+	if err := env.h.CheckLease(ctx, w, env.attach.SessionID, env.attach.TurnID, l1.Fence); leaseCode(err) != protocol.CodeLeaseStale {
+		t.Fatalf("check after release err=%v", err)
+	}
+	l2, err := env.h.AcquireLease(ctx, w, at2.SessionID, at2.TurnID, 20*time.Millisecond)
+	if err != nil || l2.Fence != l1.Fence+1 {
+		t.Fatalf("second grant fence=%d want %d err=%v", l2.Fence, l1.Fence+1, err)
+	}
+	if err := env.h.CheckLease(ctx, w, env.attach.SessionID, env.attach.TurnID, l1.Fence); leaseCode(err) != protocol.CodeLeaseStale {
+		t.Fatalf("old fence check err=%v", err)
+	}
+	if err := env.h.ReleaseLease(ctx, w, at2.SessionID, at2.TurnID, l2.Fence); err != nil {
+		t.Fatalf("release second: %v", err)
+	}
+	l3, err := env.h.AcquireLease(ctx, w, env.attach.SessionID, env.attach.TurnID, 20*time.Millisecond)
+	if err != nil || l3.Fence != l2.Fence+1 {
+		t.Fatalf("third grant: %+v err=%v", l3, err)
+	}
+	// Expiry alone denies the old writer; a later new owner receives the next fence.
+	time.Sleep(60 * time.Millisecond)
+	if err := env.h.CheckLease(ctx, w, env.attach.SessionID, env.attach.TurnID, l3.Fence); leaseCode(err) != protocol.CodeLeaseExpired {
+		t.Fatalf("expired lease check err=%v", err)
+	}
+	l4, err := env.h.AcquireLease(ctx, w, at2.SessionID, at2.TurnID, time.Minute)
+	if err != nil || l4.Fence != l3.Fence+1 {
+		t.Fatalf("post-expiry grant fence=%d want %d err=%v", l4.Fence, l3.Fence+1, err)
+	}
+}
+
+func TestKillSwitchPersistsInvalidatesAndRearm(t *testing.T) {
+	env := newTestEnv(t, nil, nil)
+	ctx := context.Background()
+
+	_, artifactID := env.reportArtifact("kill.txt", []byte("kill-switch artifact"))
+	hr := env.call(protocol.ToolHandoff, handoffBody(artifactID))
+	if hr.Status != protocol.StatusQueued {
+		t.Fatalf("handoff before kill: %+v", hr)
+	}
+	a1 := env.call(protocol.ToolAskHuman, map[string]any{
+		"kind": "plan", "question": "approve plan one?", "proposal_ref": "plan-one",
+		"options": []string{"yes", "no"}, "wait_ms": 0,
+	})
+	g1ID, _, _ := gateResult(t, a1)
+	g1 := env.gate(g1ID)
+	if _, err := env.h.Decide(ctx, DecideInput{GateID: g1.ID, ExpectedRev: g1.Rev, Subject: g1.SubjectHash, Decision: "approve"}); err != nil {
+		t.Fatalf("approve gate one: %v", err)
+	}
+	lease1, err := env.h.AcquireLease(ctx, "repo:test", env.attach.SessionID, env.attach.TurnID, time.Minute)
+	if err != nil {
+		t.Fatalf("lease before kill: %v", err)
+	}
+	a2 := env.call(protocol.ToolAskHuman, map[string]any{
+		"kind": "question", "question": "leave this pending?", "options": []string{"yes"}, "wait_ms": 0,
+	})
+	g2ID, _, _ := gateResult(t, a2)
+
+	oldEpoch := env.attach.Epoch
+	stop, err := env.h.Stop(ctx, "unit-test kill")
+	if err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if !stop.Stopped || stop.Epoch != oldEpoch+1 {
+		t.Fatalf("Stop view=%+v, old epoch=%d", stop, oldEpoch)
+	}
+	stopAgain, err := env.h.Stop(ctx, "repeat")
+	if err != nil || !stopAgain.Stopped || stopAgain.Epoch != stop.Epoch || stopAgain.Rev != stop.Rev {
+		t.Fatalf("repeated Stop must be idempotent: %+v err=%v", stopAgain, err)
+	}
+	// Both the approved-but-unconsumed gate and the pending gate are invalidated.
+	for _, id := range []string{g1ID, g2ID} {
+		g := env.gate(id)
+		if g.State != "invalidated" {
+			t.Fatalf("gate %s after kill = %q, want invalidated", id, g.State)
+		}
+	}
+	var leaseAfter store.Lease
+	if err := env.st.Read(ctx, func(q *store.Queries) error {
+		var e error
+		leaseAfter, e = q.GetLease(ctx, "repo:test")
+		return e
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if leaseAfter.State != "invalidated" {
+		t.Fatalf("lease after kill state=%q", leaseAfter.State)
+	}
+	cancelled := false
+	for _, op := range env.operations() {
+		if op.Kind == protocol.ToolHandoff && op.State == "cancelled" {
+			cancelled = true
+		}
+	}
+	if !cancelled {
+		t.Fatal("queued handoff operation was not cancelled by Stop")
+	}
+	// Old tokens are immediately denied with STOPPED.
+	denied := env.call(protocol.ToolReport, map[string]any{"kind": "progress", "phase": "x", "text": "after stop"})
+	requireCode(t, denied, protocol.CodeStopped)
+	if _, err := env.h.Rearm(ctx, oldEpoch); leaseCode(err) != protocol.CodeStaleEpoch {
+		t.Fatalf("rearm with old epoch err=%v", err)
+	}
+	if c, _ := env.h.ControlState(ctx); !c.Stopped {
+		t.Fatal("failed rearm cleared stopped state")
+	}
+	rearm, err := env.h.Rearm(ctx, stop.Epoch)
+	if err != nil || rearm.Stopped || rearm.Epoch != stop.Epoch {
+		t.Fatalf("rearm: %+v err=%v", rearm, err)
+	}
+	// The old token remains revoked after rearm; a fresh generation is required.
+	requireCode(t, env.call(protocol.ToolReport, map[string]any{"kind": "progress", "phase": "x", "text": "old token after rearm"}), protocol.CodeStaleEpoch)
+
+	at2, err := env.h.AttachObserve(ctx, AttachObserveInput{
+		MissionID: env.mission.ID, RunID: env.run.ID, Slot: "executor", ActorID: "actor-test",
+	})
+	if err != nil {
+		t.Fatalf("attach after rearm: %v", err)
+	}
+	// Old gates are not revived for the new session generation.
+	oldGate := env.callOn(at2, protocol.ToolGateWait, map[string]any{"gate_id": g1ID, "wait_ms": 0})
+	requireCode(t, oldGate, protocol.CodeNotFound)
+	l2, err := env.h.AcquireLease(ctx, "repo:test", at2.SessionID, at2.TurnID, time.Minute)
+	if err != nil || l2.Fence != lease1.Fence+1 {
+		t.Fatalf("lease fence after rearm=%d want %d err=%v", l2.Fence, lease1.Fence+1, err)
+	}
+	if err := env.h.CheckLease(ctx, "repo:test", env.attach.SessionID, env.attach.TurnID, lease1.Fence); leaseCode(err) != protocol.CodeLeaseStale {
+		t.Fatalf("old fence after rearm err=%v", err)
+	}
+	if err := env.h.CheckLease(ctx, "repo:test", at2.SessionID, at2.TurnID, l2.Fence); err != nil {
+		t.Fatalf("new lease after rearm: %v", err)
+	}
+
+	// A second kill persists stopped=true. Close and reopen the DB/Hub; there
+	// must be no automatic recovery or token restoration.
+	stop2, err := env.h.Stop(ctx, "persist stopped")
+	if err != nil {
+		t.Fatalf("second Stop: %v", err)
+	}
+	attach2Token := at2.Token
+	if err := env.st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st2, err := store.Open(ctx, env.dbPath)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	defer st2.Close()
+	h2, err := NewHub(st2, Options{StagingDir: env.staging, ObjectsDir: env.objects})
+	if err != nil {
+		t.Fatalf("reopen hub: %v", err)
+	}
+	c2, err := h2.ControlState(ctx)
+	if err != nil || !c2.Stopped || c2.Epoch != stop2.Epoch {
+		t.Fatalf("after restart control=%+v err=%v; want stopped epoch=%d", c2, err, stop2.Epoch)
+	}
+	if _, err := h2.AttachObserve(ctx, AttachObserveInput{
+		MissionID: env.mission.ID, RunID: env.run.ID, Slot: "reviewer", ActorID: "new-after-restart",
+	}); leaseCode(err) != protocol.CodeStopped {
+		t.Fatalf("attach while restarted-stopped err=%v", err)
+	}
+	if _, err := h2.Rearm(ctx, stop2.Epoch-1); leaseCode(err) != protocol.CodeStaleEpoch {
+		t.Fatalf("restart wrong-epoch rearm err=%v", err)
+	}
+	if _, err := h2.Rearm(ctx, stop2.Epoch); err != nil {
+		t.Fatalf("restart rearm: %v", err)
+	}
+	// The in-memory token registry did not survive restart.
+	oldCall := h2.Call(ctx, attach2Token, protocol.ToolReport, env.argsFor(at2, "m_after_restart_old", at2.TurnID, at2.ObserveOpID, map[string]any{"kind": "progress", "phase": "x", "text": "old"}))
+	requireCode(t, oldCall, protocol.CodeUnauthenticated)
+	at3, err := h2.AttachObserve(ctx, AttachObserveInput{
+		MissionID: env.mission.ID, RunID: env.run.ID, Slot: "reviewer", ActorID: "new-after-restart",
+	})
+	if err != nil {
+		t.Fatalf("attach after restart rearm: %v", err)
+	}
+	rr := h2.Call(ctx, at3.Token, protocol.ToolReport, env.argsFor(at3, "m_after_restart_new", at3.TurnID, at3.ObserveOpID, map[string]any{"kind": "progress", "phase": "x", "text": "works"}))
+	if rr.Status != protocol.StatusOK {
+		t.Fatalf("fresh token after restart failed: %+v", rr)
+	}
+
+	// Capability tokens were never persisted, logged, or written to WAL.
+	files, _ := filepath.Glob(env.dbPath + "*")
+	for _, f := range files {
+		data, err := os.ReadFile(f)
+		if err != nil {
+			continue
+		}
+		for _, token := range []string{env.attach.Token, attach2Token, at3.Token} {
+			if bytes.Contains(data, []byte(token)) {
+				t.Fatalf("plaintext capability token found in SQLite file %s", filepath.Base(f))
+			}
+		}
+	}
+}
+
+func TestRecoverExpiresGatesLeasesAndCleansTempObjects(t *testing.T) {
+	env := newTestEnv(t, func(o *Options) { o.GateTTL = 25 * time.Millisecond }, nil)
+	ctx := context.Background()
+	r := env.call(protocol.ToolAskHuman, map[string]any{
+		"kind": "question", "question": "expire me", "options": []string{"yes"}, "wait_ms": 0,
+	})
+	if r.Status != protocol.StatusPending {
+		t.Fatalf("ask: %+v", r)
+	}
+	gateID, _, _ := gateResult(t, r)
+	if _, err := env.h.AcquireLease(ctx, "repo:test", env.attach.SessionID, env.attach.TurnID, 25*time.Millisecond); err != nil {
+		t.Fatalf("lease: %v", err)
+	}
+	orphan := filepath.Join(env.objects, ".tmp-orphan-from-crash")
+	if err := os.WriteFile(orphan, []byte("partial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(70 * time.Millisecond)
+	rep, err := env.h.Recover(ctx)
+	if err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	if rep.ExpiredGates < 1 || rep.ExpiredLeases < 1 || rep.TempObjectsRemoved < 1 {
+		t.Fatalf("recovery report = %+v, want gate+lease+temp", rep)
+	}
+	if _, err := os.Stat(orphan); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("orphan temp object still exists: %v", err)
+	}
+	g := env.gate(gateID)
+	if g.State != "expired" {
+		t.Fatalf("gate after recovery state=%q", g.State)
+	}
+	if _, err := env.h.Decide(ctx, DecideInput{
+		GateID: gateID, ExpectedRev: g.Rev, Subject: g.SubjectHash, Decision: "approve",
+	}); leaseCode(err) != protocol.CodeGateExpired {
+		t.Fatalf("decide on recovered expired gate err=%v", err)
+	}
+	if err := env.h.CheckLease(ctx, "repo:test", env.attach.SessionID, env.attach.TurnID, 1); leaseCode(err) != protocol.CodeLeaseExpired {
+		t.Fatalf("check recovered expired lease err=%v", err)
+	}
+}

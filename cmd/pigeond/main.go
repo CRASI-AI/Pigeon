@@ -1,0 +1,473 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
+
+	"pigeon/internal/core"
+	pigeonmcp "pigeon/internal/mcp"
+	"pigeon/internal/protocol"
+	"pigeon/internal/store"
+	"pigeon/internal/uds"
+	udsclient "pigeon/internal/uds/client"
+
+	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+const noProxyValue = "localhost,127.0.0.1,::1,*.local"
+
+const mainUsage = `pigeond — Pigeon Phase 1a Wave 1 local Hub
+
+Usage:
+  pigeond serve --data-dir <dir>
+      Start the single-instance Hub (SQLite WAL + private UDS at <dir>/pigeond.sock).
+  pigeond mcp --socket <path>
+      Start the stateless stdio MCP server. Capability token is read from PIGEON_TOKEN.
+  pigeond admin <command> --socket <path> [flags]
+      Commands: create-mission, create-run, attach-observe, decide, stop, rearm.
+      Run "pigeond admin help" for flags.
+
+Commands:
+  serve   Start pigeond, its SQLite kernel, recovery scan and 0700/0600 UDS service.
+  mcp     Expose exactly report, ask_human, gate_wait, handoff over stdio JSON-RPC.
+  admin   Local-only Wave 1 smoke operations over the private UDS.
+  help    Show this message.
+
+Environment:
+  PIGEON_TOKEN   Capability token read by "pigeond mcp" (never logged or persisted).
+  NO_PROXY is pinned per-process to localhost,127.0.0.1,::1,*.local; all local
+  traffic uses the Unix socket and never an HTTP proxy.
+`
+
+const adminUsage = `pigeond admin — local-only smoke operations over the private UDS
+
+Usage:
+  pigeond admin create-mission --socket <path> --title <title> --workspace-key <key> [--template-ref <ref>]
+  pigeond admin create-run --socket <path> --mission-id <id> [--policy-ref <ref>] [--scope-ref <ref>] [--baseline-ref <ref>] [--limits '<json>']
+  pigeond admin attach-observe --socket <path> --mission-id <id> --run-id <id> --slot <slot> [--actor-id <id>] [--native-ref <ref>] [--binding-ref <ref>] [--ttl-seconds <n>]
+  pigeond admin decide --socket <path> --gate-id <id> --expected-rev <n> --subject <sha256> --decision approve|reject [--msg-id <id>] [--reply-text <text>] [--selected-option <text>] [--decider-id <id>]
+  pigeond admin stop --socket <path> [--reason <text>]
+  pigeond admin rearm --socket <path> --epoch <current-epoch>
+  pigeond admin help
+
+All commands print {"ok":true,"result":...} on stdout. A business rejection prints
+{"ok":false,"error":{...}} on stderr and exits 1. Tokens are returned only by
+attach-observe; the Hub stores only an in-memory SHA-256 digest.
+`
+
+var errReported = errors.New("error already reported")
+
+func main() {
+	// Keep loopback safety explicit even though the only transport is UDS and
+	// the UDS client leaves Transport.Proxy nil.
+	_ = os.Setenv("NO_PROXY", noProxyValue)
+	_ = os.Setenv("no_proxy", noProxyValue)
+
+	if err := run(os.Args[1:]); err != nil {
+		if !errors.Is(err, errReported) {
+			fmt.Fprintln(os.Stderr, "pigeond:", err)
+		}
+		os.Exit(1)
+	}
+}
+
+func run(args []string) error {
+	if len(args) == 0 {
+		fmt.Fprint(os.Stderr, mainUsage)
+		return nil
+	}
+	switch args[0] {
+	case "help", "--help", "-h":
+		fmt.Print(mainUsage)
+		return nil
+	case "serve":
+		return runServe(args[1:])
+	case "mcp":
+		return runMCP(args[1:])
+	case "admin":
+		return runAdmin(args[1:])
+	default:
+		fmt.Fprint(os.Stderr, mainUsage)
+		return fmt.Errorf("unknown command %q", args[0])
+	}
+}
+
+func newFlagSet(name, usage string) *flag.FlagSet {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	fs.Usage = func() { fmt.Fprint(os.Stderr, usage) }
+	return fs
+}
+
+func runServe(args []string) error {
+	fs := newFlagSet("pigeond serve", `Usage: pigeond serve --data-dir <dir>
+
+Starts one local Hub: instance lock, SQLite WAL kernel, crash recovery scan,
+and private Unix-domain socket at <dir>/pigeond.sock (directory 0700, socket
+0600). State, including stopped=true after a Kill, survives restart.
+`)
+	dataDir := fs.String("data-dir", "", "private Hub data directory (required)")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if fs.NArg() != 0 || *dataDir == "" {
+		fs.Usage()
+		return errors.New("serve requires --data-dir and no positional arguments")
+	}
+	abs, err := uds.PrepareDataDir(*dataDir)
+	if err != nil {
+		return err
+	}
+	// The instance lock must be won before the SQLite file is opened. A losing
+	// second process never migrates or runs recovery against the same DB.
+	lock, err := uds.AcquireInstanceLock(abs)
+	if err != nil {
+		return err
+	}
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(abs, "pigeond.db"))
+	if err != nil {
+		_ = lock.Close()
+		return err
+	}
+	hub, err := core.NewHub(st, core.Options{})
+	if err != nil {
+		_ = st.Close()
+		_ = lock.Close()
+		return err
+	}
+	recovery, err := hub.Recover(ctx)
+	if err != nil {
+		_ = st.Close()
+		_ = lock.Close()
+		return fmt.Errorf("startup recovery failed: %w", err)
+	}
+	logger := log.New(os.Stderr, "pigeond: ", log.LstdFlags|log.LUTC)
+	unclean, err := uds.UncleanPreviousRun(abs)
+	if err != nil {
+		_ = st.Close()
+		_ = lock.Close()
+		return err
+	}
+	if unclean {
+		// Baseline fail-closed rule: a serve process that vanished without its
+		// clean-shutdown marker must make the next boot persist Stop before it
+		// can accept any new work. Rearm then requires this newly read epoch.
+		if _, err := hub.Stop(ctx, "startup: previous serve exited without clean shutdown"); err != nil {
+			_ = st.Close()
+			_ = lock.Close()
+			return fmt.Errorf("freeze after unclean previous run: %w", err)
+		}
+		logger.Printf("unclean previous run detected; persisted stopped=true and advanced epoch")
+	}
+	removeMarker, err := uds.MarkRunning(abs)
+	if err != nil {
+		_ = st.Close()
+		_ = lock.Close()
+		return err
+	}
+	defer func() {
+		if err := removeMarker(); err != nil {
+			logger.Printf("running marker cleanup: %v", err)
+		}
+	}()
+	srv, err := uds.ListenWithLock(abs, lock, hub, logger)
+	if err != nil {
+		_ = st.Close()
+		return err
+	}
+	ctrl, _ := hub.ControlState(ctx)
+	logger.Printf("serving socket=%s db=%s epoch=%d stopped=%v recovered=%+v", srv.SocketPath(), st.Path(), ctrl.Epoch, ctrl.Stopped, recovery)
+
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	shutdownDone := make(chan struct{})
+	go func() {
+		defer close(shutdownDone)
+		<-sigCtx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			logger.Printf("shutdown: %v", err)
+		}
+	}()
+	serveErr := srv.Serve()
+	stop()
+	<-shutdownDone
+	_ = st.Close()
+	if serveErr != nil {
+		return serveErr
+	}
+	return nil
+}
+
+func runMCP(args []string) error {
+	fs := newFlagSet("pigeond mcp", `Usage: pigeond mcp --socket <path>
+
+Runs the stateless official Go SDK MCP server over newline-delimited stdio
+JSON-RPC. Exactly four tools are exposed: report, ask_human, gate_wait, handoff.
+The capability token is read from PIGEON_TOKEN and only sent over the UDS.
+Only protocol messages are written to stdout; logs go to stderr.
+`)
+	socket := fs.String("socket", "", "path to pigeond serve socket (required)")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if fs.NArg() != 0 || *socket == "" {
+		fs.Usage()
+		return errors.New("mcp requires --socket and no positional arguments")
+	}
+	token := os.Getenv("PIGEON_TOKEN")
+	if token == "" {
+		return errors.New("PIGEON_TOKEN is required for pigeond mcp")
+	}
+	logger := log.New(os.Stderr, "pigeond-mcp: ", log.LstdFlags|log.LUTC)
+	client := udsclient.NewClient(*socket)
+	defer client.CloseIdleConnections()
+	server := pigeonmcp.NewServer(client, token, logger)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := server.Run(ctx, &sdk.StdioTransport{}); err != nil && !errors.Is(err, context.Canceled) {
+		return err
+	}
+	return nil
+}
+
+func runAdmin(args []string) error {
+	if len(args) == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
+		fmt.Fprint(os.Stdout, adminUsage)
+		if len(args) == 0 {
+			return nil
+		}
+		return nil
+	}
+	sub := args[0]
+	rest := args[1:]
+	switch sub {
+	case "create-mission":
+		return adminCreateMission(rest)
+	case "create-run":
+		return adminCreateRun(rest)
+	case "attach-observe":
+		return adminAttachObserve(rest)
+	case "decide":
+		return adminDecide(rest)
+	case "stop":
+		return adminStop(rest)
+	case "rearm":
+		return adminRearm(rest)
+	default:
+		fmt.Fprint(os.Stderr, adminUsage)
+		return fmt.Errorf("unknown admin command %q", sub)
+	}
+}
+
+func adminClient(socket string) (*udsclient.Client, context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	return udsclient.NewClient(socket), ctx, cancel
+}
+
+func printAdmin(resp *uds.AdminResponse) error {
+	b, err := json.Marshal(resp)
+	if err != nil {
+		return err
+	}
+	if !resp.OK {
+		fmt.Fprintln(os.Stderr, string(b))
+		return errReported
+	}
+	fmt.Println(string(b))
+	return nil
+}
+
+func adminCreateMission(args []string) error {
+	fs := newFlagSet("pigeond admin create-mission", adminUsage)
+	socket := fs.String("socket", "", "pigeond UDS socket (required)")
+	title := fs.String("title", "", "mission title (required)")
+	workspace := fs.String("workspace-key", "", "workspace key (required)")
+	template := fs.String("template-ref", "", "template reference (default core/0.1)")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if fs.NArg() != 0 || *socket == "" {
+		return errors.New("create-mission requires --socket")
+	}
+	client, ctx, cancel := adminClient(*socket)
+	defer cancel()
+	defer client.CloseIdleConnections()
+	resp, err := client.Admin(ctx, uds.AdminCreateMission, core.CreateMissionInput{
+		Title: *title, WorkspaceKey: *workspace, TemplateRef: *template,
+	})
+	if err != nil {
+		return err
+	}
+	return printAdmin(resp)
+}
+
+func adminCreateRun(args []string) error {
+	fs := newFlagSet("pigeond admin create-run", adminUsage)
+	socket := fs.String("socket", "", "pigeond UDS socket (required)")
+	mission := fs.String("mission-id", "", "mission id (required)")
+	policy := fs.String("policy-ref", "", "policy reference")
+	scope := fs.String("scope-ref", "", "scope reference")
+	baseline := fs.String("baseline-ref", "", "baseline reference")
+	limits := fs.String("limits", "", "optional limits JSON, e.g. {\"max_turns\":2,\"max_handoffs\":2,\"max_depth\":1}")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if fs.NArg() != 0 || *socket == "" {
+		return errors.New("create-run requires --socket")
+	}
+	in := core.CreateRunInput{MissionID: *mission, PolicyRef: *policy, ScopeRef: *scope, BaselineRef: *baseline}
+	if *limits != "" {
+		var lim core.LimitsInput
+		if pe := protocol.StrictDecode([]byte(*limits), &lim); pe != nil {
+			return fmt.Errorf("invalid --limits: %s", pe.Message)
+		}
+		in.Limits = &lim
+	}
+	client, ctx, cancel := adminClient(*socket)
+	defer cancel()
+	defer client.CloseIdleConnections()
+	resp, err := client.Admin(ctx, uds.AdminCreateRun, in)
+	if err != nil {
+		return err
+	}
+	return printAdmin(resp)
+}
+
+func adminAttachObserve(args []string) error {
+	fs := newFlagSet("pigeond admin attach-observe", adminUsage)
+	socket := fs.String("socket", "", "pigeond UDS socket (required)")
+	mission := fs.String("mission-id", "", "mission id (required)")
+	run := fs.String("run-id", "", "run id (required)")
+	slot := fs.String("slot", "", "capability slot (required)")
+	actor := fs.String("actor-id", "", "actor/principal id (default local-observer)")
+	native := fs.String("native-ref", "", "optional native session reference")
+	binding := fs.String("binding-ref", "", "optional binding reference")
+	ttlSeconds := fs.Int64("ttl-seconds", 0, "capability token lifetime in seconds (default 300)")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if fs.NArg() != 0 || *socket == "" {
+		return errors.New("attach-observe requires --socket")
+	}
+	client, ctx, cancel := adminClient(*socket)
+	defer cancel()
+	defer client.CloseIdleConnections()
+	resp, err := client.Admin(ctx, uds.AdminAttachObserve, core.AttachObserveInput{
+		MissionID: *mission, RunID: *run, Slot: *slot, ActorID: *actor,
+		NativeRef: *native, BindingRef: *binding, TTLSeconds: *ttlSeconds,
+	})
+	if err != nil {
+		return err
+	}
+	return printAdmin(resp)
+}
+
+func adminDecide(args []string) error {
+	fs := newFlagSet("pigeond admin decide", adminUsage)
+	socket := fs.String("socket", "", "pigeond UDS socket (required)")
+	gate := fs.String("gate-id", "", "gate id (required)")
+	expectedRev := fs.Int64("expected-rev", 0, "gate revision from ask_human or gate_wait (required)")
+	subject := fs.String("subject", "", "gate subject hash (required)")
+	decision := fs.String("decision", "", "approve or reject (required)")
+	replyText := fs.String("reply-text", "", "optional human reply text")
+	selected := fs.String("selected-option", "", "optional selected option")
+	decider := fs.String("decider-id", "", "local human principal id")
+	msgID := fs.String("msg-id", "", "optional idempotency key; retry with the same id returns the original decision")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if fs.NArg() != 0 || *socket == "" {
+		return errors.New("decide requires --socket")
+	}
+	client, ctx, cancel := adminClient(*socket)
+	defer cancel()
+	defer client.CloseIdleConnections()
+	resp, err := client.Admin(ctx, uds.AdminDecide, core.DecideInput{
+		GateID: *gate, ExpectedRev: *expectedRev, Subject: *subject, Decision: *decision,
+		ReplyText: *replyText, SelectedOption: *selected, DeciderID: *decider, MsgID: *msgID,
+	})
+	if err != nil {
+		return err
+	}
+	return printAdmin(resp)
+}
+
+func adminStop(args []string) error {
+	fs := newFlagSet("pigeond admin stop", adminUsage)
+	socket := fs.String("socket", "", "pigeond UDS socket (required)")
+	reason := fs.String("reason", "", "optional stop reason (never a secret)")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if fs.NArg() != 0 || *socket == "" {
+		return errors.New("stop requires --socket")
+	}
+	client, ctx, cancel := adminClient(*socket)
+	defer cancel()
+	defer client.CloseIdleConnections()
+	resp, err := client.Admin(ctx, uds.AdminStop, struct {
+		Reason string `json:"reason,omitempty"`
+	}{Reason: *reason})
+	if err != nil {
+		return err
+	}
+	return printAdmin(resp)
+}
+
+func adminRearm(args []string) error {
+	fs := newFlagSet("pigeond admin rearm", adminUsage)
+	socket := fs.String("socket", "", "pigeond UDS socket (required)")
+	epoch := fs.Int64("epoch", 0, "current epoch returned by stop (required)")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if fs.NArg() != 0 || *socket == "" {
+		return errors.New("rearm requires --socket")
+	}
+	client, ctx, cancel := adminClient(*socket)
+	defer cancel()
+	defer client.CloseIdleConnections()
+	resp, err := client.Admin(ctx, uds.AdminRearm, struct {
+		ExpectedEpoch int64 `json:"expected_epoch"`
+	}{ExpectedEpoch: *epoch})
+	if err != nil {
+		return err
+	}
+	return printAdmin(resp)
+}

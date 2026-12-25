@@ -1,0 +1,203 @@
+package store
+
+// currentSchemaVersion is stored in SQLite's PRAGMA user_version. Wave 1 ships
+// one additive baseline schema; future waves bump this constant and append
+// migrations rather than editing historical DDL in place.
+const currentSchemaVersion = 1
+
+const schemaV1 = `
+CREATE TABLE IF NOT EXISTS control_state (
+  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+  stream_id TEXT NOT NULL,
+  epoch INTEGER NOT NULL CHECK (epoch >= 1),
+  stopped INTEGER NOT NULL CHECK (stopped IN (0, 1)),
+  rev INTEGER NOT NULL CHECK (rev >= 1)
+);
+
+CREATE TABLE IF NOT EXISTS missions (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL CHECK (length(title) > 0),
+  workspace_key TEXT NOT NULL CHECK (length(workspace_key) > 0),
+  template_ref TEXT NOT NULL,
+  ledger_rev INTEGER NOT NULL DEFAULT 0 CHECK (ledger_rev >= 0),
+  state TEXT NOT NULL DEFAULT 'active',
+  rev INTEGER NOT NULL DEFAULT 1 CHECK (rev >= 1),
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ledger_entries (
+  mission_id TEXT NOT NULL REFERENCES missions(id),
+  n INTEGER NOT NULL CHECK (n > 0),
+  kind TEXT NOT NULL,
+  item_key TEXT NOT NULL,
+  body_json TEXT NOT NULL,
+  source_ref TEXT NOT NULL,
+  authority TEXT NOT NULL,
+  supersedes_n INTEGER,
+  actor_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (mission_id, n)
+);
+
+CREATE TABLE IF NOT EXISTS runs (
+  id TEXT PRIMARY KEY,
+  mission_id TEXT NOT NULL REFERENCES missions(id),
+  policy_ref TEXT NOT NULL,
+  scope_ref TEXT NOT NULL,
+  baseline_ref TEXT NOT NULL,
+  epoch INTEGER NOT NULL CHECK (epoch >= 1),
+  limits_json TEXT NOT NULL,
+  turns INTEGER NOT NULL DEFAULT 0 CHECK (turns >= 0),
+  handoffs INTEGER NOT NULL DEFAULT 0 CHECK (handoffs >= 0),
+  attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+  active_ms INTEGER NOT NULL DEFAULT 0 CHECK (active_ms >= 0),
+  state TEXT NOT NULL DEFAULT 'active',
+  rev INTEGER NOT NULL DEFAULT 1 CHECK (rev >= 1),
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+  id TEXT PRIMARY KEY,
+  mission_id TEXT NOT NULL REFERENCES missions(id),
+  slot TEXT NOT NULL,
+  generation INTEGER NOT NULL CHECK (generation > 0),
+  active INTEGER NOT NULL CHECK (active IN (0, 1)),
+  actor_id TEXT NOT NULL,
+  binding_ref TEXT NOT NULL,
+  native_ref TEXT NOT NULL DEFAULT '',
+  state TEXT NOT NULL,
+  run_id TEXT NOT NULL DEFAULT '',
+  active_turn_id TEXT NOT NULL DEFAULT '',
+  rev INTEGER NOT NULL DEFAULT 1 CHECK (rev >= 1),
+  updated_at INTEGER NOT NULL,
+  UNIQUE (mission_id, slot, generation)
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+  id TEXT PRIMARY KEY,
+  mission_id TEXT NOT NULL REFERENCES missions(id),
+  run_id TEXT NOT NULL DEFAULT '',
+  session_id TEXT NOT NULL DEFAULT '',
+  turn_id TEXT NOT NULL DEFAULT '',
+  author_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  body_json TEXT NOT NULL,
+  entity_ref TEXT NOT NULL DEFAULT '',
+  reply_to TEXT NOT NULL DEFAULT '',
+  op_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS artifacts (
+  id TEXT PRIMARY KEY,
+  mission_id TEXT NOT NULL REFERENCES missions(id),
+  digest TEXT NOT NULL,
+  bytes INTEGER NOT NULL CHECK (bytes >= 0),
+  media_type TEXT NOT NULL,
+  object_key TEXT NOT NULL,
+  source_path TEXT NOT NULL,
+  baseline_ref TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL,
+  UNIQUE (mission_id, digest)
+);
+
+CREATE TABLE IF NOT EXISTS gates (
+  id TEXT PRIMARY KEY,
+  mission_id TEXT NOT NULL REFERENCES missions(id),
+  run_id TEXT NOT NULL REFERENCES runs(id),
+  owner_session TEXT NOT NULL DEFAULT '',
+  turn_id TEXT NOT NULL DEFAULT '',
+  kind TEXT NOT NULL,
+  intent_key TEXT NOT NULL,
+  subject_hash TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  state TEXT NOT NULL CHECK (state IN ('pending_human', 'approved', 'rejected', 'expired', 'invalidated', 'consumed')),
+  expires_at INTEGER NOT NULL DEFAULT 0,
+  decider_id TEXT NOT NULL DEFAULT '',
+  decision_json TEXT NOT NULL DEFAULT '',
+  consumed_op TEXT,
+  rev INTEGER NOT NULL DEFAULT 1 CHECK (rev >= 1),
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS operations (
+  id TEXT PRIMARY KEY,
+  principal_id TEXT NOT NULL,
+  msg_id TEXT NOT NULL,
+  request_hash TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  parent_id TEXT NOT NULL DEFAULT '',
+  run_id TEXT NOT NULL DEFAULT '',
+  session_id TEXT NOT NULL DEFAULT '',
+  turn_id TEXT NOT NULL DEFAULT '',
+  depth INTEGER NOT NULL DEFAULT 0 CHECK (depth >= 0),
+  epoch INTEGER NOT NULL CHECK (epoch >= 1),
+  payload_json TEXT NOT NULL,
+  result_json TEXT NOT NULL,
+  state TEXT NOT NULL,
+  attempt INTEGER NOT NULL DEFAULT 0 CHECK (attempt >= 0),
+  native_ref TEXT NOT NULL DEFAULT '',
+  rev INTEGER NOT NULL DEFAULT 1 CHECK (rev >= 1),
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  UNIQUE (principal_id, msg_id)
+);
+
+CREATE TABLE IF NOT EXISTS events (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  mission_id TEXT NOT NULL DEFAULT '',
+  kind TEXT NOT NULL,
+  entity_ref TEXT NOT NULL,
+  entity_rev INTEGER NOT NULL,
+  op_id TEXT NOT NULL DEFAULT '',
+  projection_json TEXT NOT NULL,
+  at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS leases (
+  workspace_key TEXT PRIMARY KEY,
+  fence INTEGER NOT NULL DEFAULT 0 CHECK (fence >= 0),
+  owner_session TEXT NOT NULL DEFAULT '',
+  turn_id TEXT NOT NULL DEFAULT '',
+  epoch INTEGER NOT NULL CHECK (epoch >= 1),
+  expires_at INTEGER NOT NULL,
+  state TEXT NOT NULL,
+  rev INTEGER NOT NULL DEFAULT 1 CHECK (rev >= 1)
+);
+
+CREATE TABLE IF NOT EXISTS devices (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  platform TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  apns_token TEXT NOT NULL DEFAULT '',
+  revoked_at INTEGER NOT NULL DEFAULT 0,
+  last_seen_at INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS ux_sessions_active_slot
+  ON sessions(mission_id, slot) WHERE active = 1;
+CREATE UNIQUE INDEX IF NOT EXISTS ux_sessions_native
+  ON sessions(actor_id, native_ref) WHERE native_ref <> '';
+CREATE UNIQUE INDEX IF NOT EXISTS ux_ledger_supersedes
+  ON ledger_entries(mission_id, supersedes_n) WHERE supersedes_n IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS ux_gates_open_intent
+  ON gates(intent_key) WHERE state IN ('pending_human', 'approved');
+CREATE UNIQUE INDEX IF NOT EXISTS ux_gates_consumed_op
+  ON gates(consumed_op) WHERE consumed_op IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS ix_missions_workspace ON missions(workspace_key);
+CREATE INDEX IF NOT EXISTS ix_ledger_item ON ledger_entries(mission_id, item_key, n);
+CREATE INDEX IF NOT EXISTS ix_runs_mission ON runs(mission_id, created_at);
+CREATE INDEX IF NOT EXISTS ix_sessions_run ON sessions(run_id);
+CREATE INDEX IF NOT EXISTS ix_messages_mission_time ON messages(mission_id, created_at);
+CREATE INDEX IF NOT EXISTS ix_artifacts_mission_time ON artifacts(mission_id, created_at);
+CREATE INDEX IF NOT EXISTS ix_gates_mission_state ON gates(mission_id, state);
+CREATE INDEX IF NOT EXISTS ix_gates_owner_session ON gates(owner_session, state);
+CREATE INDEX IF NOT EXISTS ix_operations_run_turn ON operations(run_id, turn_id);
+CREATE INDEX IF NOT EXISTS ix_operations_run_kind ON operations(run_id, kind, state);
+CREATE INDEX IF NOT EXISTS ix_events_mission_seq ON events(mission_id, seq);
+CREATE INDEX IF NOT EXISTS ix_events_entity ON events(kind, entity_ref);
+`

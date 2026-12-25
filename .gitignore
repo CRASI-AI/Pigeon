@@ -1,0 +1,12 @@
+.DS_Store
+.pigeon/
+/pigeond
+/bin/
+/dist/
+*.test
+*.out
+coverage.txt
+*.db*
+*.sqlite*
+*.sock
+*.tmp

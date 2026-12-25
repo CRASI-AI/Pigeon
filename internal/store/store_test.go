@@ -1,0 +1,221 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+)
+
+func openTestStore(t *testing.T) *Store {
+	t.Helper()
+	st, err := Open(context.Background(), filepath.Join(t.TempDir(), "pigeon.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return st
+}
+
+func TestOpenRequiresWALForeignKeysFullAndBoundedBusy(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	var journal string
+	var fk, syncMode, busy int
+	if err := st.db.QueryRowContext(ctx, "PRAGMA journal_mode").Scan(&journal); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.db.QueryRowContext(ctx, "PRAGMA foreign_keys").Scan(&fk); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.db.QueryRowContext(ctx, "PRAGMA synchronous").Scan(&syncMode); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.db.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&busy); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.EqualFold(journal, "wal") || fk != 1 || syncMode != 2 || busy != BusyTimeoutMS {
+		t.Fatalf("pragmas = journal:%q fk:%d sync:%d busy:%d; want wal/1/2/%d", journal, fk, syncMode, busy, BusyTimeoutMS)
+	}
+	rows, err := st.db.QueryContext(ctx, "PRAGMA compile_options")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	foundThreadsafe := false
+	for rows.Next() {
+		var opt string
+		if err := rows.Scan(&opt); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(opt, "THREADSAFE") {
+			foundThreadsafe = true
+		}
+	}
+	if !foundThreadsafe {
+		t.Fatal("SQLite compile options not readable")
+	}
+}
+
+func TestEmbeddedSQLiteVersionAndSchemaTables(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	v, err := st.DBVersion(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("embedded SQLite version: %s", v)
+	parts := strings.Split(v, ".")
+	if len(parts) < 3 {
+		t.Fatalf("sqlite_version = %q", v)
+	}
+	major, _ := strconv.Atoi(parts[0])
+	minor, _ := strconv.Atoi(parts[1])
+	patch, _ := strconv.Atoi(parts[2])
+	if major < 3 || (major == 3 && (minor < 51 || (minor == 51 && patch < 3))) {
+		t.Fatalf("embedded SQLite %s lacks the baseline's 3.51.3+ WAL-reset fix floor", v)
+	}
+
+	wantTables := []string{
+		"missions", "ledger_entries", "runs", "sessions", "messages", "artifacts",
+		"gates", "operations", "events", "control_state", "leases", "devices",
+	}
+	rows, err := st.db.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	got := map[string]bool{}
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		got[n] = true
+	}
+	for _, n := range wantTables {
+		if !got[n] {
+			t.Errorf("missing core table %q", n)
+		}
+	}
+
+	// The schema must carry the required unique/partial-unique indexes.
+	rows2, err := st.db.QueryContext(ctx, `SELECT name, sql FROM sqlite_master WHERE type='index' AND name LIKE 'ux_%'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows2.Close()
+	idx := map[string]string{}
+	for rows2.Next() {
+		var name, ddl sql.NullString
+		if err := rows2.Scan(&name, &ddl); err != nil {
+			t.Fatal(err)
+		}
+		idx[name.String] = ddl.String
+	}
+	for _, name := range []string{"ux_sessions_active_slot", "ux_gates_open_intent", "ux_gates_consumed_op"} {
+		ddl, ok := idx[name]
+		if !ok {
+			t.Errorf("missing unique index %q", name)
+		} else if !strings.Contains(strings.ToUpper(ddl), "WHERE") {
+			t.Errorf("index %q is not partial: %s", name, ddl)
+		}
+	}
+	// The table-level UNIQUE(principal_id,msg_id) idempotency key is required.
+	var uniqueOps int
+	if err := st.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM pragma_index_list('operations') WHERE "unique"=1`).Scan(&uniqueOps); err != nil || uniqueOps == 0 {
+		t.Fatalf("operations lacks a unique idempotency index: count=%d err=%v", uniqueOps, err)
+	}
+}
+
+func TestSchemaMigrationIsIdempotentAcrossReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pigeon.db")
+	ctx := context.Background()
+	st, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var before ControlState
+	if err := st.Write(ctx, func(q *Queries) error {
+		var e error
+		before, e = q.GetControl(ctx)
+		return e
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if before.Epoch != 1 || before.Stopped || before.StreamID == "" {
+		t.Fatalf("unexpected initial control: %+v", before)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st2, err := Open(ctx, path)
+	if err != nil {
+		t.Fatalf("second Open: %v", err)
+	}
+	defer st2.Close()
+	var v int
+	if err := st2.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&v); err != nil || v != currentSchemaVersion {
+		t.Fatalf("user_version = %d, err=%v", v, err)
+	}
+	var after ControlState
+	if err := st2.Read(ctx, func(q *Queries) error {
+		var e error
+		after, e = q.GetControl(ctx)
+		return e
+	}); err != nil || after != before {
+		t.Fatalf("control changed across reopen: %+v -> %+v err=%v", before, after, err)
+	}
+}
+
+func TestPartialUniqueIndexesAndForeignKeys(t *testing.T) {
+	st := openTestStore(t)
+	ctx := context.Background()
+	now := WallClock()
+	err := st.Write(ctx, func(q *Queries) error {
+		if err := q.InsertMission(ctx, Mission{
+			ID: "mis_1", Title: "t", WorkspaceKey: "w", TemplateRef: "core/0.1", State: "active",
+			Rev: 1, CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			return err
+		}
+		// First active session is fine; a second active generation in the same
+		// slot must violate the partial unique index.
+		s1 := Session{ID: "ses_1", MissionID: "mis_1", Slot: "executor", Generation: 1, Active: true, ActorID: "a", BindingRef: "b", State: "active", Rev: 1, UpdatedAt: now}
+		if err := q.InsertSession(ctx, s1); err != nil {
+			return err
+		}
+		s2 := Session{ID: "ses_2", MissionID: "mis_1", Slot: "executor", Generation: 2, Active: true, ActorID: "a", BindingRef: "b", State: "active", Rev: 1, UpdatedAt: now}
+		if err := q.InsertSession(ctx, s2); err == nil {
+			t.Fatal("second active session in same slot should have failed partial unique constraint")
+		}
+		s1.Active = false
+		s1.Rev++
+		if err := q.SaveSession(ctx, s1); err != nil {
+			return err
+		}
+		return q.InsertSession(ctx, s2)
+	})
+	if err != nil {
+		t.Fatalf("session partial unique setup: %v", err)
+	}
+
+	err = st.Write(ctx, func(q *Queries) error {
+		if _, err := q.GetMission(ctx, "missing"); !errors.Is(err, ErrNotFound) {
+			return err
+		}
+		// A operation inserted with a missing-mission foreign key should fail.
+		_, e := q.tx.ExecContext(ctx, `INSERT INTO sessions(id,mission_id,slot,generation,active,actor_id,binding_ref,state,updated_at) VALUES('bad','missing','s',1,1,'a','b','active',1)`)
+		if e == nil {
+			t.Fatal("foreign key check did not reject orphan session")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
