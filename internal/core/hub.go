@@ -53,9 +53,11 @@ type Hub struct {
 	closeOnce  sync.Once
 	// cmdMu serializes unified device commands so the idempotency check and
 	// mutation cannot race within this process.
-	cmdMu        sync.Mutex
-	revokeHookMu sync.Mutex
-	revokeHook   func(deviceID string)
+	cmdMu            sync.Mutex
+	revokeHookMu     sync.Mutex
+	revokeHook       func(deviceID string)
+	rolesHookMu      sync.Mutex
+	rolesChangedHook func()
 }
 
 func NewHub(st *store.Store, opts Options) (*Hub, error) {
@@ -107,6 +109,29 @@ func NewHub(st *store.Store, opts Options) (*Hub, error) {
 func (h *Hub) nowMS() int64 { return h.now().UTC().UnixMilli() }
 
 func (h *Hub) clockNow() time.Time { return h.now() }
+
+// SetRolesChangedHook installs a callback that runs asynchronously after a
+// committed role change. The callback must not block on the caller; it is the
+// composition layer's bridge to rebuilding derived projections such as quota
+// entries. Passing nil removes the hook.
+func (h *Hub) SetRolesChangedHook(fn func()) {
+	h.rolesHookMu.Lock()
+	h.rolesChangedHook = fn
+	h.rolesHookMu.Unlock()
+}
+
+func (h *Hub) fireRolesChanged() {
+	h.rolesHookMu.Lock()
+	fn := h.rolesChangedHook
+	h.rolesHookMu.Unlock()
+	if fn == nil {
+		return
+	}
+	go func() {
+		defer func() { _ = recover() }()
+		fn()
+	}()
+}
 
 // Call is the single business entry point for all four upstream tools. Auth
 // happens before request parsing; all writes happen in short transactions.

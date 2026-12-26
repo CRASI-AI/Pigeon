@@ -1,15 +1,15 @@
 import SwiftUI
 
-/// Global read-only quota page. It shows one card per seat with remaining
-/// window percentages, a live reset countdown and the source; an
-/// `unconfigured` provider says "暂未接入" and is never given a fabricated bar.
+/// Global read-only quota page. Each card shows the friendly seat name, the
+/// short engine name, remaining window percentages and reset countdowns.
+/// An unconfigured provider is shown honestly and never gets a fabricated bar.
 struct QuotaView: View {
     @ObservedObject var store: PigeonStore
 
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 14) {
-                Text("额度为各席位的只读缓存，不参与控制链路。窗口百分比表示剩余额度，不是账户余额。")
+                Text("下方是各席位最近一次读取的额度快照。百分比表示剩余额度，不是账户余额。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 if let quotaError = store.quotaError {
@@ -21,7 +21,7 @@ struct QuotaView: View {
                         .padding(.vertical, 20)
                 }
                 ForEach(store.quotas, id: \.slot) { quota in
-                    QuotaSlotCard(quota: quota)
+                    QuotaSlotCard(quota: quota, roles: store.roles)
                 }
             }
             .padding()
@@ -44,52 +44,66 @@ struct QuotaView: View {
 
 private struct QuotaSlotCard: View {
     let quota: QuotaSnapshot
+    let roles: [RoleProfile]
+
+    private var seatName: String {
+        HumanPresentation.roleDisplayName(slot: quota.slot, roles: roles)
+    }
+
+    private var engineName: String {
+        HumanPresentation.quotaProviderDisplayName(quota.provider)
+    }
+
+    private var friendlyNote: String? {
+        HumanPresentation.friendlyQuotaNote(quota.note)
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text(quota.slot.isEmpty ? "未标注席位" : quota.slot)
-                    .font(.headline)
-                Text(quota.provider).font(.caption).foregroundStyle(.secondary)
-                Spacer()
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 10) {
+                RoleAvatar(slot: quota.slot, roles: roles)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(seatName)
+                        .font(.headline)
+                    Text(engineName)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 6)
                 StatusPill(
                     text: quota.statusLabel,
                     color: quota.status == "ok" ? .green : (quota.isUnconfigured ? .secondary : .orange)
                 )
             }
+
             if quota.isUnconfigured {
                 Text("暂未接入")
                     .font(.title3.weight(.semibold))
                     .foregroundStyle(.secondary)
-                if let note = quota.note, !note.isEmpty {
-                    Text(note).font(.caption).foregroundStyle(.secondary)
-                }
             } else if quota.windows.isEmpty {
-                Text("该来源未返回窗口数据").font(.callout).foregroundStyle(.secondary)
-                if let note = quota.note, !note.isEmpty {
-                    Text(note).font(.caption).foregroundStyle(.secondary)
-                }
+                Text("暂无额度窗口")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
             } else {
                 ForEach(Array(quota.windows.enumerated()), id: \.offset) { _, window in
                     QuotaWindowRow(window: window)
                 }
-                if let note = quota.note, !note.isEmpty {
-                    Text(note).font(.caption).foregroundStyle(.secondary)
-                }
             }
-            HStack(spacing: 12) {
-                Text("来源：\(quota.sourceLabel)")
-                if let sampledAt = quota.sampledAt, !sampledAt.isEmpty {
-                    Text("采样 \(sampledAt)")
-                }
-                if let expiresAt = quota.expiresAt, !expiresAt.isEmpty {
-                    Text("快照过期 \(expiresAt)")
-                }
+
+            if let friendlyNote {
+                Text(friendlyNote)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            .font(.caption2)
-            .foregroundStyle(.tertiary)
+
+            if let sampledAt = quota.sampledAt, !sampledAt.isEmpty {
+                Text("更新于 \(HumanPresentation.shortTimestamp(sampledAt))")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
         }
-        .padding(12)
+        .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
         .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.secondary.opacity(0.18)))
@@ -107,12 +121,15 @@ private struct QuotaWindowRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text(window.name).font(.callout.weight(.semibold))
-                Spacer()
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(HumanPresentation.windowDisplayName(name: window.name, group: window.group))
+                    .font(.callout.weight(.semibold))
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 4)
                 Text("剩余 \(QuotaPresentation.remainingPercentText(window.remainingPercent))")
                     .font(.callout.monospacedDigit())
                     .foregroundStyle(tint)
+                    .fixedSize(horizontal: true, vertical: false)
             }
             ProgressView(value: QuotaPresentation.progressFraction(window.remainingPercent))
                 .progressViewStyle(.linear)

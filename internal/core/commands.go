@@ -109,6 +109,10 @@ func (h *Hub) HandleDeviceCommand(ctx context.Context, deviceID string, cmd prot
 		return h.commandDecide(ctx, deviceID, cmd)
 	case protocol.CommandRearm:
 		return h.commandRearm(ctx, deviceID, cmd)
+	case protocol.CommandUpsertRole:
+		return h.commandUpsertRole(ctx, deviceID, cmd)
+	case protocol.CommandDeleteRole:
+		return h.commandDeleteRole(ctx, deviceID, cmd)
 	default:
 		return protocol.CommandResponse{}, protocol.E(protocol.CodeUnsupported, "unsupported command action")
 	}

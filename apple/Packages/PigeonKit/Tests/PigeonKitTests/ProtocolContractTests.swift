@@ -22,6 +22,46 @@ final class ProtocolContractTests: XCTestCase {
         XCTAssertTrue(snap.gates.first?.blocked ?? false)
         XCTAssertEqual(snap.gates.first?.kindDisplayName, "方案")
         XCTAssertTrue(snap.gates.first?.isPending ?? false)
+        XCTAssertTrue(snap.roles.isEmpty, "old snapshots without roles decode as an empty role list")
+    }
+
+    func testSnapshotDecodesRoleProfilesAndDefaultsMissingRolesToEmpty() throws {
+        let old = Fixtures.snapshot()
+        XCTAssertEqual(old.roles, [])
+
+        let rolesJSON = """
+        "roles": [
+          {"slot":"alpha","display_name":"审计员","description":"检查质量","color_token":"pink",
+           "provider_kind":"provider-a","sort_order":2,"enabled":true,"rev":3,
+           "created_at":"2026-12-25T08:00:00Z","updated_at":"2026-12-25T08:05:00Z"},
+          {"slot":"beta","display_name":"乙","color_token":"green","sort_order":1,
+           "enabled":false,"rev":1,"created_at":"2026-12-25T08:00:00Z",
+           "updated_at":"2026-12-25T08:00:00Z"}
+        ],
+        "gates": [
+        """
+        let json = Fixtures.snapshotJSON.replacingOccurrences(of: "\"gates\": [", with: rolesJSON)
+        let snapshot = try JSONDecoder().decode(PigeonSnapshot.self, from: Data(json.utf8))
+        XCTAssertEqual(snapshot.roles.count, 2)
+        let alpha = try XCTUnwrap(snapshot.roles.first(where: { role in role.slot == "alpha" }))
+        XCTAssertEqual(alpha.displayName, "审计员")
+        XCTAssertEqual(alpha.description, "检查质量")
+        XCTAssertEqual(alpha.colorToken, "pink")
+        XCTAssertEqual(alpha.providerKind, "provider-a")
+        XCTAssertEqual(alpha.sortOrder, 2)
+        XCTAssertTrue(alpha.enabled)
+        XCTAssertEqual(alpha.rev, 3)
+        XCTAssertEqual(alpha.createdAt, "2026-12-25T08:00:00Z")
+        XCTAssertEqual(alpha.updatedAt, "2026-12-25T08:05:00Z")
+        let beta = try XCTUnwrap(snapshot.roles.first(where: { role in role.slot == "beta" }))
+        XCTAssertNil(beta.description)
+        XCTAssertNil(beta.providerKind)
+        XCTAssertFalse(beta.enabled)
+
+        let roundTripped = try JSONDecoder().decode(
+            PigeonSnapshot.self, from: JSONEncoder().encode(snapshot)
+        )
+        XCTAssertEqual(roundTripped, snapshot)
     }
 
     func testAllMessageAndCardKindsDecodeWithoutLosingPayloads() throws {
@@ -188,6 +228,29 @@ final class ProtocolContractTests: XCTestCase {
         XCTAssertNil(obj["expected_epoch"])
         let roundTrip = try JSONDecoder().decode(DeviceCommand.self, from: data)
         XCTAssertEqual(roundTrip, cmd)
+    }
+
+    func testRoleCommandFieldsEncodeSnakeCaseAndRoundTrip() throws {
+        let cmd = DeviceCommand(
+            msgID: "cmd_role", action: CommandAction.upsertRole, expectedRev: 4,
+            slot: "alpha", displayName: "审计员", description: "检查质量",
+            colorToken: "pink", providerKind: "provider-a",
+            sortOrder: 7, enabled: false
+        )
+        let data = try JSONEncoder().encode(cmd)
+        let obj = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(obj["action"] as? String, "upsert_role")
+        XCTAssertEqual(obj["slot"] as? String, "alpha")
+        XCTAssertEqual(obj["display_name"] as? String, "审计员")
+        XCTAssertEqual(obj["color_token"] as? String, "pink")
+        XCTAssertEqual(obj["provider_kind"] as? String, "provider-a")
+        XCTAssertEqual(obj["sort_order"] as? Int, 7)
+        XCTAssertEqual(obj["enabled"] as? Bool, false)
+
+        let roundTrip = try JSONDecoder().decode(DeviceCommand.self, from: data)
+        XCTAssertEqual(roundTrip, cmd)
+        XCTAssertEqual(CommandAction.upsertRole, "upsert_role")
+        XCTAssertEqual(CommandAction.deleteRole, "delete_role")
     }
 
     func testCommandResponseAndErrorEnvelopeDecode() throws {

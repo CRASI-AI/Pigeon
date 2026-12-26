@@ -718,3 +718,370 @@ func TestMissionMessagesReadOnlyAuthPaginationAndNotFound(t *testing.T) {
 		t.Fatalf("POST message history status=%d, want 405 (read-only route)", status)
 	}
 }
+
+func TestMissionMessagesGateCardProjectsCurrentGateState(t *testing.T) {
+	for _, action := range []string{"approve", "stop"} {
+		t.Run(action, func(t *testing.T) {
+			e := newAPIEnv(t)
+			ctx := context.Background()
+			rawAsk, err := json.Marshal(map[string]any{
+				"v": protocol.Version, "msg_id": "api_gate_state_ask_" + action,
+				"mission_id": e.attach.MissionID, "run_id": e.attach.RunID,
+				"session_id": e.attach.SessionID, "generation": e.attach.Generation,
+				"turn_id": e.attach.TurnID, "caused_by": e.attach.ObserveOpID,
+				"body": map[string]any{
+					"kind": "question", "question": "Ship this change?",
+					"options": []string{"yes", "no"}, "wait_ms": 0,
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			receipt := e.hub.Call(ctx, e.attach.Token, protocol.ToolAskHuman, rawAsk)
+			if receipt.Status != protocol.StatusPending || receipt.Error != nil {
+				t.Fatalf("ask_human receipt = %+v", receipt)
+			}
+			var created core.GateView
+			if err := json.Unmarshal(receipt.Result, &created); err != nil {
+				t.Fatalf("decode created gate: %v result=%s", err, receipt.Result)
+			}
+			if created.GateID == "" || created.State != "pending_human" || created.Rev != 1 {
+				t.Fatalf("created gate = %+v", created)
+			}
+
+			base := "/v0/missions/" + e.mission.ID + "/messages"
+			status, body := e.do("GET", base, e.macToken, nil)
+			if status != http.StatusOK {
+				t.Fatalf("initial messages status=%d body=%s", status, body)
+			}
+			var initial protocol.MessageList
+			if err := json.Unmarshal(body, &initial); err != nil {
+				t.Fatal(err)
+			}
+			gateMsgID := ""
+			for _, m := range initial.Messages {
+				if m.Kind != "gate.card" || m.EntityRef != created.GateID {
+					continue
+				}
+				gateMsgID = m.ID
+				var gv core.GateView
+				if err := json.Unmarshal(m.Body, &gv); err != nil {
+					t.Fatalf("decode initial gate.card body: %v", err)
+				}
+				if gv.State != "pending_human" || gv.Rev != 1 {
+					t.Fatalf("initial gate.card = %+v, want pending_human rev 1", gv)
+				}
+			}
+			if gateMsgID == "" {
+				t.Fatalf("initial message window has no gate.card for %s: %+v", created.GateID, initial.Messages)
+			}
+
+			finalState := ""
+			wantRev := int64(0)
+			switch action {
+			case "approve":
+				status, body = e.do("POST", "/v0/commands", e.macToken, map[string]any{
+					"v": protocol.Version, "msg_id": "api_gate_state_decide_" + action,
+					"action": "decide", "expected_rev": created.Rev,
+					"mission_id": e.mission.ID, "gate_id": created.GateID,
+					"subject": created.Subject, "decision": "approve",
+					"reply_text": "ship it", "selected_option": "yes",
+				})
+				if status != http.StatusOK {
+					t.Fatalf("decide status=%d body=%s", status, body)
+				}
+				var response protocol.CommandResponse
+				if err := json.Unmarshal(body, &response); err != nil {
+					t.Fatal(err)
+				}
+				if response.Status != protocol.StatusOK || response.Error != nil {
+					t.Fatalf("decide response = %s", body)
+				}
+				var decided core.GateView
+				if err := json.Unmarshal(response.Result, &decided); err != nil {
+					t.Fatalf("decode decide result: %v result=%s", err, response.Result)
+				}
+				if decided.State != "approved" || decided.Rev <= 1 {
+					t.Fatalf("decided gate = %+v, want approved rev > 1", decided)
+				}
+				finalState = decided.State
+				wantRev = decided.Rev
+			case "stop":
+				status, body = e.do("POST", "/v0/stop", e.macToken, map[string]any{
+					"reason": "gate card projection regression",
+				})
+				if status != http.StatusOK {
+					t.Fatalf("stop status=%d body=%s", status, body)
+				}
+				finalState = "invalidated"
+				wantRev = created.Rev + 1
+			}
+
+			// A cold-start client has no local gate projection: it reads the
+			// snapshot and then the message window over HTTP.
+			snap := e.snapshot(e.macToken)
+			status, body = e.do("GET", base+"?limit=100", e.macToken, nil)
+			if status != http.StatusOK {
+				t.Fatalf("cold-start messages status=%d body=%s", status, body)
+			}
+			var list protocol.MessageList
+			if err := json.Unmarshal(body, &list); err != nil {
+				t.Fatal(err)
+			}
+			if list.StreamID != snap.StreamID || list.HighWater != snap.HighWater {
+				t.Fatalf("cold-start snapshot/messages disagree: snapshot=%+v messages=%+v", snap, list)
+			}
+			found := false
+			for _, m := range list.Messages {
+				if m.Kind != "gate.card" || m.EntityRef != created.GateID {
+					continue
+				}
+				found = true
+				var gv core.GateView
+				if err := json.Unmarshal(m.Body, &gv); err != nil {
+					t.Fatalf("decode cold-start gate.card body: %v", err)
+				}
+				if gv.State != finalState || gv.Rev != wantRev || gv.Blocked {
+					t.Fatalf("cold-start gate.card = %+v, want state=%s rev=%d blocked=false", gv, finalState, wantRev)
+				}
+				if action == "approve" &&
+					(gv.Decision != "approve" || gv.ReplyText != "ship it" || gv.SelectedOption != "yes") {
+					t.Fatalf("cold-start approved gate.card lost its decision: %+v", gv)
+				}
+			}
+			if !found {
+				t.Fatalf("cold-start message window has no gate.card for %s: %+v", created.GateID, list.Messages)
+			}
+
+			// The projection is read-only: the stored message body stays the
+			// immutable creation-time history.
+			var stored store.Message
+			if err := e.st.Read(ctx, func(q *store.Queries) error {
+				var getErr error
+				stored, getErr = q.GetMessage(ctx, gateMsgID)
+				return getErr
+			}); err != nil {
+				t.Fatalf("read stored gate.card: %v", err)
+			}
+			var storedBody core.GateView
+			if err := json.Unmarshal([]byte(stored.BodyJSON), &storedBody); err != nil {
+				t.Fatalf("decode stored gate.card: %v", err)
+			}
+			if storedBody.State != "pending_human" || storedBody.Rev != 1 {
+				t.Fatalf("stored gate.card was rewritten: %+v", storedBody)
+			}
+		})
+	}
+}
+
+func TestRoleCommandsSnapshotAndWebSocketSync(t *testing.T) {
+	e := newAPIEnv(t)
+	ctx := context.Background()
+	initial := e.snapshot(e.macToken)
+
+	direct, err := e.hub.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("direct snapshot: %v", err)
+	}
+	if direct.Roles == nil {
+		t.Fatal("Hub.Snapshot must initialize Roles as a non-nil slice")
+	}
+
+	ws := e.dialWS(e.macToken, initial.HighWater)
+	if hello := readWSFrameOK(t, ws, 2*time.Second); hello.Type != "hello" {
+		t.Fatalf("hello frame = %+v", hello)
+	}
+
+	// A chat message exists before the role is deleted and must survive.
+	postStatus, postBody := e.do("POST", "/v0/commands", e.macToken, map[string]any{
+		"v": protocol.Version, "msg_id": "api_role_keep_message", "action": "post",
+		"expected_rev": initial.Missions[0].Rev, "mission_id": e.mission.ID,
+		"text": "keep this message after role deletion",
+	})
+	if postStatus != http.StatusOK {
+		t.Fatalf("post message status=%d body=%s", postStatus, postBody)
+	}
+	beforeMessagesStatus, beforeMessagesBody := e.do(
+		"GET", "/v0/missions/"+e.mission.ID+"/messages?limit=100", e.macToken, nil)
+	if beforeMessagesStatus != http.StatusOK {
+		t.Fatalf("message history status=%d body=%s", beforeMessagesStatus, beforeMessagesBody)
+	}
+	var beforeMessages protocol.MessageList
+	if err := json.Unmarshal(beforeMessagesBody, &beforeMessages); err != nil {
+		t.Fatalf("decode message history: %v", err)
+	}
+
+	create := map[string]any{
+		"v": protocol.Version, "msg_id": "api_role_create", "action": protocol.CommandUpsertRole,
+		"expected_rev": 0, "slot": "alpha", "display_name": " 审计员 ",
+		"description": "检查质量", "color_token": "pink", "provider_kind": "provider-a",
+		"sort_order": 3, "enabled": true,
+	}
+	status, body := e.do("POST", "/v0/commands", e.macToken, create)
+	if status != http.StatusOK {
+		t.Fatalf("upsert_role create status=%d body=%s", status, body)
+	}
+	var createResp protocol.CommandResponse
+	if err := json.Unmarshal(body, &createResp); err != nil || createResp.Status != protocol.StatusOK {
+		t.Fatalf("upsert_role create response = %s err=%v", body, err)
+	}
+	var created protocol.RoleProfile
+	if err := json.Unmarshal(createResp.Result, &created); err != nil {
+		t.Fatalf("decode created role: %v result=%s", err, createResp.Result)
+	}
+	if created.Slot != "alpha" || created.DisplayName != "审计员" || created.ColorToken != "pink" ||
+		created.ProviderKind != "provider-a" || created.SortOrder != 3 || !created.Enabled ||
+		created.Rev != 1 || created.CreatedAt == "" {
+		t.Fatalf("created role = %+v", created)
+	}
+
+	createdEvents := readUntilSeq(t, ws, createResp.EventSeq, 3*time.Second)
+	createdEvent, ok := findEvent(createdEvents, createResp.EventSeq)
+	if !ok || createdEvent.Kind != "role.upserted" || createdEvent.EntityRef != "alpha" ||
+		createdEvent.EntityRev != 1 {
+		t.Fatalf("role upsert event = %+v (ok=%v)", createdEvent, ok)
+	}
+	var createdProjection protocol.RoleProfile
+	if err := json.Unmarshal(createdEvent.Projection, &createdProjection); err != nil {
+		t.Fatalf("decode role event projection: %v", err)
+	}
+	if createdProjection != created {
+		t.Fatalf("role event projection = %+v, want %+v", createdProjection, created)
+	}
+
+	snap := e.snapshot(e.macToken)
+	if len(snap.Roles) != 1 || snap.Roles[0] != created {
+		t.Fatalf("snapshot roles after create = %+v", snap.Roles)
+	}
+	if snap.Roles == nil {
+		t.Fatal("snapshot roles after create is nil")
+	}
+
+	// The same msg_id returns the stored receipt and writes no duplicate.
+	status, body = e.do("POST", "/v0/commands", e.macToken, create)
+	if status != http.StatusOK {
+		t.Fatalf("upsert_role replay status=%d body=%s", status, body)
+	}
+	var replay protocol.CommandResponse
+	if err := json.Unmarshal(body, &replay); err != nil || !replay.Replay ||
+		string(replay.Result) != string(createResp.Result) {
+		t.Fatalf("upsert_role replay = %s err=%v", body, err)
+	}
+
+	stale := map[string]any{
+		"v": protocol.Version, "msg_id": "api_role_stale", "action": protocol.CommandUpsertRole,
+		"expected_rev": 0, "slot": "alpha", "display_name": "另一个名字",
+		"color_token": "green", "sort_order": 4, "enabled": true,
+	}
+	status, body = e.do("POST", "/v0/commands", e.macToken, stale)
+	if status != http.StatusConflict {
+		t.Fatalf("stale upsert_role status=%d body=%s, want 409", status, body)
+	}
+	var staleResp protocol.CommandResponse
+	if err := json.Unmarshal(body, &staleResp); err != nil || staleResp.Error == nil ||
+		staleResp.Error.Code != protocol.CodeStaleRev {
+		t.Fatalf("stale upsert_role response = %s err=%v", body, err)
+	}
+
+	update := map[string]any{
+		"v": protocol.Version, "msg_id": "api_role_update", "action": protocol.CommandUpsertRole,
+		"expected_rev": created.Rev, "slot": "alpha", "display_name": "质量审计",
+		"description": "", "color_token": "green", "provider_kind": "",
+		"sort_order": 7, "enabled": false,
+	}
+	status, body = e.do("POST", "/v0/commands", e.macToken, update)
+	if status != http.StatusOK {
+		t.Fatalf("upsert_role update status=%d body=%s", status, body)
+	}
+	var updateResp protocol.CommandResponse
+	if err := json.Unmarshal(body, &updateResp); err != nil || updateResp.Status != protocol.StatusOK {
+		t.Fatalf("upsert_role update response = %s err=%v", body, err)
+	}
+	var updated protocol.RoleProfile
+	if err := json.Unmarshal(updateResp.Result, &updated); err != nil {
+		t.Fatalf("decode updated role: %v", err)
+	}
+	if updated.Rev != 2 || updated.DisplayName != "质量审计" || updated.ColorToken != "green" ||
+		updated.ProviderKind != "" || updated.SortOrder != 7 || updated.Enabled {
+		t.Fatalf("updated role = %+v", updated)
+	}
+	updatedEvents := readUntilSeq(t, ws, updateResp.EventSeq, 3*time.Second)
+	updatedEvent, ok := findEvent(updatedEvents, updateResp.EventSeq)
+	if !ok || updatedEvent.Kind != "role.upserted" || updatedEvent.EntityRev != 2 {
+		t.Fatalf("role update event = %+v (ok=%v)", updatedEvent, ok)
+	}
+	snap = e.snapshot(e.macToken)
+	if len(snap.Roles) != 1 || snap.Roles[0] != updated {
+		t.Fatalf("snapshot roles after update = %+v", snap.Roles)
+	}
+
+	staleDelete := map[string]any{
+		"v": protocol.Version, "msg_id": "api_role_delete_stale", "action": protocol.CommandDeleteRole,
+		"expected_rev": 1, "slot": "alpha",
+	}
+	status, body = e.do("POST", "/v0/commands", e.macToken, staleDelete)
+	if status != http.StatusConflict {
+		t.Fatalf("stale delete_role status=%d body=%s, want 409", status, body)
+	}
+
+	remove := map[string]any{
+		"v": protocol.Version, "msg_id": "api_role_delete", "action": protocol.CommandDeleteRole,
+		"expected_rev": updated.Rev, "slot": "alpha",
+	}
+	status, body = e.do("POST", "/v0/commands", e.macToken, remove)
+	if status != http.StatusOK {
+		t.Fatalf("delete_role status=%d body=%s", status, body)
+	}
+	var removeResp protocol.CommandResponse
+	if err := json.Unmarshal(body, &removeResp); err != nil || removeResp.Status != protocol.StatusOK {
+		t.Fatalf("delete_role response = %s err=%v", body, err)
+	}
+	deletedEvents := readUntilSeq(t, ws, removeResp.EventSeq, 3*time.Second)
+	deletedEvent, ok := findEvent(deletedEvents, removeResp.EventSeq)
+	if !ok || deletedEvent.Kind != "role.deleted" || deletedEvent.EntityRef != "alpha" ||
+		deletedEvent.EntityRev != 3 {
+		t.Fatalf("role delete event = %+v (ok=%v)", deletedEvent, ok)
+	}
+
+	status, body = e.do("POST", "/v0/commands", e.macToken, remove)
+	if status != http.StatusOK {
+		t.Fatalf("delete_role replay status=%d body=%s", status, body)
+	}
+	var removeReplay protocol.CommandResponse
+	if err := json.Unmarshal(body, &removeReplay); err != nil || !removeReplay.Replay ||
+		string(removeReplay.Result) != string(removeResp.Result) {
+		t.Fatalf("delete_role replay = %s err=%v", body, err)
+	}
+
+	snap = e.snapshot(e.macToken)
+	if len(snap.Roles) != 0 {
+		t.Fatalf("snapshot roles after delete = %#v", snap.Roles)
+	}
+	if len(snap.Sessions) != len(initial.Sessions) || len(snap.Missions) != len(initial.Missions) {
+		t.Fatalf("role deletion changed sessions/missions: before=%d/%d after=%d/%d",
+			len(initial.Sessions), len(initial.Missions), len(snap.Sessions), len(snap.Missions))
+	}
+
+	afterMessagesStatus, afterMessagesBody := e.do(
+		"GET", "/v0/missions/"+e.mission.ID+"/messages?limit=100", e.macToken, nil)
+	if afterMessagesStatus != http.StatusOK {
+		t.Fatalf("message history after delete status=%d body=%s", afterMessagesStatus, afterMessagesBody)
+	}
+	var afterMessages protocol.MessageList
+	if err := json.Unmarshal(afterMessagesBody, &afterMessages); err != nil {
+		t.Fatalf("decode message history after delete: %v", err)
+	}
+	if len(afterMessages.Messages) != len(beforeMessages.Messages) {
+		t.Fatalf("role deletion changed message count: %d -> %d",
+			len(beforeMessages.Messages), len(afterMessages.Messages))
+	}
+	foundKept := false
+	for _, message := range afterMessages.Messages {
+		if message.Kind == "chat.human" && strings.Contains(string(message.Body), "keep this message") {
+			foundKept = true
+		}
+	}
+	if !foundKept {
+		t.Fatal("chat message disappeared after role deletion")
+	}
+}

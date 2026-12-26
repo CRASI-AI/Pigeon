@@ -278,3 +278,276 @@ func TestAggregatorEmptyProviderIsUnconfiguredAndImmediate(t *testing.T) {
 		}
 	}
 }
+
+func TestAggregatorDefaultRefreshTimeoutCoversSlowProvider(t *testing.T) {
+	if defaultRefreshTimeout != 15*time.Second {
+		t.Fatalf("defaultRefreshTimeout = %v, want 15s", defaultRefreshTimeout)
+	}
+	if defaultRefreshEvery != 30*time.Second || defaultEntryTTL != 60*time.Second {
+		t.Fatalf("refresh cadence = %v, entry TTL = %v; want 30s and 60s", defaultRefreshEvery, defaultEntryTTL)
+	}
+	agg := NewAggregator([]Entry{{Slot: "fixture", ProviderName: "fixture", Provider: &scriptedProvider{}}}, AggregatorOptions{})
+	if agg.timeout != 15*time.Second || len(agg.entries) != 1 || agg.entries[0].timeout != 15*time.Second {
+		t.Fatalf("aggregator timeout = %v, entry timeouts = %+v; want 15s", agg.timeout, agg.entries)
+	}
+	capped := NewAggregator([]Entry{{Slot: "fixture", ProviderName: "fixture", Provider: &scriptedProvider{}}}, AggregatorOptions{Timeout: time.Minute})
+	if capped.timeout != 15*time.Second {
+		t.Fatalf("aggregator timeout above the cap = %v, want 15s", capped.timeout)
+	}
+}
+
+func TestAgyProviderParsesStatusResponseTSV(t *testing.T) {
+	response := strings.Join([]string{
+		"Fixture Group\tWeekly limit used\t25%\t2026-12-27T00:01:02Z",
+		"Fixture Group\tFive hour limit remaining\t40.126 %",
+		"Fixture Group\t5h allowance used\t37.5%\t1800000000",
+		"Fixture Group\tBonus bucket\t150%",
+		"Fixture Group\tWeekly used\t250%",
+		"Fixture Group\t5h remaining\t-8%",
+		"not a TSV line",
+		"Fixture Group\tWeekly remaining\tnot-a-percent",
+		"Fixture Group\tWeekly remaining\t12%\t2026-12-27T00:01:02Z\textra",
+	}, "\n") + "\n"
+	payload, err := json.Marshal(map[string]string{"status": "SUCCESS", "response": response})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := NewAgyProvider(AgyOptions{Runner: func(context.Context, string, []string, []string) ([]byte, error) {
+		return payload, nil
+	}})
+	s := p.Snapshot(context.Background())
+	if s.Status != protocol.QuotaStatusOK || s.Provider != "agy" || len(s.Windows) != 6 {
+		t.Fatalf("agy response snapshot = %+v", s)
+	}
+	want := []protocol.QuotaWindow{
+		{Name: "weekly", Group: "Fixture Group", RemainingPercent: 75, ResetsAt: "2026-12-27T00:01:02Z"},
+		{Name: "5h", Group: "Fixture Group", RemainingPercent: 40.13},
+		{Name: "5h", Group: "Fixture Group", RemainingPercent: 62.5, ResetsAt: "2027-01-15T08:00:00Z"},
+		{Name: "Bonus bucket", Group: "Fixture Group", RemainingPercent: 100},
+		{Name: "weekly", Group: "Fixture Group", RemainingPercent: 0},
+		{Name: "5h", Group: "Fixture Group", RemainingPercent: 0},
+	}
+	for i := range want {
+		if s.Windows[i] != want[i] {
+			t.Errorf("window %d = %+v, want %+v", i, s.Windows[i], want[i])
+		}
+	}
+
+	// The status comparison is case-insensitive.
+	lower, err := json.Marshal(map[string]string{"status": "success", "response": response})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lowerSnapshot := NewAgyProvider(AgyOptions{Runner: func(context.Context, string, []string, []string) ([]byte, error) {
+		return lower, nil
+	}}).Snapshot(context.Background())
+	if lowerSnapshot.Status != protocol.QuotaStatusOK || len(lowerSnapshot.Windows) != len(want) {
+		t.Fatalf("lowercase-success snapshot = %+v", lowerSnapshot)
+	}
+}
+
+func TestAgyProviderStructuredGroupsSuppressResponseFallback(t *testing.T) {
+	response := strings.Join([]string{
+		"Fixture Response Group\tWeekly used\t10%\t2026-12-27T00:01:02Z",
+		"Fixture Response Group\tFive hour used\t20%\t2026-12-27T00:01:02Z",
+		"Fixture Response Group\tWeekly used\t30%",
+		"Fixture Response Group\tFive hour used\t40%",
+	}, "\n") + "\n"
+	payload, err := json.Marshal(map[string]any{
+		"status":   "SUCCESS",
+		"response": response,
+		"command": map[string]any{"data": map[string]any{"groups": []any{
+			map[string]any{"name": "Fixture Structured Group", "buckets": []any{
+				map[string]any{"id": "fixture-structured-1", "window": "weekly", "remaining_fraction": 0.91},
+				map[string]any{"id": "fixture-structured-2", "window": "5h", "remaining_fraction": 0.72},
+				map[string]any{"id": "fixture-structured-3", "window": "weekly", "remaining_fraction": 0.53},
+				map[string]any{"id": "fixture-structured-4", "window": "5h", "remaining_fraction": 0.34},
+			}},
+		}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := NewAgyProvider(AgyOptions{Runner: func(context.Context, string, []string, []string) ([]byte, error) {
+		return payload, nil
+	}}).Snapshot(context.Background())
+	if s.Status != protocol.QuotaStatusOK || len(s.Windows) != 4 {
+		t.Fatalf("combined structured+response snapshot has %d windows, status %q: %+v", len(s.Windows), s.Status, s)
+	}
+	wantIDs := []string{"fixture-structured-1", "fixture-structured-2", "fixture-structured-3", "fixture-structured-4"}
+	for i, w := range s.Windows {
+		if w.Group != "Fixture Structured Group" || w.ID != wantIDs[i] {
+			t.Fatalf("window %d = %+v, want structured bucket %q", i, w, wantIDs[i])
+		}
+	}
+}
+
+func TestAgyProviderNonSuccessStatusIsUnavailable(t *testing.T) {
+	response := "Synthetic marker\tWeekly used\t42%\t2026-12-27T00:01:02Z"
+	for _, status := range []string{"FAILED", "error"} {
+		payload, err := json.Marshal(map[string]string{"status": status, "response": response})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := NewAgyProvider(AgyOptions{Runner: func(context.Context, string, []string, []string) ([]byte, error) {
+			return payload, nil
+		}}).Snapshot(context.Background())
+		if s.Status != protocol.QuotaStatusUnavailable || len(s.Windows) != 0 || s.Note == "" {
+			t.Fatalf("status %q snapshot = %+v", status, s)
+		}
+		for _, leaked := range []string{"Synthetic marker", "42%", status} {
+			if strings.Contains(s.Note, leaked) {
+				t.Fatalf("status %q note leaked raw output %q: %q", status, leaked, s.Note)
+			}
+		}
+	}
+
+	// A failed envelope with structured groups keeps the existing group
+	// parsing path rather than throwing those windows away.
+	payload, err := json.Marshal(map[string]any{
+		"status":   "FAILED",
+		"response": response,
+		"command": map[string]any{"data": map[string]any{"groups": []any{
+			map[string]any{"name": "Fixture Group", "buckets": []any{
+				map[string]any{"id": "fixture-weekly", "window": "weekly", "remaining_fraction": 0.5},
+			}},
+		}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	structured := NewAgyProvider(AgyOptions{Runner: func(context.Context, string, []string, []string) ([]byte, error) {
+		return payload, nil
+	}}).Snapshot(context.Background())
+	if structured.Status != protocol.QuotaStatusOK || len(structured.Windows) != 1 {
+		t.Fatalf("failed-status structured snapshot = %+v", structured)
+	}
+	if structured.Windows[0].ID != "fixture-weekly" {
+		t.Fatalf("failed-status structured window = %+v", structured.Windows[0])
+	}
+}
+
+func quotaBySlot(snapshots []protocol.QuotaSnapshot, slot string) (protocol.QuotaSnapshot, bool) {
+	for _, snapshot := range snapshots {
+		if snapshot.Slot == slot {
+			return snapshot, true
+		}
+	}
+	return protocol.QuotaSnapshot{}, false
+}
+
+func waitForQuotaCondition(t *testing.T, timeout time.Duration, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+func TestAggregatorReconfigurePreservesCacheRebindsAndDeletes(t *testing.T) {
+	ctx := context.Background()
+	alphaProvider := &scriptedProvider{windows: []protocol.QuotaWindow{{Name: "weekly", RemainingPercent: 55}}}
+	oldProvider := &scriptedProvider{windows: []protocol.QuotaWindow{{Name: "weekly", RemainingPercent: 20}}}
+	goneProvider := &scriptedProvider{windows: []protocol.QuotaWindow{{Name: "weekly", RemainingPercent: 11}}}
+
+	agg := NewAggregator([]Entry{
+		{Slot: "alpha", ProviderName: "provider-a", Provider: alphaProvider},
+		{Slot: "old", ProviderName: "provider-x", Provider: oldProvider},
+		{Slot: "gone", ProviderName: "provider-x", Provider: goneProvider},
+	}, AggregatorOptions{Timeout: 200 * time.Millisecond, TTL: time.Minute, RefreshEvery: time.Hour})
+	agg.Refresh(ctx)
+	before := agg.Snapshot()
+	if len(before) != 3 {
+		t.Fatalf("initial snapshot = %+v", before)
+	}
+	beforeAlpha, ok := quotaBySlot(before, "alpha")
+	if !ok || beforeAlpha.Status != protocol.QuotaStatusOK || beforeAlpha.Windows[0].RemainingPercent != 55 {
+		t.Fatalf("initial alpha snapshot = %+v", beforeAlpha)
+	}
+
+	// Hold alpha's next refresh open so the retained cache is observable
+	// without racing the background cycle.
+	alphaProvider.setMode("block")
+	blocked := &scriptedProvider{mode: "block"}
+	blockedNew := &scriptedProvider{mode: "block"}
+
+	agg.Reconfigure([]Entry{
+		{Slot: "alpha", ProviderName: "provider-a", Provider: alphaProvider},
+		{Slot: "old", ProviderName: "provider-b", Provider: blocked},
+		{Slot: "beta", ProviderName: "provider-c", Provider: blockedNew},
+	})
+	start := time.Now()
+	after := agg.Snapshot()
+	elapsed := time.Since(start)
+	if elapsed > 100*time.Millisecond {
+		t.Fatalf("Snapshot after Reconfigure blocked for %v", elapsed)
+	}
+	if len(after) != 3 {
+		t.Fatalf("reconfigured snapshot = %+v, want three entries", after)
+	}
+	if _, found := quotaBySlot(after, "gone"); found {
+		t.Fatalf("removed slot is still present: %+v", after)
+	}
+	afterAlpha, _ := quotaBySlot(after, "alpha")
+	if afterAlpha.Status != protocol.QuotaStatusOK || afterAlpha.Windows[0].RemainingPercent != 55 {
+		t.Fatalf("unchanged (slot, provider) lost cached alpha: %+v", afterAlpha)
+	}
+	if afterAlpha.SampledAt != beforeAlpha.SampledAt {
+		t.Fatalf("unchanged alpha cache was replaced: %+v -> %+v", beforeAlpha, afterAlpha)
+	}
+	afterOld, _ := quotaBySlot(after, "old")
+	if afterOld.Provider != "provider-b" || afterOld.Status != protocol.QuotaStatusUnavailable ||
+		len(afterOld.Windows) != 0 {
+		t.Fatalf("changed providerName did not get an honest seed: %+v", afterOld)
+	}
+	afterBeta, _ := quotaBySlot(after, "beta")
+	if afterBeta.Provider != "provider-c" || afterBeta.Status != protocol.QuotaStatusUnavailable ||
+		len(afterBeta.Windows) != 0 {
+		t.Fatalf("new slot did not get an honest seed: %+v", afterBeta)
+	}
+
+	// Reconfigure starts one background refresh cycle without blocking the
+	// caller. Both new providers must actually be consulted.
+	waitForQuotaCondition(t, 2*time.Second, "reconfigure background refresh", func() bool {
+		return blocked.calls.Load() >= 1 && blockedNew.calls.Load() >= 1
+	})
+}
+
+func TestAggregatorReconfigureRefreshesNewEntriesAndKeepsSnapshotNonBlocking(t *testing.T) {
+	agg := NewAggregator(nil, AggregatorOptions{
+		Timeout: 100 * time.Millisecond, TTL: time.Minute, RefreshEvery: time.Hour,
+	})
+	provider := &scriptedProvider{windows: []protocol.QuotaWindow{{Name: "weekly", RemainingPercent: 42}}}
+	agg.Reconfigure([]Entry{{Slot: "beta", ProviderName: "provider-b", Provider: provider}})
+	waitForQuotaCondition(t, 2*time.Second, "new role quota refresh", func() bool {
+		snapshot, ok := quotaBySlot(agg.Snapshot(), "beta")
+		return ok && snapshot.Status == protocol.QuotaStatusOK && len(snapshot.Windows) == 1
+	})
+	refreshed, _ := quotaBySlot(agg.Snapshot(), "beta")
+	if refreshed.Windows[0].RemainingPercent != 42 {
+		t.Fatalf("reconfigured beta snapshot = %+v", refreshed)
+	}
+
+	// Binding an unconfigured placeholder is immediate and honest, while a
+	// role without an engine binding simply has no entry to show.
+	agg.Reconfigure([]Entry{
+		{Slot: "empty", ProviderName: "none-yet", Provider: EmptyProvider{ProviderName: "none-yet"}},
+	})
+	immediate := agg.Snapshot()
+	empty, ok := quotaBySlot(immediate, "empty")
+	if !ok || empty.Status != protocol.QuotaStatusUnconfigured || len(empty.Windows) != 0 {
+		t.Fatalf("unconfigured seed after Reconfigure = %+v", empty)
+	}
+	if _, found := quotaBySlot(immediate, "beta"); found {
+		t.Fatalf("removed beta still present after Reconfigure: %+v", immediate)
+	}
+
+	agg.Reconfigure(nil)
+	if got := agg.Snapshot(); len(got) != 0 {
+		t.Fatalf("empty role table should have no quota cards: %+v", got)
+	}
+}

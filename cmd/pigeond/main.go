@@ -10,6 +10,8 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
+	"strings"
 	"syscall"
 	"time"
 
@@ -176,6 +178,11 @@ background and never blocks the control plane.
 		_ = lock.Close()
 		return err
 	}
+	if err := hub.EnsureDefaultRoles(ctx, defaultRoleSeeds()); err != nil {
+		_ = st.Close()
+		_ = lock.Close()
+		return fmt.Errorf("seed default roles: %w", err)
+	}
 	recovery, err := hub.Recover(ctx)
 	if err != nil {
 		_ = st.Close()
@@ -227,8 +234,26 @@ background and never blocks the control plane.
 	if *httpAddr != "" {
 		qctx, qcancel := context.WithCancel(context.Background())
 		quotaStop = qcancel
-		agg := buildQuotaAggregator(*agyProxy, *codexSessionsDir)
+		roles, roleErr := hub.ListRoles(ctx)
+		if roleErr != nil {
+			qcancel()
+			_ = srv.Close()
+			_ = st.Close()
+			return fmt.Errorf("load roles for quota: %w", roleErr)
+		}
+		agg := quota.NewAggregator(
+			buildQuotaEntriesFromRoles(roles, *agyProxy, *codexSessionsDir),
+			quota.AggregatorOptions{},
+		)
 		agg.Start(qctx)
+		hub.SetRolesChangedHook(func() {
+			current, err := hub.ListRoles(context.Background())
+			if err != nil {
+				logger.Printf("reload roles for quota: %v", err)
+				return
+			}
+			agg.Reconfigure(buildQuotaEntriesFromRoles(current, *agyProxy, *codexSessionsDir))
+		})
 		apiSrv, err = api.Listen(*httpAddr, hub, api.Options{Quota: agg, Logger: logger})
 		if err != nil {
 			qcancel()
@@ -279,25 +304,78 @@ background and never blocks the control plane.
 	return nil
 }
 
-// buildQuotaAggregator wires the two native providers plus honest
-// unconfigured placeholders. It never reads message, ledger or token data.
-func buildQuotaAggregator(agyProxy, codexSessionsDir string) *quota.Aggregator {
+// defaultRoleSeeds is the first-run preset written only when the durable role
+// table and its event history are both empty.
+func defaultRoleSeeds() []protocol.RoleProfile {
+	return []protocol.RoleProfile{
+		{
+			Slot: "orchestrator", DisplayName: "大脑",
+			Description: "拆解目标、分派任务并整合结果",
+			ColorToken:  "indigo", ProviderKind: "agy", SortOrder: 0, Enabled: true, Rev: 1,
+		},
+		{
+			Slot: "reviewer", DisplayName: "评审",
+			Description: "检查方案、证据与实现质量",
+			ColorToken:  "purple", ProviderKind: "codex", SortOrder: 1, Enabled: true, Rev: 1,
+		},
+		{
+			Slot: "executor", DisplayName: "执行官",
+			Description: "推进实现、验证改动并交付结果",
+			ColorToken:  "orange", ProviderKind: "dsf", SortOrder: 2, Enabled: true, Rev: 1,
+		},
+		{
+			Slot: "mapper", DisplayName: "测绘",
+			Description: "梳理代码与现场信息，划定改动范围",
+			ColorToken:  "teal", ProviderKind: "m4", SortOrder: 3, Enabled: true, Rev: 1,
+		},
+	}
+}
+
+// buildQuotaEntriesFromRoles turns the durable role table into bound quota
+// cards. Disabled roles and roles without an engine binding are omitted.
+// Unknown or not-yet-integrated engines stay visible through the honest
+// unconfigured placeholder instead of fabricating a balance.
+func buildQuotaEntriesFromRoles(roles []protocol.RoleProfile, agyProxy, codexSessionsDir string) []quota.Entry {
+	ordered := append([]protocol.RoleProfile(nil), roles...)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		if ordered[i].SortOrder != ordered[j].SortOrder {
+			return ordered[i].SortOrder < ordered[j].SortOrder
+		}
+		return ordered[i].Slot < ordered[j].Slot
+	})
 	if codexSessionsDir == "" {
 		if home, err := os.UserHomeDir(); err == nil {
 			codexSessionsDir = filepath.Join(home, ".codex", "sessions")
 		}
 	}
-	entries := []quota.Entry{
-		{Slot: "orchestrator", ProviderName: "agy", Provider: quota.NewAgyProvider(quota.AgyOptions{Proxy: agyProxy})},
-		{Slot: "reviewer", ProviderName: "codex", Provider: quota.NewCodexProvider(quota.CodexOptions{Dir: codexSessionsDir})},
-		{Slot: "executor", ProviderName: "dsf", Provider: quota.EmptyProvider{
-			ProviderName: "dsf", Note: "native quota for this slot is not integrated in Wave 2",
-		}},
-		{Slot: "mapper", ProviderName: "m4", Provider: quota.EmptyProvider{
-			ProviderName: "m4", Note: "native quota for this slot is not integrated in Wave 2",
-		}},
+	entries := make([]quota.Entry, 0, len(ordered))
+	for _, role := range ordered {
+		if !role.Enabled {
+			continue
+		}
+		kind := strings.TrimSpace(role.ProviderKind)
+		var provider quota.Provider
+		switch kind {
+		case "", "none":
+			continue
+		case "agy":
+			provider = quota.NewAgyProvider(quota.AgyOptions{Proxy: agyProxy})
+		case "codex":
+			provider = quota.NewCodexProvider(quota.CodexOptions{Dir: codexSessionsDir})
+		case "dsf", "m4":
+			provider = quota.EmptyProvider{
+				ProviderName: kind,
+				Note:         "native quota for this slot is not integrated in Wave 2",
+			}
+		default:
+			provider = quota.EmptyProvider{
+				ProviderName: kind,
+				Note:         "native quota source for this engine is not integrated yet",
+			}
+		}
+		entries = append(entries, quota.Entry{Slot: role.Slot, ProviderName: kind, Provider: provider})
 	}
-	return quota.NewAggregator(entries, quota.AggregatorOptions{})
+	return entries
 }
 
 func runMCP(args []string) error {

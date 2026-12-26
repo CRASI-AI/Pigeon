@@ -30,27 +30,56 @@ struct StoppedBadge: View {
     }
 }
 
-/// Global kill-switch banner. It states the current epoch and gates the rearm
-/// action behind an explicit confirmation; the server still requires the
-/// current epoch + control revision.
+extension RoleTone {
+    var color: Color {
+        switch self {
+        case .indigo: return .indigo
+        case .purple: return .purple
+        case .orange: return .orange
+        case .teal: return .teal
+        case .blue: return .blue
+        case .pink: return .pink
+        case .green: return .green
+        }
+    }
+}
+
+/// Small role avatar used beside incoming messages and quota cards.
+struct RoleAvatar: View {
+    let slot: String
+    var roles: [RoleProfile] = []
+
+    var body: some View {
+        Text(HumanPresentation.roleBadgeLetter(slot: slot, roles: roles))
+            .font(.system(size: 12, weight: .bold, design: .rounded))
+            .foregroundStyle(.white)
+            .frame(width: 26, height: 26)
+            .background(HumanPresentation.roleTone(slot: slot, roles: roles).color, in: Circle())
+            .overlay(Circle().stroke(Color.white.opacity(0.22), lineWidth: 1))
+            .accessibilityHidden(true)
+    }
+}
+
+/// Global pause banner. The server still requires an explicit confirmation
+/// before all groups can run again.
 struct StoppedBanner: View {
     @ObservedObject var store: PigeonStore
     @State private var confirmingRearm = false
 
     var body: some View {
-        if let control = store.control, control.stopped {
+        if store.control?.stopped == true {
             HStack(alignment: .center, spacing: 12) {
                 Image(systemName: "hand.raised.fill")
                     .foregroundStyle(.red)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("全局已急停 · epoch \(control.epoch)")
+                    Text("全局已急停")
                         .font(.headline)
-                    Text("所有群停摆；待拍板门已作废。恢复后不会重新打开旧门。")
+                    Text("所有群已暂停；急停前未拍板的审批已自动作废。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 8)
-                Button("确认恢复 rearm") { confirmingRearm = true }
+                Button("恢复运行") { confirmingRearm = true }
                     .buttonStyle(.borderedProminent)
                     .tint(.orange)
                     .disabled(!store.connectionState.isOnline || store.isRearming)
@@ -60,13 +89,13 @@ struct StoppedBanner: View {
             .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.red.opacity(0.35)))
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
-            .alert("确认恢复 rearm？", isPresented: $confirmingRearm) {
+            .alert("恢复运行？", isPresented: $confirmingRearm) {
                 Button("取消", role: .cancel) {}
-                Button("恢复运行（epoch \(control.epoch)）") {
+                Button("恢复运行") {
                     Task { await store.rearm() }
                 }
             } message: {
-                Text("将携带当前 epoch \(control.epoch) 与 control.rev \(control.rev) 请求服务端解除全局停机。")
+                Text("恢复后，所有群可以继续运行；之前作废的审批不会重新打开。")
             }
         }
     }
@@ -75,14 +104,28 @@ struct StoppedBanner: View {
 struct OfflineBanner: View {
     let text: String
 
+    private var detail: String {
+        let prefix = "离线 · "
+        if text.hasPrefix(prefix) {
+            return String(text.dropFirst(prefix.count))
+        }
+        return text
+    }
+
     var body: some View {
-        HStack(spacing: 8) {
+        HStack(alignment: .center, spacing: 8) {
             Image(systemName: "wifi.slash")
-            Text(text).font(.callout.weight(.semibold))
-            Spacer()
-            Text("写操作已禁用 · 不缓存补发")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 1) {
+                Text("离线中 · 暂不可发送或拍板")
+                    .font(.callout.weight(.semibold))
+                if !detail.isEmpty {
+                    Text(detail)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 0)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)

@@ -36,6 +36,24 @@ final class PigeonStoreTests: XCTestCase {
         return Fixtures.decode(PigeonSnapshot.self, json)
     }
 
+    private func makeRole(
+        slot: String = "alpha",
+        displayName: String = "审计员",
+        description: String? = "检查质量",
+        colorToken: String = "pink",
+        providerKind: String? = "provider-a",
+        sortOrder: Int = 2,
+        enabled: Bool = true,
+        rev: Int64 = 1
+    ) -> RoleProfile {
+        RoleProfile(
+            slot: slot, displayName: displayName, description: description,
+            colorToken: colorToken, providerKind: providerKind,
+            sortOrder: sortOrder, enabled: enabled, rev: rev,
+            createdAt: "2026-12-25T08:00:00Z", updatedAt: "2026-12-25T08:00:00Z"
+        )
+    }
+
     func testOfflineShowsLastSyncAndHardBlocksEveryWrite() async {
         let http = FakeHTTPTransport()
         http.snapshotHandler = { Fixtures.snapshot() }
@@ -69,6 +87,12 @@ final class PigeonStoreTests: XCTestCase {
         let stopped = await store.stop(reason: "offline")
         XCTAssertFalse(stopped)
         XCTAssertEqual(http.stopCalls, 0)
+        let savedRole = await store.upsertRole(slot: "alpha", displayName: "离线角色")
+        XCTAssertFalse(savedRole)
+        XCTAssertEqual(http.commandCalls.count, commandsBefore)
+        let deletedRole = await store.deleteRole(slot: "alpha")
+        XCTAssertFalse(deletedRole)
+        XCTAssertEqual(http.commandCalls.count, commandsBefore)
 
         store.unpairLocal()
         XCTAssertEqual(store.connectionState, .unpaired)
@@ -178,6 +202,9 @@ final class PigeonStoreTests: XCTestCase {
         XCTAssertTrue(reachedOnline)
         XCTAssertTrue(store.state.control?.stopped ?? false)
         XCTAssertFalse(store.canWrite)
+        let blockedRole = await store.upsertRole(slot: "alpha", displayName: "停用")
+        XCTAssertFalse(blockedRole)
+        XCTAssertEqual(http.commandCalls.count, 0)
 
         let rearmed = await store.rearm()
         let rearmError = store.lastCommandErrorMessage ?? ""
@@ -220,6 +247,89 @@ final class PigeonStoreTests: XCTestCase {
         XCTAssertTrue(store.lastCommandErrorMessage?.contains("离线") ?? false)
         XCTAssertTrue(store.state.control?.stopped ?? false)
 
+        store.unpairLocal()
+    }
+
+    func testStaleRevisionOnDecideRefreshesStateWithoutMovingCursor() async {
+        let staleSnapshot = Fixtures.snapshot()
+        let refreshedSnapshot = PigeonSnapshot(
+            v: staleSnapshot.v, streamID: staleSnapshot.streamID,
+            highWater: staleSnapshot.highWater, generatedAt: staleSnapshot.generatedAt,
+            control: staleSnapshot.control, missions: staleSnapshot.missions,
+            sessions: staleSnapshot.sessions, gates: []
+        )
+        let refreshedMessages = Fixtures.decode(
+            MessageList.self,
+            Fixtures.messageListJSON.replacingOccurrences(
+                of: "\"state\": \"pending_human\", \"rev\": 2",
+                with: "\"state\": \"invalidated\", \"rev\": 3"
+            )
+        )
+
+        var snapshotIndex = 0
+        let snapshots = [staleSnapshot, refreshedSnapshot]
+        var messageIndex = 0
+        let messageLists = [Fixtures.messageList(), refreshedMessages]
+        let http = FakeHTTPTransport()
+        http.snapshotHandler = {
+            let snapshot = snapshots[min(snapshotIndex, snapshots.count - 1)]
+            snapshotIndex += 1
+            return snapshot
+        }
+        http.messagesHandler = { missionID, limit in
+            XCTAssertEqual(missionID, "mis_alpha")
+            XCTAssertEqual(limit, 100)
+            let list = messageLists[min(messageIndex, messageLists.count - 1)]
+            messageIndex += 1
+            return list
+        }
+        http.quotasHandler = { Fixtures.emptyQuotaList() }
+        http.commandHandler = { command in
+            XCTAssertEqual(command.action, CommandAction.decide)
+            XCTAssertEqual(command.expectedRev, 2)
+            throw PigeonClientError.http(
+                status: 409, code: "STALE_REV", message: "gate revision is stale"
+            )
+        }
+        let ws = FakeWSStreaming()
+        let (stream, continuation) = AsyncThrowingStream<PigeonWSFrame, Error>.makeStream()
+        continuation.yield(helloFrame())
+        ws.queued = [stream]
+        let tokens = InMemoryTokenStore(initial: "token-stale-rev")
+        let profiles = InMemoryProfileStore(baseURL: baseURL, device: device())
+        let store = PigeonStore(http: http, ws: ws, tokenStore: tokens, profileStore: profiles)
+
+        await store.restore()
+        let reachedOnline = await waitFor { store.connectionState == .online }
+        XCTAssertTrue(reachedOnline)
+        let cursorBefore = store.state.cursor
+        XCTAssertEqual(cursorBefore, 42)
+        XCTAssertEqual(store.state.gates["gate_1"]?.state, "pending_human")
+        XCTAssertEqual(store.state.gates["gate_1"]?.rev, 2)
+
+        let accepted = await store.decide(gateID: "gate_1", decision: .approve)
+        XCTAssertFalse(accepted)
+        XCTAssertEqual(
+            store.lastCommandErrorMessage,
+            "状态刚刚已变化，已为你同步最新结果，请核对后再操作。"
+        )
+
+        let refreshed = await waitFor {
+            http.snapshotCalls == 2 && http.messageCalls == 2 &&
+                store.state.gates["gate_1"]?.state == "invalidated"
+        }
+        XCTAssertTrue(refreshed)
+        XCTAssertEqual(store.state.gates["gate_1"]?.rev, 3)
+        let gateMessage = store.messages(for: "mis_alpha").first { message in message.id == "msg_gate" }
+        XCTAssertEqual(gateMessage?.gateBody?.state, "invalidated")
+        XCTAssertEqual(gateMessage?.gateBody?.rev, 3)
+        XCTAssertEqual(store.state.cursor, cursorBefore)
+        XCTAssertEqual(
+            store.lastCommandErrorMessage,
+            "状态刚刚已变化，已为你同步最新结果，请核对后再操作。"
+        )
+
+        continuation.finish()
         store.unpairLocal()
     }
 
@@ -274,5 +384,184 @@ final class PigeonStoreTests: XCTestCase {
         XCTAssertNil(PigeonStore.normalizeBaseURL("ftp://example.com"))
         XCTAssertNil(PigeonStore.normalizeBaseURL("not a url"))
         XCTAssertNil(PigeonStore.normalizeBaseURL(""))
+    }
+
+    func testUpsertRoleSendsRoleFieldsAppliesReceiptAndRefreshesQuotas() async {
+        let created = makeRole()
+        let http = FakeHTTPTransport()
+        http.snapshotHandler = { Fixtures.snapshot() }
+        http.messagesHandler = { _, _ in Fixtures.emptyMessageList() }
+        http.eventsHandler = { after, _ in Fixtures.emptyEvents(after: after) }
+        var quotaCalls = 0
+        http.quotasHandler = {
+            quotaCalls += 1
+            return Fixtures.emptyQuotaList()
+        }
+        http.commandHandler = { command in
+            XCTAssertEqual(command.action, CommandAction.upsertRole)
+            XCTAssertEqual(command.expectedRev, 0)
+            XCTAssertEqual(command.slot, "alpha")
+            XCTAssertEqual(command.displayName, "审计员")
+            XCTAssertEqual(command.description, "检查质量")
+            XCTAssertEqual(command.colorToken, "pink")
+            XCTAssertEqual(command.providerKind, "provider-a")
+            XCTAssertEqual(command.sortOrder, 2)
+            XCTAssertEqual(command.enabled, false)
+            XCTAssertFalse(command.msgID.isEmpty)
+            return CommandResponse(
+                v: "0.1", msgID: command.msgID, status: "ok",
+                result: Fixtures.jsonValue(created), error: nil,
+                eventSeq: 90, replay: false
+            )
+        }
+        let ws = FakeWSStreaming()
+        let (stream, continuation) = AsyncThrowingStream<PigeonWSFrame, Error>.makeStream()
+        continuation.yield(helloFrame())
+        ws.queued = [stream]
+        let store = PigeonStore(
+            http: http, ws: ws, tokenStore: InMemoryTokenStore(initial: "token-role"),
+            profileStore: InMemoryProfileStore(baseURL: baseURL, device: device())
+        )
+
+        await store.restore()
+        let reachedOnline = await waitFor { store.connectionState == .online }
+        XCTAssertTrue(reachedOnline)
+        let initialQuotaRead = await waitFor { quotaCalls >= 1 }
+        XCTAssertTrue(initialQuotaRead)
+        let quotaBaseline = quotaCalls
+
+        let saved = await store.upsertRole(
+            slot: "alpha", displayName: "审计员", description: "检查质量",
+            colorToken: "pink", providerKind: "provider-a", sortOrder: 2,
+            enabled: false, expectedRev: 0
+        )
+        XCTAssertTrue(saved, store.lastCommandErrorMessage ?? "")
+        XCTAssertEqual(http.commandCalls.count, 1)
+        XCTAssertEqual(store.roles, [created])
+        let quotaRefreshed = await waitFor { quotaCalls > quotaBaseline }
+        XCTAssertTrue(quotaRefreshed)
+        XCTAssertEqual(quotaCalls, quotaBaseline + 1)
+
+        continuation.finish()
+        store.unpairLocal()
+    }
+
+    func testDeleteRoleUsesCurrentRevisionAppliesAndRefreshesQuotas() async {
+        let existing = makeRole(rev: 3)
+        var snapshot = Fixtures.snapshot()
+        snapshot.roles = [existing]
+        let http = FakeHTTPTransport()
+        http.snapshotHandler = { snapshot }
+        http.messagesHandler = { _, _ in Fixtures.emptyMessageList() }
+        http.eventsHandler = { after, _ in Fixtures.emptyEvents(after: after) }
+        var quotaCalls = 0
+        http.quotasHandler = {
+            quotaCalls += 1
+            return Fixtures.emptyQuotaList()
+        }
+        http.commandHandler = { command in
+            XCTAssertEqual(command.action, CommandAction.deleteRole)
+            XCTAssertEqual(command.slot, "alpha")
+            XCTAssertEqual(command.expectedRev, 3)
+            XCTAssertNil(command.displayName)
+            return CommandResponse(
+                v: "0.1", msgID: command.msgID, status: "ok",
+                result: .object([
+                    "slot": .string("alpha"), "rev": .number(4), "deleted": .bool(true),
+                ]),
+                error: nil, eventSeq: 91, replay: false
+            )
+        }
+        let ws = FakeWSStreaming()
+        let (stream, continuation) = AsyncThrowingStream<PigeonWSFrame, Error>.makeStream()
+        continuation.yield(helloFrame())
+        ws.queued = [stream]
+        let store = PigeonStore(
+            http: http, ws: ws, tokenStore: InMemoryTokenStore(initial: "token-role-delete"),
+            profileStore: InMemoryProfileStore(baseURL: baseURL, device: device())
+        )
+
+        await store.restore()
+        let reachedOnline = await waitFor { store.connectionState == .online }
+        XCTAssertTrue(reachedOnline)
+        XCTAssertEqual(store.roles, [existing])
+        let initialQuotaRead = await waitFor { quotaCalls >= 1 }
+        XCTAssertTrue(initialQuotaRead)
+        let quotaBaseline = quotaCalls
+
+        let removed = await store.deleteRole(slot: "alpha")
+        XCTAssertTrue(removed, store.lastCommandErrorMessage ?? "")
+        XCTAssertEqual(http.commandCalls.count, 1)
+        XCTAssertTrue(store.roles.isEmpty)
+        let quotaRefreshed = await waitFor { quotaCalls > quotaBaseline }
+        XCTAssertTrue(quotaRefreshed)
+
+        let missing = await store.deleteRole(slot: "missing")
+        XCTAssertFalse(missing)
+        XCTAssertEqual(http.commandCalls.count, 1)
+
+        continuation.finish()
+        store.unpairLocal()
+    }
+
+    func testStaleRoleRevisionRefreshesSnapshotWithoutMovingCursor() async {
+        var staleSnapshot = Fixtures.snapshot()
+        staleSnapshot.roles = [makeRole(displayName: "旧名", rev: 1)]
+        var refreshedSnapshot = Fixtures.snapshot()
+        refreshedSnapshot.roles = [makeRole(displayName: "新名", rev: 2)]
+        var snapshotIndex = 0
+        let snapshots = [staleSnapshot, refreshedSnapshot]
+        let http = FakeHTTPTransport()
+        http.snapshotHandler = {
+            let snapshot = snapshots[min(snapshotIndex, snapshots.count - 1)]
+            snapshotIndex += 1
+            return snapshot
+        }
+        http.messagesHandler = { _, _ in Fixtures.emptyMessageList() }
+        http.eventsHandler = { after, _ in Fixtures.emptyEvents(after: after) }
+        http.quotasHandler = { Fixtures.emptyQuotaList() }
+        http.commandHandler = { command in
+            XCTAssertEqual(command.action, CommandAction.upsertRole)
+            XCTAssertEqual(command.expectedRev, 1)
+            throw PigeonClientError.http(
+                status: 409, code: "STALE_REV", message: "role revision is stale"
+            )
+        }
+        let ws = FakeWSStreaming()
+        let (stream, continuation) = AsyncThrowingStream<PigeonWSFrame, Error>.makeStream()
+        continuation.yield(helloFrame())
+        ws.queued = [stream]
+        let store = PigeonStore(
+            http: http, ws: ws, tokenStore: InMemoryTokenStore(initial: "token-role-stale"),
+            profileStore: InMemoryProfileStore(baseURL: baseURL, device: device())
+        )
+
+        await store.restore()
+        let reachedOnline = await waitFor { store.connectionState == .online }
+        XCTAssertTrue(reachedOnline)
+        XCTAssertEqual(http.snapshotCalls, 1)
+        XCTAssertEqual(store.roles.first?.displayName, "旧名")
+        let cursorBefore = store.state.cursor
+
+        let saved = await store.upsertRole(
+            slot: "alpha", displayName: "新名", description: "检查质量",
+            colorToken: "pink", providerKind: "provider-a", sortOrder: 2,
+            enabled: true, expectedRev: 1
+        )
+        XCTAssertFalse(saved)
+        XCTAssertEqual(
+            store.lastCommandErrorMessage,
+            "状态刚刚已变化，已为你同步最新结果，请核对后再操作。"
+        )
+
+        let refreshed = await waitFor {
+            http.snapshotCalls == 2 && store.roles.first?.rev == 2
+        }
+        XCTAssertTrue(refreshed)
+        XCTAssertEqual(store.roles.first?.displayName, "新名")
+        XCTAssertEqual(store.state.cursor, cursorBefore)
+
+        continuation.finish()
+        store.unpairLocal()
     }
 }

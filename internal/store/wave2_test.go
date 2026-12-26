@@ -37,8 +37,8 @@ func TestSchemaV2MigratesForwardFromV1(t *testing.T) {
 	}
 	defer st2.Close()
 	var version int
-	if err := st2.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || version != 2 {
-		t.Fatalf("user_version = %d err=%v, want 2", version, err)
+	if err := st2.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil || version != currentSchemaVersion {
+		t.Fatalf("user_version = %d err=%v, want %d", version, err, currentSchemaVersion)
 	}
 	if err := st2.Read(ctx, func(q *Queries) error {
 		got, err := q.GetMission(ctx, m.ID)

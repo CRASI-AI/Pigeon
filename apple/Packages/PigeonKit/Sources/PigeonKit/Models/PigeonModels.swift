@@ -11,13 +11,31 @@ public struct PigeonSnapshot: Codable, Equatable, Sendable {
     public let missions: [MissionSnapshot]
     public let sessions: [SessionSnapshot]
     public let gates: [GateSnapshot]
+    public var roles: [RoleProfile] = []
 
     enum CodingKeys: String, CodingKey {
         case v
         case streamID = "stream_id"
         case highWater = "high_water"
         case generatedAt = "generated_at"
-        case control, missions, sessions, gates
+        case control, missions, sessions, gates, roles
+    }
+}
+
+public extension PigeonSnapshot {
+    /// Older snapshots predate the durable role table and omit `roles`
+    /// entirely; they must decode as an empty role list rather than fail.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        v = try container.decode(String.self, forKey: .v)
+        streamID = try container.decode(String.self, forKey: .streamID)
+        highWater = try container.decode(Int64.self, forKey: .highWater)
+        generatedAt = try container.decode(String.self, forKey: .generatedAt)
+        control = try container.decode(SnapshotControl.self, forKey: .control)
+        missions = try container.decode([MissionSnapshot].self, forKey: .missions)
+        sessions = try container.decode([SessionSnapshot].self, forKey: .sessions)
+        gates = try container.decode([GateSnapshot].self, forKey: .gates)
+        roles = try container.decodeIfPresent([RoleProfile].self, forKey: .roles) ?? []
     }
 }
 
@@ -30,6 +48,57 @@ public struct SnapshotControl: Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case streamID = "stream_id"
         case epoch, stopped, rev
+    }
+}
+
+public struct RoleProfile: Codable, Equatable, Sendable, Identifiable {
+    public let slot: String
+    public let displayName: String
+    public let description: String?
+    public let colorToken: String
+    public let providerKind: String?
+    public let sortOrder: Int
+    public let enabled: Bool
+    public let rev: Int64
+    public let createdAt: String
+    public let updatedAt: String
+
+    public var id: String { slot }
+
+    public init(
+        slot: String,
+        displayName: String,
+        description: String? = nil,
+        colorToken: String = "blue",
+        providerKind: String? = nil,
+        sortOrder: Int = 0,
+        enabled: Bool = true,
+        rev: Int64 = 1,
+        createdAt: String = "",
+        updatedAt: String = ""
+    ) {
+        self.slot = slot
+        self.displayName = displayName
+        self.description = description
+        self.colorToken = colorToken
+        self.providerKind = providerKind
+        self.sortOrder = sortOrder
+        self.enabled = enabled
+        self.rev = rev
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case slot
+        case displayName = "display_name"
+        case description
+        case colorToken = "color_token"
+        case providerKind = "provider_kind"
+        case sortOrder = "sort_order"
+        case enabled, rev
+        case createdAt = "created_at"
+        case updatedAt = "updated_at"
     }
 }
 
@@ -317,6 +386,12 @@ public struct DeviceCommand: Codable, Equatable, Sendable {
     public var slot: String?
     public var objectiveRef: String?
     public var expectedEpoch: Int64?
+    public var displayName: String?
+    public var description: String?
+    public var colorToken: String?
+    public var providerKind: String?
+    public var sortOrder: Int?
+    public var enabled: Bool?
 
     public init(
         v: String? = "0.1", msgID: String, action: String, expectedRev: Int64,
@@ -324,7 +399,10 @@ public struct DeviceCommand: Codable, Equatable, Sendable {
         templateRef: String? = nil, text: String? = nil, gateID: String? = nil,
         subject: String? = nil, decision: String? = nil, replyText: String? = nil,
         selectedOption: String? = nil, slot: String? = nil,
-        objectiveRef: String? = nil, expectedEpoch: Int64? = nil
+        objectiveRef: String? = nil, expectedEpoch: Int64? = nil,
+        displayName: String? = nil, description: String? = nil,
+        colorToken: String? = nil, providerKind: String? = nil,
+        sortOrder: Int? = nil, enabled: Bool? = nil
     ) {
         self.v = v
         self.msgID = msgID
@@ -343,6 +421,12 @@ public struct DeviceCommand: Codable, Equatable, Sendable {
         self.slot = slot
         self.objectiveRef = objectiveRef
         self.expectedEpoch = expectedEpoch
+        self.displayName = displayName
+        self.description = description
+        self.colorToken = colorToken
+        self.providerKind = providerKind
+        self.sortOrder = sortOrder
+        self.enabled = enabled
     }
 
     enum CodingKeys: String, CodingKey {
@@ -360,6 +444,12 @@ public struct DeviceCommand: Codable, Equatable, Sendable {
         case slot
         case objectiveRef = "objective_ref"
         case expectedEpoch = "expected_epoch"
+        case displayName = "display_name"
+        case description
+        case colorToken = "color_token"
+        case providerKind = "provider_kind"
+        case sortOrder = "sort_order"
+        case enabled
     }
 }
 
@@ -369,6 +459,8 @@ public enum CommandAction {
     public static let dispatch = "dispatch"
     public static let decide = "decide"
     public static let rearm = "rearm"
+    public static let upsertRole = "upsert_role"
+    public static let deleteRole = "delete_role"
 }
 
 public struct CommandResponse: Codable, Equatable, Sendable {

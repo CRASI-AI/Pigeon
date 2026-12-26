@@ -13,6 +13,7 @@ public struct PigeonState: Equatable, Sendable {
     public var missions: [MissionSnapshot] = []
     public var sessions: [SessionSnapshot] = []
     public var gates: [String: GateSnapshot] = [:]
+    public var roles: [RoleProfile] = []
     public var messagesByMission: [String: [MessageView]] = [:]
     /// Exact-seq dedup; late/out-of-order events are still applied at most once.
     public var appliedSeqs: Set<Int64> = []
@@ -55,6 +56,7 @@ public enum PigeonReducer {
         state.control = snapshot.control
         state.missions = snapshot.missions
         state.sessions = snapshot.sessions
+        state.roles = sortedRoles(snapshot.roles)
         for gate in snapshot.gates {
             upsertGate(gate, into: &state)
         }
@@ -200,6 +202,18 @@ public enum PigeonReducer {
             }
         case "session.attached", "run.created", "dispatch.recorded":
             effects.snapshotRefresh = true
+        case "role.upserted":
+            if let role = event.projection?.decoded(RoleProfile.self) {
+                apply(upsertedRole: role, to: &state)
+            } else {
+                effects.snapshotRefresh = true
+            }
+        case "role.deleted":
+            let projectionSlot = event.projection?.objectValue?["slot"]?.stringValue ?? ""
+            let slot = event.entityRef.isEmpty ? projectionSlot : event.entityRef
+            if !slot.isEmpty {
+                apply(deletedRoleSlot: slot, to: &state)
+            }
         default:
             break
         }
@@ -266,12 +280,34 @@ public enum PigeonReducer {
         )
     }
 
+    public static func apply(upsertedRole role: RoleProfile, to state: inout PigeonState) {
+        if let index = state.roles.firstIndex(where: { existing in existing.slot == role.slot }) {
+            if state.roles[index].rev > role.rev { return }
+            state.roles[index] = role
+        } else {
+            state.roles.append(role)
+        }
+        state.roles = sortedRoles(state.roles)
+    }
+
+    public static func apply(deletedRoleSlot slot: String, to state: inout PigeonState) {
+        state.roles.removeAll { role in role.slot == slot }
+        state.roles = sortedRoles(state.roles)
+    }
+
     // MARK: Upserts
 
     private static func sorted(_ messages: [MessageView]) -> [MessageView] {
         messages.sorted { lhs, rhs in
             if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
             return lhs.id < rhs.id
+        }
+    }
+
+    private static func sortedRoles(_ roles: [RoleProfile]) -> [RoleProfile] {
+        roles.sorted { lhs, rhs in
+            if lhs.sortOrder != rhs.sortOrder { return lhs.sortOrder < rhs.sortOrder }
+            return lhs.slot < rhs.slot
         }
     }
 

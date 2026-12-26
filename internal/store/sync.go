@@ -13,6 +13,7 @@ type SnapshotData struct {
 	Missions  []Mission
 	Sessions  []Session
 	Gates     []Gate
+	Roles     []RoleProfile
 	HighWater int64
 }
 
@@ -32,6 +33,9 @@ func (q *Queries) Snapshot(ctx context.Context) (SnapshotData, error) {
 		return SnapshotData{}, err
 	}
 	if out.Gates, err = q.ListOpenGates(ctx); err != nil {
+		return SnapshotData{}, err
+	}
+	if out.Roles, err = q.ListRoles(ctx); err != nil {
 		return SnapshotData{}, err
 	}
 	if out.HighWater, err = q.HighWater(ctx); err != nil {

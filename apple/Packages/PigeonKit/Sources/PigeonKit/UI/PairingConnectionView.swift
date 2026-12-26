@@ -9,6 +9,7 @@ struct PairingConnectionView: View {
     @State private var deviceName = PairingConnectionView.defaultDeviceName
     @State private var submitting = false
     @State private var prefilled = false
+    @State private var showingDiagnostics = false
 
     private static var defaultDeviceName: String {
         #if os(macOS)
@@ -32,21 +33,18 @@ struct PairingConnectionView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("Pigeon 配对与连接")
                         .font(.title2.weight(.semibold))
-                    Text("服务端地址通常是你自己的 Tailscale Serve HTTPS 地址；配对码来自 pigeond admin pair，一码一次、短时有效。")
+                    Text("让这台设备安全地连接到你的 Pigeon 服务。")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
 
                 if store.connectionState == .revoked {
-                    Label(
-                        store.lastErrorMessage ?? "设备已被撤销或未授权（401）：本地令牌已清除，请重新配对。",
-                        systemImage: "exclamationmark.triangle.fill"
-                    )
-                    .font(.callout)
-                    .foregroundStyle(.red)
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+                    Label("这台设备的连接已失效，请重新配对。", systemImage: "exclamationmark.triangle.fill")
+                        .font(.callout)
+                        .foregroundStyle(.red)
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
                 } else if let error = store.lastErrorMessage, !error.isEmpty {
                     ErrorLine(text: error)
                 }
@@ -57,7 +55,7 @@ struct PairingConnectionView: View {
                     pairingForm
                 }
 
-                connectionDetails
+                diagnostics
             }
             .padding(20)
             .frame(maxWidth: 620, alignment: .leading)
@@ -67,10 +65,13 @@ struct PairingConnectionView: View {
     }
 
     private var pairingForm: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("一台设备一次配对")
+        VStack(alignment: .leading, spacing: 12) {
+            Text("配对这台设备")
                 .font(.headline)
-            TextField("服务端地址  https://<tailnet-host> 或 http://127.0.0.1:<port>", text: $serverURLText)
+            Text("一次性配对码由管理员提供，只能使用一次，并在短时间后失效。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            TextField("服务端地址，例如 https://pigeon.tailnet.ts.net", text: $serverURLText)
                 .textFieldStyle(.roundedBorder)
                 .autocorrectionDisabled()
                 #if os(iOS)
@@ -105,7 +106,7 @@ struct PairingConnectionView: View {
                           || deviceName.trimmingCharacters(in: .whitespaces).isEmpty)
                 Spacer()
             }
-            Text("配对调用 POST /v0/pair/complete；返回的设备 Bearer Token 直接写入 Keychain（ThisDeviceOnly），不会写入 UserDefaults 或日志。")
+            Text("配对成功后，本机会安全保存连接凭据，不用每次重新输入。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -115,23 +116,26 @@ struct PairingConnectionView: View {
 
     private func pairedSection(_ device: DeviceView) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Image(systemName: "checkmark.seal.fill").foregroundStyle(.green)
-                Text("已配对设备：\(device.name)")
-                    .font(.headline)
-            }
-            Text("平台 \(device.platform)  ·  设备 ID \(device.id)")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .textSelection(.enabled)
-            if let lastSeenAt = device.lastSeenAt, !lastSeenAt.isEmpty {
-                Text("最后在线 \(lastSeenAt)").font(.caption).foregroundStyle(.secondary)
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "checkmark.seal.fill")
+                    .foregroundStyle(store.connectionState == .online ? .green : .secondary)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("已配对设备：\(device.name)")
+                        .font(.headline)
+                    HStack(spacing: 6) {
+                        ConnectionLight(state: store.connectionState)
+                        Text(store.connectionState == .online ? "已连接" : store.connectionLabel)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer(minLength: 0)
             }
             Button("解除本地连接", role: .destructive) {
                 store.unpairLocal()
             }
             .buttonStyle(.bordered)
-            Text("解除本地连接会清空 Keychain 中的设备令牌和内存快照，但不会在服务端撤销这台设备。需要服务端撤销时，在本机运行 pigeond admin revoke-device --device-id \(device.id)；被撤销设备的下一次 401 会立即清空令牌并回到此页。")
+            Text("只解除这台设备，不会在服务端撤销它。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -140,26 +144,73 @@ struct PairingConnectionView: View {
         .background(Color.green.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
     }
 
-    private var connectionDetails: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                ConnectionLight(state: store.connectionState)
-                Text(store.connectionLabel).font(.callout.weight(.semibold))
+    private var diagnostics: some View {
+        DisclosureGroup("诊断与高级说明", isExpanded: $showingDiagnostics) {
+            VStack(alignment: .leading, spacing: 10) {
+                if let device = store.pairedDevice {
+                    diagnosticRow("设备 ID", device.id)
+                    diagnosticRow("设备平台", platformLabel(device.platform))
+                    if let lastSeenAt = device.lastSeenAt, !lastSeenAt.isEmpty {
+                        diagnosticRow("设备最后在线", lastSeenAt)
+                    }
+                }
+                if let serverURL = store.serverURL {
+                    diagnosticRow("服务端地址", serverURL.absoluteString)
+                }
+                diagnosticRow("最后同步", store.lastSyncedText)
+                if let offline = store.offlineSummary {
+                    OfflineBanner(text: offline)
+                }
+
+                Divider()
+
+                if let device = store.pairedDevice {
+                    Text("如需在服务端撤销这台设备，请在本机终端运行：")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text("pigeond admin revoke-device --device-id \(device.id)")
+                        .font(.caption.monospaced())
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text("解除本地连接只会清空本机的配对凭据和缓存，不会在服务端撤销设备。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Text("配对后可在这里查看设备 ID、服务端地址与撤销命令。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Text("服务端地址通常是你自己的 Tailscale Serve HTTPS 地址；一次性配对码来自 pigeond admin pair，一码一次、短时有效。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            if let serverURL = store.serverURL {
-                Text("服务端 \(serverURL.absoluteString)").font(.caption).foregroundStyle(.secondary)
-            }
-            Text("最后同步 \(store.lastSyncedText)")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            if let offline = store.offlineSummary {
-                OfflineBanner(text: offline)
-            }
-            Text("客户端的写操作只有在线且未急停时才可用；离线不会缓存补发。")
-                .font(.caption2)
-                .foregroundStyle(.tertiary)
+            .padding(.top, 8)
         }
-        .padding(.top, 4)
+        .padding(14)
+        .background(Color.secondary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
+        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.secondary.opacity(0.16)))
+    }
+
+    private func diagnosticRow(_ label: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.caption)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func platformLabel(_ platform: String) -> String {
+        switch platform.lowercased() {
+        case "ios": return "iOS"
+        case "macos": return "macOS"
+        default: return platform
+        }
     }
 
     private func prefill() {

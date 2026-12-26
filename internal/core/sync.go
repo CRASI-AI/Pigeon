@@ -45,6 +45,7 @@ func (h *Hub) Snapshot(ctx context.Context) (protocol.Snapshot, error) {
 			Missions: make([]protocol.MissionSnapshot, 0, len(data.Missions)),
 			Sessions: make([]protocol.SessionSnapshot, 0, len(data.Sessions)),
 			Gates:    make([]protocol.GateSnapshot, 0, len(data.Gates)),
+			Roles:    make([]protocol.RoleProfile, 0, len(data.Roles)),
 		}
 		for _, m := range data.Missions {
 			out.Missions = append(out.Missions, protocol.MissionSnapshot{
@@ -62,6 +63,9 @@ func (h *Hub) Snapshot(ctx context.Context) (protocol.Snapshot, error) {
 		}
 		for _, g := range data.Gates {
 			out.Gates = append(out.Gates, gateSnapshot(g))
+		}
+		for _, role := range data.Roles {
+			out.Roles = append(out.Roles, roleProfileView(role))
 		}
 		return nil
 	})
@@ -322,8 +326,29 @@ func (h *Hub) ListMissionMessages(ctx context.Context, missionID string, limit i
 		}
 		out.StreamID = ctrl.StreamID
 		out.HighWater = hw
+		var gatesByID map[string]store.Gate
 		for _, m := range msgs {
-			out.Messages = append(out.Messages, messageView(m))
+			view := messageView(m)
+			if m.Kind == "gate.card" && m.EntityRef != "" {
+				if gatesByID == nil {
+					gates, err := q.ListGatesByMission(ctx, missionID)
+					if err != nil {
+						return err
+					}
+					gatesByID = make(map[string]store.Gate, len(gates))
+					for _, g := range gates {
+						gatesByID[g.ID] = g
+					}
+				}
+				// gate.card bodies are immutable historical snapshots. Project
+				// the current gate row into the response instead of rewriting
+				// the messages table, so a cold-start client cannot resurrect
+				// a closed gate with its creation-time pending view.
+				if g, ok := gatesByID[m.EntityRef]; ok {
+					view.Body = marshalRaw(gateView(g))
+				}
+			}
+			out.Messages = append(out.Messages, view)
 		}
 		return nil
 	})

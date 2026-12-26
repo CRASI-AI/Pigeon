@@ -141,7 +141,9 @@ type agyData struct {
 }
 
 type agyEnvelope struct {
-	Command struct {
+	Status   *string `json:"status"`
+	Response string  `json:"response"`
+	Command  struct {
 		Data agyData `json:"data"`
 	} `json:"command"`
 	Data   agyData    `json:"data"`
@@ -177,6 +179,10 @@ func (p *AgyProvider) Snapshot(ctx context.Context) protocol.QuotaSnapshot {
 	groups = append(groups, envl.Groups...)
 	groups = append(groups, envl.Data.Groups...)
 	groups = append(groups, envl.Command.Data.Groups...)
+	if envl.Status != nil && !strings.EqualFold(strings.TrimSpace(*envl.Status), "SUCCESS") && len(groups) == 0 {
+		base.Note = "agy usage reported an unsuccessful status"
+		return base
+	}
 	windows := make([]protocol.QuotaWindow, 0)
 	for _, g := range groups {
 		groupName := g.Title
@@ -207,6 +213,9 @@ func (p *AgyProvider) Snapshot(ctx context.Context) protocol.QuotaSnapshot {
 		}
 	}
 	if len(windows) == 0 {
+		windows = agyResponseWindows(envl.Response)
+	}
+	if len(windows) == 0 {
 		base.Note = "agy usage returned no quota windows"
 		return base
 	}
@@ -215,25 +224,90 @@ func (p *AgyProvider) Snapshot(ctx context.Context) protocol.QuotaSnapshot {
 	return base
 }
 
-func agyRemaining(b agyBucket) (float64, bool) {
-	clamp := func(v float64) float64 {
-		if v < 0 {
-			return 0
+// agyResponseWindows parses the text response returned by the real
+// `agy usage --json` command. Each non-empty line is a TSV record with a
+// group, a label, a percentage and an optional reset time.
+func agyResponseWindows(response string) []protocol.QuotaWindow {
+	lines := strings.Split(response, "\n")
+	windows := make([]protocol.QuotaWindow, 0, len(lines))
+	for _, raw := range lines {
+		line := strings.TrimSuffix(raw, "\r")
+		if strings.TrimSpace(line) == "" {
+			continue
 		}
-		if v > 100 {
-			return 100
+		cols := strings.Split(line, "\t")
+		if len(cols) < 3 || len(cols) > 4 {
+			continue
 		}
-		return v
+		group := strings.TrimSpace(cols[0])
+		label := strings.TrimSpace(cols[1])
+		pct, ok := agyParsePercent(cols[2])
+		if !ok {
+			continue
+		}
+		remaining := pct
+		lowerLabel := strings.ToLower(label)
+		if strings.Contains(lowerLabel, "used") && !strings.Contains(lowerLabel, "remaining") {
+			remaining = 100 - remaining
+		}
+		remaining = math.Round(agyClampPercent(remaining)*100) / 100
+		reset := ""
+		if len(cols) == 4 {
+			reset = normalizeReset(cols[3])
+		}
+		windows = append(windows, protocol.QuotaWindow{
+			Name:             agyWindowName(label),
+			Group:            group,
+			RemainingPercent: remaining,
+			ResetsAt:         reset,
+		})
 	}
+	return windows
+}
+
+func agyWindowName(label string) string {
+	label = strings.TrimSpace(label)
+	lower := strings.ToLower(label)
+	switch {
+	case strings.Contains(lower, "weekly"):
+		return "weekly"
+	case strings.Contains(lower, "five hour"), strings.Contains(lower, "5h"):
+		return "5h"
+	default:
+		return label
+	}
+}
+
+func agyParsePercent(raw string) (float64, bool) {
+	s := strings.ReplaceAll(raw, "%", "")
+	s = strings.Join(strings.Fields(s), "")
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, false
+	}
+	return v, true
+}
+
+func agyClampPercent(v float64) float64 {
+	if v < 0 {
+		return 0
+	}
+	if v > 100 {
+		return 100
+	}
+	return v
+}
+
+func agyRemaining(b agyBucket) (float64, bool) {
 	switch {
 	case b.RemainingFraction != nil:
-		return clamp(*b.RemainingFraction * 100), true
+		return agyClampPercent(*b.RemainingFraction * 100), true
 	case b.RemainingPercent != nil:
-		return clamp(*b.RemainingPercent), true
+		return agyClampPercent(*b.RemainingPercent), true
 	case b.UsedFraction != nil:
-		return clamp(100 - *b.UsedFraction*100), true
+		return agyClampPercent(100 - *b.UsedFraction*100), true
 	case b.UsedPercent != nil:
-		return clamp(100 - *b.UsedPercent), true
+		return agyClampPercent(100 - *b.UsedPercent), true
 	default:
 		return 0, false
 	}

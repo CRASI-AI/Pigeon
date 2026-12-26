@@ -146,6 +146,13 @@ func (s *Store) migrate(ctx context.Context) error {
 			}
 		}
 	}
+	if version < 3 {
+		for _, stmt := range splitStatements(schemaV3) {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				return fmt.Errorf("store: apply schema v3: %w", err)
+			}
+		}
+	}
 	if _, err := tx.ExecContext(ctx, "PRAGMA user_version = "+strconv.Itoa(currentSchemaVersion)); err != nil {
 		return fmt.Errorf("store: set schema version: %w", err)
 	}

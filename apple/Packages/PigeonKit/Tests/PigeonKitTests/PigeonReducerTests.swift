@@ -232,4 +232,97 @@ final class PigeonReducerTests: XCTestCase {
         XCTAssertTrue(state.control?.stopped ?? false)
         XCTAssertEqual(state.control?.epoch, 5)
     }
+
+    private func role(
+        slot: String,
+        displayName: String,
+        sortOrder: Int,
+        rev: Int64 = 1,
+        colorToken: String = "blue"
+    ) -> RoleProfile {
+        RoleProfile(
+            slot: slot, displayName: displayName, colorToken: colorToken,
+            sortOrder: sortOrder, enabled: true, rev: rev
+        )
+    }
+
+    func testSnapshotHydratesRolesSortedBySortOrderThenSlot() {
+        var snapshot = Fixtures.snapshot()
+        snapshot.roles = [
+            role(slot: "zeta", displayName: "后", sortOrder: 3),
+            role(slot: "beta", displayName: "乙", sortOrder: 1),
+            role(slot: "alpha", displayName: "甲", sortOrder: 1),
+        ]
+        var state = PigeonState()
+        PigeonReducer.apply(snapshot: snapshot, to: &state)
+        XCTAssertEqual(state.roles.map(\.slot), ["alpha", "beta", "zeta"])
+        XCTAssertEqual(state.roles.map(\.displayName), ["甲", "乙", "后"])
+    }
+
+    func testRoleEventsUpsertSortAndDeleteWithoutSnapshotRefresh() {
+        var state = seededState()
+        let beta = role(slot: "beta", displayName: "乙", sortOrder: 4)
+        let alpha = role(slot: "alpha", displayName: "甲", sortOrder: 1)
+        let betaEvent = EventView(
+            seq: 43, missionID: nil, kind: "role.upserted", entityRef: "beta",
+            entityRev: 1, opID: nil, projection: Fixtures.jsonValue(beta),
+            at: "2026-12-25T08:00:20Z"
+        )
+        let alphaEvent = EventView(
+            seq: 44, missionID: nil, kind: "role.upserted", entityRef: "alpha",
+            entityRev: 1, opID: nil, projection: Fixtures.jsonValue(alpha),
+            at: "2026-12-25T08:00:21Z"
+        )
+        let effects = PigeonReducer.apply(
+            events: [betaEvent, alphaEvent], streamID: "stream-alpha", highWater: 44, to: &state
+        )
+        XCTAssertFalse(effects.snapshotRefresh)
+        XCTAssertEqual(state.roles.map(\.slot), ["alpha", "beta"])
+
+        let renamed = role(slot: "beta", displayName: "乙二", sortOrder: 0, rev: 2)
+        let changed = EventView(
+            seq: 45, missionID: nil, kind: "role.upserted", entityRef: "beta",
+            entityRev: 2, opID: nil, projection: Fixtures.jsonValue(renamed),
+            at: "2026-12-25T08:00:22Z"
+        )
+        _ = PigeonReducer.apply(
+            events: [changed], streamID: "stream-alpha", highWater: 45, to: &state
+        )
+        XCTAssertEqual(state.roles.map(\.slot), ["beta", "alpha"])
+        XCTAssertEqual(state.roles.first?.displayName, "乙二")
+        XCTAssertEqual(state.roles.first?.rev, 2)
+
+        let removed = EventView(
+            seq: 46, missionID: nil, kind: "role.deleted", entityRef: "beta",
+            entityRev: 3, opID: nil, projection: nil, at: "2026-12-25T08:00:23Z"
+        )
+        let deleteEffects = PigeonReducer.apply(
+            events: [removed], streamID: "stream-alpha", highWater: 46, to: &state
+        )
+        XCTAssertFalse(deleteEffects.snapshotRefresh)
+        XCTAssertEqual(state.roles.map(\.slot), ["alpha"])
+        XCTAssertEqual(state.cursor, 46)
+    }
+
+    func testRoleReceiptsApplyAndIgnoreOlderUpsertRevision() {
+        var state = PigeonState()
+        let first = role(slot: "alpha", displayName: "旧名", sortOrder: 2, rev: 1)
+        PigeonReducer.apply(upsertedRole: first, to: &state)
+        XCTAssertEqual(state.roles, [first])
+
+        let newer = role(slot: "alpha", displayName: "新名", sortOrder: 1, rev: 2)
+        PigeonReducer.apply(upsertedRole: newer, to: &state)
+        XCTAssertEqual(state.roles, [newer])
+
+        // A late older receipt must not roll the projection backwards.
+        PigeonReducer.apply(upsertedRole: first, to: &state)
+        XCTAssertEqual(state.roles, [newer])
+
+        let beta = role(slot: "beta", displayName: "乙", sortOrder: 3, rev: 1)
+        PigeonReducer.apply(upsertedRole: beta, to: &state)
+        XCTAssertEqual(state.roles.map(\.slot), ["alpha", "beta"])
+        PigeonReducer.apply(deletedRoleSlot: "alpha", to: &state)
+        XCTAssertEqual(state.roles.map(\.slot), ["beta"])
+        XCTAssertEqual(state.roles.first?.displayName, "乙")
+    }
 }

@@ -30,15 +30,15 @@ struct GateCardView: View {
                     )
                 }
 
-                Text(gate.question?.isEmpty == false ? (gate.question ?? "") : "（无问题文本）")
+                Text(gate.question?.isEmpty == false ? (gate.question ?? "") : "这项审批暂未提供说明")
                     .font(.body.weight(.semibold))
                     .fixedSize(horizontal: false, vertical: true)
 
                 if let reason = gate.reason, !reason.isEmpty {
-                    Text("理由：\(reason)").font(.callout).foregroundStyle(.secondary)
+                    Text("原因：\(reason)").font(.callout).foregroundStyle(.secondary)
                 }
                 if let proposalRef = gate.proposalRef, !proposalRef.isEmpty {
-                    Text("提案引用：\(proposalRef)").font(.caption).monospaced().foregroundStyle(.secondary)
+                    Text("相关提案：\(proposalRef)").font(.caption).monospaced().foregroundStyle(.secondary)
                 }
 
                 if let options = gate.options, !options.isEmpty {
@@ -101,10 +101,12 @@ struct GateCardView: View {
             .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.orange.opacity(0.3)))
             .onAppear { seed(from: gate) }
             .onChange(of: gate.state) { _, _ in seed(from: gate) }
+            .frame(maxWidth: .infinity, alignment: .leading)
         } else {
-            Text("审批卡状态不可用 · \(message.entityRef ?? "")")
+            Text("审批信息暂不可用")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 

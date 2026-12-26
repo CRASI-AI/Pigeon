@@ -48,6 +48,7 @@ private struct MacMissionGroup: Identifiable {
 private enum MacDestination: Hashable {
     case mission(String)
     case quotas
+    case roles
     case connection
 }
 
@@ -75,6 +76,8 @@ private struct MacShellView: View {
                 Section("全局") {
                     Label("全局额度", systemImage: "gauge.with.needle")
                         .tag(MacDestination.quotas)
+                    Label("角色管理", systemImage: "person.2.badge.gearshape")
+                        .tag(MacDestination.roles)
                     Label("配对与连接", systemImage: "link")
                         .tag(MacDestination.connection)
                 }
@@ -121,10 +124,12 @@ private struct MacShellView: View {
             MissionChatView(store: store, missionID: id)
         case .quotas:
             QuotaView(store: store)
+        case .roles:
+            RoleManagementView(store: store)
         case .connection:
             PairingConnectionView(store: store)
         case .none:
-            Text("从左侧选择一个群聊，或打开全局额度 / 配对与连接。")
+            Text("从左侧选择一个群聊，或打开全局额度 / 角色管理 / 配对与连接。")
                 .foregroundStyle(.secondary)
         }
     }
@@ -161,6 +166,11 @@ private struct PhoneShellView: View {
                 QuotaView(store: store)
             }
             .tabItem { Label("额度", systemImage: "gauge.with.needle") }
+
+            NavigationStack {
+                RoleManagementView(store: store)
+            }
+            .tabItem { Label("角色", systemImage: "person.2") }
 
             NavigationStack {
                 PairingConnectionView(store: store)

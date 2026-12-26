@@ -14,6 +14,7 @@ type Snapshot struct {
 	Missions    []MissionSnapshot `json:"missions"`
 	Sessions    []SessionSnapshot `json:"sessions"`
 	Gates       []GateSnapshot    `json:"gates"`
+	Roles       []RoleProfile     `json:"roles,omitempty"`
 }
 
 type SnapshotControl struct {
@@ -21,6 +22,21 @@ type SnapshotControl struct {
 	Epoch    int64  `json:"epoch"`
 	Stopped  bool   `json:"stopped"`
 	Rev      int64  `json:"rev"`
+}
+
+// RoleProfile is one customizable seat definition. Timestamps are RFC3339
+// strings like the rest of the client-visible protocol.
+type RoleProfile struct {
+	Slot         string `json:"slot"`
+	DisplayName  string `json:"display_name"`
+	Description  string `json:"description,omitempty"`
+	ColorToken   string `json:"color_token"`
+	ProviderKind string `json:"provider_kind,omitempty"`
+	SortOrder    int    `json:"sort_order"`
+	Enabled      bool   `json:"enabled"`
+	Rev          int64  `json:"rev"`
+	CreatedAt    string `json:"created_at"`
+	UpdatedAt    string `json:"updated_at"`
 }
 
 type MissionSnapshot struct {
@@ -190,6 +206,12 @@ type DeviceCommand struct {
 	Slot           string `json:"slot,omitempty"`
 	ObjectiveRef   string `json:"objective_ref,omitempty"`
 	ExpectedEpoch  int64  `json:"expected_epoch,omitempty"`
+	DisplayName    string `json:"display_name,omitempty"`
+	Description    string `json:"description,omitempty"`
+	ColorToken     string `json:"color_token,omitempty"`
+	ProviderKind   string `json:"provider_kind,omitempty"`
+	SortOrder      *int   `json:"sort_order,omitempty"`
+	Enabled        *bool  `json:"enabled,omitempty"`
 }
 
 const (
@@ -198,10 +220,13 @@ const (
 	CommandDispatch      = "dispatch"
 	CommandDecide        = "decide"
 	CommandRearm         = "rearm"
+	CommandUpsertRole    = "upsert_role"
+	CommandDeleteRole    = "delete_role"
 )
 
 var CommandActions = []string{
 	CommandCreateMission, CommandPost, CommandDispatch, CommandDecide, CommandRearm,
+	CommandUpsertRole, CommandDeleteRole,
 }
 
 func ValidCommandAction(action string) bool {

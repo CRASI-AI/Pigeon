@@ -25,7 +25,7 @@ struct MissionChatView: View {
                 Divider()
                 messageArea
                 Divider()
-                composer(mission)
+                composer
             }
             .navigationTitle(mission.title)
             #if os(iOS)
@@ -33,11 +33,11 @@ struct MissionChatView: View {
             #endif
             .alert("确认全局急停？", isPresented: $confirmingKill) {
                 Button("取消", role: .cancel) {}
-                Button("确认急停 Kill", role: .destructive) {
+                Button("确认急停", role: .destructive) {
                     Task { await store.stop(reason: "client kill switch") }
                 }
             } message: {
-                Text("所有群立即停摆，epoch 递增，待拍板门作废。离线时不能急停，也不会缓存补发。")
+                Text("所有群会立即暂停，尚未拍板的审批将自动作废，恢复后也不会重新打开。离线时不能急停。")
             }
         } else {
             ContentUnavailableView("群不存在", systemImage: "bubble.left.and.exclamationmark.bubble.left")
@@ -62,16 +62,18 @@ struct MissionChatView: View {
                             .foregroundStyle(.secondary)
                     }
                     ForEach(sessions) { session in
+                        let tone = HumanPresentation.roleTone(slot: session.slot, roles: store.roles)
                         HStack(spacing: 4) {
                             Circle().fill(sessionColor(session)).frame(width: 6, height: 6)
-                            Text(session.slot).font(.caption.weight(.semibold))
+                            Text(HumanPresentation.roleDisplayName(slot: session.slot, roles: store.roles))
+                                .font(.caption.weight(.semibold))
                             Text(sessionStateLabel(session.state))
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3)
-                        .background(Color.secondary.opacity(0.08), in: Capsule())
+                        .background(tone.color.opacity(0.10), in: Capsule())
                     }
                 }
             }
@@ -79,14 +81,14 @@ struct MissionChatView: View {
             Button {
                 confirmingKill = true
             } label: {
-                Label("Kill", systemImage: "hand.raised.fill")
+                Label("急停", systemImage: "hand.raised.fill")
                     .font(.caption.weight(.bold))
             }
             .buttonStyle(.borderedProminent)
             .tint(.red)
             .controlSize(.small)
             .disabled(store.connectionState != .online || store.isStopped || store.isStopping)
-            .accessibilityLabel("全局急停 Kill")
+            .accessibilityLabel("全局急停")
             .help("全局急停（需二次确认）")
         }
         .padding(.horizontal, 12)
@@ -115,32 +117,39 @@ struct MissionChatView: View {
     // MARK: Chat stream
 
     private var messageArea: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 10) {
-                    if messages.isEmpty {
-                        Text("还没有消息。可以在下方发送第一条，或等待 Harness 上报。")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .padding(.vertical, 20)
-                    }
-                    ForEach(messages) { message in
-                        MessageRow(store: store, message: message)
+        GeometryReader { geometry in
+            let containerWidth = max(geometry.size.width - 24, 0)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 14) {
+                        if messages.isEmpty {
+                            Text("还没有消息。可以在下方发送第一条，或等待团队回复。")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .padding(.vertical, 20)
+                        }
+                        ForEach(messages) { message in
+                            MessageRow(
+                                store: store,
+                                message: message,
+                                containerWidth: containerWidth
+                            )
                             .id(message.id)
+                        }
+                    }
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .onChange(of: messages.last?.id) { _, lastID in
+                    guard let lastID else { return }
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        proxy.scrollTo(lastID, anchor: .bottom)
                     }
                 }
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .onChange(of: messages.last?.id) { _, lastID in
-                guard let lastID else { return }
-                withAnimation(.easeOut(duration: 0.15)) {
-                    proxy.scrollTo(lastID, anchor: .bottom)
-                }
-            }
-            .onAppear {
-                if let lastID = messages.last?.id {
-                    proxy.scrollTo(lastID, anchor: .bottom)
+                .onAppear {
+                    if let lastID = messages.last?.id {
+                        proxy.scrollTo(lastID, anchor: .bottom)
+                    }
                 }
             }
         }
@@ -148,18 +157,18 @@ struct MissionChatView: View {
 
     // MARK: Unified composer
 
-    private func composer(_ mission: MissionSnapshot) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+    private var composer: some View {
+        VStack(alignment: .leading, spacing: 8) {
             if let error = store.lastCommandErrorMessage, !error.isEmpty {
                 ErrorLine(text: error)
             }
             if store.isStopped {
-                Text("全局急停中：发送与审批按钮均已禁用。")
-                    .font(.caption)
-                    .foregroundStyle(.red)
+                composerNotice("全局急停中 · 暂不可发送或拍板", systemImage: "hand.raised.fill", tint: .red)
+            } else if store.connectionState == .offline {
+                composerNotice("离线中 · 暂不可发送或拍板", systemImage: "wifi.slash", tint: .orange)
             }
             HStack(alignment: .bottom, spacing: 8) {
-                TextField("发消息到本群…（POST /v0/commands action=post）", text: $draft, axis: .vertical)
+                TextField("发消息到本群…", text: $draft, axis: .vertical)
                     .textFieldStyle(.roundedBorder)
                     .lineLimit(1...4)
                     .disabled(!store.canWrite)
@@ -177,13 +186,22 @@ struct MissionChatView: View {
                 .disabled(!store.canWrite || store.isPostingMessage
                           || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
-            Text(store.canWrite
-                 ? "将以当前 mission.rev \(mission.rev) 与唯一 msg_id 发送；以服务端回执与事件流为准。"
-                 : (store.isStopped ? "停机中：输入与审批已禁用。" : "离线：输入与审批已禁用，不缓存补发。"))
-                .font(.caption2)
-                .foregroundStyle(.secondary)
         }
         .padding(12)
+    }
+
+    private func composerNotice(_ text: String, systemImage: String, tint: Color) -> some View {
+        Label(text, systemImage: systemImage)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .stroke(tint.opacity(0.24), lineWidth: 1)
+            )
     }
 
     private func sendDraft() {
@@ -199,27 +217,115 @@ struct MissionChatView: View {
 private struct MessageRow: View {
     @ObservedObject var store: PigeonStore
     let message: MessageView
+    let containerWidth: CGFloat
+
+    private let avatarSize: CGFloat = 26
+    private let avatarGap: CGFloat = 8
+
+    private var author: (name: String, slot: String?, isHuman: Bool) {
+        HumanPresentation.authorDisplay(
+            for: message,
+            sessions: store.state.sessions.filter { session in session.missionID == message.missionID },
+            roles: store.roles
+        )
+    }
+
+    private var isWideCard: Bool {
+        message.kind == PigeonMessageKind.gateCard
+            || message.kind == PigeonMessageKind.reportArtifact
+    }
+
+    private var maxContentWidth: CGFloat {
+        let available = max(containerWidth, 0)
+        if author.isHuman {
+            return min(available * 0.78, 560)
+        }
+        let reservedForAvatar = avatarSize + avatarGap
+        let ratio: CGFloat = isWideCard ? 0.88 : 0.82
+        let cap: CGFloat = isWideCard ? 680 : 640
+        return min(available * ratio, cap, max(available - reservedForAvatar, 0))
+    }
+
+    private var avatarLookup: String {
+        author.slot ?? author.name
+    }
+
+    private var roleColor: Color {
+        HumanPresentation.roleTone(slot: avatarLookup, roles: store.roles).color
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Text(message.authorID)
+        if author.isHuman {
+            VStack(alignment: .trailing, spacing: 5) {
+                header
+                bubbleSurface
+            }
+            .frame(width: maxContentWidth, alignment: .trailing)
+            .frame(maxWidth: .infinity, alignment: .trailing)
+        } else {
+            HStack(alignment: .top, spacing: avatarGap) {
+                RoleAvatar(slot: avatarLookup, roles: store.roles)
+                VStack(alignment: .leading, spacing: 5) {
+                    header
+                    bubbleSurface
+                }
+                .frame(width: maxContentWidth, alignment: .leading)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var header: some View {
+        HStack(spacing: 6) {
+            if author.isHuman {
+                Text(author.name)
+                    .font(.caption.weight(.semibold))
+                Text(HumanPresentation.shortTimestamp(message.createdAt))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            } else {
+                Text(author.name)
                     .font(.caption.weight(.semibold))
                     .lineLimit(1)
                 Text(MessagePresentation.kindLabel(message.kind))
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(roleColor)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(roleColor.opacity(0.12), in: Capsule())
+                Text(HumanPresentation.shortTimestamp(message.createdAt))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
-                Spacer()
-                Text(message.createdAt)
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
                     .lineLimit(1)
             }
-            messageContent
         }
-        .padding(10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color.secondary.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
+        .frame(maxWidth: .infinity, alignment: author.isHuman ? .trailing : .leading)
+    }
+
+    @ViewBuilder
+    private var bubbleSurface: some View {
+        if isWideCard {
+            messageContent
+                .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            messageContent
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(bubbleColor, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(bubbleStroke, lineWidth: 1)
+                )
+        }
+    }
+
+    private var bubbleColor: Color {
+        author.isHuman ? Color.accentColor.opacity(0.14) : roleColor.opacity(0.08)
+    }
+
+    private var bubbleStroke: Color {
+        author.isHuman ? Color.accentColor.opacity(0.28) : roleColor.opacity(0.20)
     }
 
     @ViewBuilder
@@ -230,9 +336,18 @@ private struct MessageRow: View {
         case PigeonMessageKind.reportArtifact:
             ArtifactCardView(store: store, message: message)
         default:
-            Text(MessagePresentation.fallbackText(for: message))
+            Text(plainText)
                 .textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
         }
+    }
+
+    private var plainText: String {
+        if message.kind == PigeonMessageKind.commandDispatch,
+           let dispatch = message.dispatchBody {
+            let slot = HumanPresentation.roleDisplayName(slot: dispatch.slot, roles: store.roles)
+            return "派发给 \(slot) · \(dispatch.objectiveRef)"
+        }
+        return MessagePresentation.fallbackText(for: message)
     }
 }

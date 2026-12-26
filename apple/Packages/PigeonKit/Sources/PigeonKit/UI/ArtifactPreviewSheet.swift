@@ -23,7 +23,7 @@ struct ArtifactCardView: View {
                     Spacer()
                     Image(systemName: "chevron.right").foregroundStyle(.tertiary)
                 }
-                Text(bodyMeta?.mediaType ?? "未知媒体类型")
+                Text(HumanPresentation.mediaTypeDisplayName(bodyMeta?.mediaType))
                     .font(.callout.weight(.semibold))
                 if let digest = bodyMeta?.digest {
                     Text("SHA-256 \(digest.prefix(20))…")
@@ -31,9 +31,11 @@ struct ArtifactCardView: View {
                         .foregroundStyle(.secondary)
                 }
                 if let size = bodyMeta?.size {
-                    Text("\(size) 字节").font(.caption).foregroundStyle(.secondary)
+                    Text("文件大小 \(HumanPresentation.byteCountText(size))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
-                Text("点击查看受控只读预览（纯文本 / Markdown / diff）")
+                Text("点击查看只读预览")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -63,7 +65,7 @@ struct ArtifactPreviewSheet: View {
         NavigationStack {
             Group {
                 if loading {
-                    ProgressView("加载受控读取预览…")
+                    ProgressView("正在加载只读预览…")
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if let preview {
                     previewContent(preview)
@@ -100,7 +102,7 @@ struct ArtifactPreviewSheet: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    Text(preview.mediaType)
+                    Text(HumanPresentation.mediaTypeDisplayName(preview.mediaType))
                         .font(.caption.monospaced())
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
@@ -113,12 +115,15 @@ struct ArtifactPreviewSheet: View {
                     Text(preview.digest)
                         .font(.caption.monospaced())
                         .textSelection(.enabled)
-                    Text("字节数 \(preview.bytes) · 预览 \(preview.previewBytes) 字节")
+                    Text(
+                        "文件大小 \(HumanPresentation.byteCountText(preview.bytes))"
+                            + " · 预览 \(HumanPresentation.byteCountText(Int64(preview.previewBytes)))"
+                    )
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 if preview.truncated {
-                    Label("预览已截断 · 仅显示服务端返回的受控纯文本前缀", systemImage: "scissors")
+                    Label("预览已截断 · 仅显示服务端返回的开头部分", systemImage: "scissors")
                         .font(.callout)
                         .foregroundStyle(.orange)
                 }

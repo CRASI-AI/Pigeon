@@ -9,7 +9,7 @@ import (
 )
 
 const (
-	defaultRefreshTimeout = 3 * time.Second
+	defaultRefreshTimeout = 15 * time.Second
 	defaultEntryTTL       = 60 * time.Second
 	defaultRefreshEvery   = 30 * time.Second
 )
@@ -22,7 +22,7 @@ type Entry struct {
 }
 
 // AggregatorOptions tunes the short background refresh. Zero values select
-// safe defaults; a Timeout above three seconds is clamped to three seconds.
+// safe defaults; a Timeout above fifteen seconds is clamped to fifteen seconds.
 type AggregatorOptions struct {
 	Timeout      time.Duration
 	TTL          time.Duration
@@ -36,6 +36,7 @@ type aggregatorEntry struct {
 	provider     Provider
 	timeout      time.Duration
 	ttl          time.Duration
+	generation   uint64
 }
 
 type cacheEntry struct {
@@ -55,6 +56,9 @@ type Aggregator struct {
 	mu      sync.RWMutex
 	cache   map[string]cacheEntry
 	started sync.Once
+	// generation invalidates refresh results from a superseded entry set.
+	generation uint64
+	baseCtx    context.Context
 }
 
 func NewAggregator(entries []Entry, opts AggregatorOptions) *Aggregator {
@@ -88,24 +92,75 @@ func NewAggregator(entries []Entry, opts AggregatorOptions) *Aggregator {
 		}
 		ae := aggregatorEntry{slot: e.Slot, providerName: name, provider: e.Provider, timeout: timeout, ttl: ttl}
 		a.entries = append(a.entries, ae)
-		seed := protocol.QuotaSnapshot{
-			Slot: ae.slot, Provider: name, Status: protocol.QuotaStatusUnavailable,
-			Windows: []protocol.QuotaWindow{}, Source: "cache", Note: "quota cache warming up",
-		}
-		if u, ok := e.Provider.(interface{ unconfigured() bool }); ok && u.unconfigured() {
-			seed = e.Provider.Snapshot(context.Background())
-			if seed.Provider == "" {
-				seed.Provider = name
-			}
-			if seed.Windows == nil {
-				seed.Windows = []protocol.QuotaWindow{}
-			}
-			seed.Slot = ae.slot
-			seed.SampledAt = now().UTC().Format(time.RFC3339)
-		}
-		a.cache[ae.slot] = cacheEntry{snap: seed}
+		a.cache[ae.slot] = initialCacheEntry(ae, now())
 	}
 	return a
+}
+
+// initialCacheEntry is the honest, immediately readable seed for one entry.
+// It never waits on a real provider: only the in-package unconfigured
+// placeholder, whose Snapshot is immediate by contract, is consulted.
+func initialCacheEntry(ae aggregatorEntry, now time.Time) cacheEntry {
+	seed := protocol.QuotaSnapshot{
+		Slot: ae.slot, Provider: ae.providerName, Status: protocol.QuotaStatusUnavailable,
+		Windows: []protocol.QuotaWindow{}, Source: "cache", Note: "quota cache warming up",
+	}
+	if u, ok := ae.provider.(interface{ unconfigured() bool }); ok && u.unconfigured() {
+		seed = ae.provider.Snapshot(context.Background())
+		if seed.Provider == "" {
+			seed.Provider = ae.providerName
+		}
+		if seed.Windows == nil {
+			seed.Windows = []protocol.QuotaWindow{}
+		}
+		seed.Slot = ae.slot
+		seed.SampledAt = now.UTC().Format(time.RFC3339)
+	}
+	return cacheEntry{snap: seed}
+}
+
+// Reconfigure atomically replaces the bound entries with a new role-derived
+// set. Cached data survives only for an unchanged (slot, providerName) pair.
+// New or rebound slots receive an honest seed immediately, deleted slots are
+// dropped, and one refresh cycle is started in the background. Snapshot stays
+// a pure, non-blocking cache read throughout.
+func (a *Aggregator) Reconfigure(entries []Entry) {
+	a.mu.Lock()
+	a.generation++
+	generation := a.generation
+	old := make(map[string]aggregatorEntry, len(a.entries))
+	for _, e := range a.entries {
+		old[e.slot] = e
+	}
+	now := a.now()
+	nextEntries := make([]aggregatorEntry, 0, len(entries))
+	nextCache := make(map[string]cacheEntry, len(entries))
+	for _, e := range entries {
+		name := e.ProviderName
+		if name == "" {
+			name = "provider"
+		}
+		ae := aggregatorEntry{
+			slot: e.Slot, providerName: name, provider: e.Provider,
+			timeout: a.timeout, ttl: a.ttl, generation: generation,
+		}
+		nextEntries = append(nextEntries, ae)
+		if prior, ok := old[e.Slot]; ok && prior.providerName == name {
+			if cached, ok := a.cache[e.Slot]; ok {
+				nextCache[e.Slot] = cached
+				continue
+			}
+		}
+		nextCache[e.Slot] = initialCacheEntry(ae, now)
+	}
+	a.entries = nextEntries
+	a.cache = nextCache
+	base := a.baseCtx
+	a.mu.Unlock()
+	if base == nil {
+		base = context.Background()
+	}
+	go a.refreshAll(base)
 }
 
 // Start launches the background refresh loop exactly once. The loop performs
@@ -113,6 +168,9 @@ func NewAggregator(entries []Entry, opts AggregatorOptions) *Aggregator {
 // interval until ctx is cancelled.
 func (a *Aggregator) Start(ctx context.Context) {
 	a.started.Do(func() {
+		a.mu.Lock()
+		a.baseCtx = ctx
+		a.mu.Unlock()
 		go func() {
 			a.refreshAll(ctx)
 			ticker := time.NewTicker(a.refreshEvery)
@@ -136,9 +194,12 @@ func (a *Aggregator) Refresh(ctx context.Context) {
 }
 
 func (a *Aggregator) refreshAll(ctx context.Context) {
+	a.mu.RLock()
+	entries := append([]aggregatorEntry(nil), a.entries...)
+	a.mu.RUnlock()
 	var wg sync.WaitGroup
-	for i := range a.entries {
-		e := a.entries[i]
+	for i := range entries {
+		e := entries[i]
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -193,6 +254,19 @@ func (a *Aggregator) apply(e aggregatorEntry, fresh protocol.QuotaSnapshot, now 
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	if e.generation != a.generation {
+		return
+	}
+	current := false
+	for _, candidate := range a.entries {
+		if candidate.slot == e.slot && candidate.providerName == e.providerName {
+			current = true
+			break
+		}
+	}
+	if !current {
+		return
+	}
 	prev := a.cache[e.slot]
 	switch fresh.Status {
 	case protocol.QuotaStatusUnconfigured:

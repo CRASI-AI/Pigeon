@@ -3,7 +3,7 @@ package store
 // currentSchemaVersion is stored in SQLite's PRAGMA user_version. Wave 1 ships
 // one additive baseline schema; future waves bump this constant and append
 // migrations rather than editing historical DDL in place.
-const currentSchemaVersion = 2
+const currentSchemaVersion = 3
 
 const schemaV1 = `
 CREATE TABLE IF NOT EXISTS control_state (
@@ -216,4 +216,24 @@ CREATE TABLE IF NOT EXISTS pairings (
 );
 
 CREATE INDEX IF NOT EXISTS ix_pairings_expires ON pairings(expires_at);
+`
+
+// schemaV3 adds the durable, customizable role table. It is purely additive:
+// removing a role only drops its role_profiles row and never rewrites the
+// historical messages or sessions rows.
+const schemaV3 = `
+CREATE TABLE IF NOT EXISTS role_profiles (
+  slot TEXT PRIMARY KEY,
+  display_name TEXT NOT NULL CHECK (length(display_name) > 0),
+  description TEXT NOT NULL DEFAULT '',
+  color_token TEXT NOT NULL DEFAULT 'blue',
+  provider_kind TEXT NOT NULL DEFAULT '',
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+  rev INTEGER NOT NULL DEFAULT 1 CHECK (rev >= 1),
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS ix_role_profiles_order ON role_profiles(sort_order, slot);
 `

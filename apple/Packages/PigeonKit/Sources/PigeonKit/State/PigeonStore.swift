@@ -39,6 +39,7 @@ public final class PigeonStore: ObservableObject {
     @Published public private(set) var isCreatingMission = false
     @Published public private(set) var isStopping = false
     @Published public private(set) var isRearming = false
+    @Published public private(set) var isMutatingRole = false
 
     private let http: any PigeonHTTPTransport
     private let ws: any PigeonWSStreaming
@@ -71,6 +72,7 @@ public final class PigeonStore: ObservableObject {
     // MARK: Derived state for the thin UI
 
     public var missions: [MissionSnapshot] { state.missions }
+    public var roles: [RoleProfile] { state.roles }
     public var control: SnapshotControl? { state.control }
     public var isStopped: Bool { state.control?.stopped ?? false }
     public var tokenIsPresent: Bool { (http.bearerToken ?? "").isEmpty == false }
@@ -483,7 +485,7 @@ public final class PigeonStore: ObservableObject {
             lastSyncedAt = Date()
             return true
         } catch {
-            return handleCommandError(error)
+            return handleCommandError(error, missionID: missionID)
         }
     }
 
@@ -515,7 +517,7 @@ public final class PigeonStore: ObservableObject {
             lastSyncedAt = Date()
             return true
         } catch {
-            return handleCommandError(error)
+            return handleCommandError(error, missionID: gate.missionID)
         }
     }
 
@@ -570,6 +572,87 @@ public final class PigeonStore: ObservableObject {
         }
     }
 
+    // MARK: Role profile commands
+
+    @discardableResult
+    public func upsertRole(
+        slot: String,
+        displayName: String,
+        description: String = "",
+        colorToken: String = "blue",
+        providerKind: String = "",
+        sortOrder: Int = 0,
+        enabled: Bool = true,
+        expectedRev: Int64? = nil
+    ) async -> Bool {
+        lastCommandErrorMessage = nil
+        do {
+            try requireWritable()
+        } catch {
+            lastCommandErrorMessage = Self.message(for: error)
+            return false
+        }
+        guard !isMutatingRole else { return false }
+        let rev = expectedRev ?? state.roles.first(where: { role in role.slot == slot })?.rev ?? 0
+        isMutatingRole = true
+        defer { isMutatingRole = false }
+        let command = DeviceCommand(
+            msgID: newMessageID("cmd"), action: CommandAction.upsertRole, expectedRev: rev,
+            slot: slot, displayName: displayName, description: description,
+            colorToken: colorToken, providerKind: providerKind,
+            sortOrder: sortOrder, enabled: enabled
+        )
+        do {
+            let response = try await http.command(command)
+            guard let role = response.result?.decoded(RoleProfile.self) else {
+                lastCommandErrorMessage = "角色保存回执无法解析"
+                return false
+            }
+            PigeonReducer.apply(upsertedRole: role, to: &state)
+            lastSyncedAt = Date()
+            Task { [weak self] in await self?.refreshQuotas() }
+            return true
+        } catch {
+            return handleCommandError(error)
+        }
+    }
+
+    @discardableResult
+    public func deleteRole(slot: String, expectedRev: Int64? = nil) async -> Bool {
+        lastCommandErrorMessage = nil
+        do {
+            try requireWritable()
+        } catch {
+            lastCommandErrorMessage = Self.message(for: error)
+            return false
+        }
+        guard !isMutatingRole else { return false }
+        let rev: Int64
+        if let expectedRev {
+            rev = expectedRev
+        } else if let current = state.roles.first(where: { role in role.slot == slot }) {
+            rev = current.rev
+        } else {
+            lastCommandErrorMessage = "角色不存在或尚未同步"
+            return false
+        }
+        isMutatingRole = true
+        defer { isMutatingRole = false }
+        let command = DeviceCommand(
+            msgID: newMessageID("cmd"), action: CommandAction.deleteRole,
+            expectedRev: rev, slot: slot
+        )
+        do {
+            _ = try await http.command(command)
+            PigeonReducer.apply(deletedRoleSlot: slot, to: &state)
+            lastSyncedAt = Date()
+            Task { [weak self] in await self?.refreshQuotas() }
+            return true
+        } catch {
+            return handleCommandError(error)
+        }
+    }
+
     // MARK: Non-blocking reads
 
     public func refreshQuotas() async {
@@ -612,14 +695,56 @@ public final class PigeonStore: ObservableObject {
         }
     }
 
-    private func handleCommandError(_ error: Error) -> Bool {
+    private func handleCommandError(_ error: Error, missionID: String? = nil) -> Bool {
         if let clientError = error as? PigeonClientError, clientError.isUnauthorized {
             handleUnauthorized()
+        } else if Self.isStaleRevision(error) {
+            lastCommandErrorMessage = "状态刚刚已变化，已为你同步最新结果，请核对后再操作。"
+            refreshAuthoritativeState(afterStaleRevisionFor: missionID)
         } else {
             lastCommandErrorMessage = Self.message(for: error)
             if case PigeonClientError.offline = error { connectionState = .offline }
         }
         return false
+    }
+
+    private static func isStaleRevision(_ error: Error) -> Bool {
+        guard let clientError = error as? PigeonClientError else { return false }
+        switch clientError {
+        case .http(_, let code, _):
+            return code == "STALE_REV"
+        case .commandFailed(let code, _, _):
+            return code == "STALE_REV"
+        default:
+            return false
+        }
+    }
+
+    /// A rejected optimistic revision means this client's projection is old.
+    /// Refresh the snapshot and the affected mission's history in the
+    /// background; neither read moves the event cursor.
+    private func refreshAuthoritativeState(afterStaleRevisionFor missionID: String?) {
+        Task { [weak self] in
+            await self?.refreshAuthoritativeState(missionID: missionID)
+        }
+    }
+
+    private func refreshAuthoritativeState(missionID: String?) async {
+        do {
+            try await refreshSnapshotKeepingCursor()
+            if let missionID, !missionID.isEmpty {
+                try await refreshMessages(missionID: missionID)
+            }
+            lastSyncedAt = Date()
+        } catch is CancellationError {
+            return
+        } catch is StreamResetSignal {
+            return
+        } catch let error as PigeonClientError where error.isUnauthorized {
+            handleUnauthorized()
+        } catch {
+            lastErrorMessage = Self.message(for: error)
+        }
     }
 
     private func newMessageID(_ prefix: String) -> String {
