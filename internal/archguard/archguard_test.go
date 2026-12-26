@@ -556,6 +556,16 @@ func TestWave2RedactionGuard(t *testing.T) {
 			}
 			rel, _ := filepath.Rel(root, path)
 			rel = filepath.ToSlash(rel)
+			if rel == "apple/Config/LocalSigning.xcconfig" {
+				out, err := exec.Command("git", "-C", root, "ls-files", "--", rel).Output()
+				if err != nil {
+					t.Fatalf("check whether %s is tracked: %v", rel, err)
+				}
+				if strings.TrimSpace(string(out)) != "" {
+					t.Fatalf("redaction guard: %s is tracked by Git; the local signing overlay must remain untracked", rel)
+				}
+				return nil
+			}
 			if skip[rel] {
 				return nil
 			}
