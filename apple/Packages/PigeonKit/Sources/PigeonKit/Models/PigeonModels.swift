@@ -558,6 +558,161 @@ public struct QuotaList: Codable, Equatable, Sendable {
     }
 }
 
+// MARK: - Read-only local telemetry (internal/protocol/telemetry.go)
+
+public enum TelemetryHealthTier: String, Codable, Equatable, Sendable {
+    case healthy
+    case attention
+    case recommended
+    case unknown
+
+    public init(wire: String) {
+        self = TelemetryHealthTier(rawValue: wire) ?? .unknown
+    }
+}
+
+/// Read-only per-slot context health, explicit compaction count and token
+/// usage. These values are hints only: the client never switches a session
+/// automatically and never invents a context window percentage.
+public struct SessionTelemetry: Codable, Equatable, Sendable {
+    public let slot: String
+    public let provider: String
+    public let status: String
+    public let nativeRef: String?
+    public let inputTokens: Int64
+    public let outputTokens: Int64
+    public let cacheReadTokens: Int64
+    public let totalTokens: Int64
+    public let contextUsedTokens: Int64
+    public let contextWindow: Int64
+    public let contextUsedPercent: Double?
+    public let compactionCount: Int
+    public let lastCompactedAt: String?
+    public let healthTier: String
+    public let healthReason: String?
+    public let activeSessionsScanned: Int
+    public let sampledAt: String?
+    public let expiresAt: String?
+    public let source: String
+    public let note: String?
+
+    public init(
+        slot: String, provider: String, status: String, nativeRef: String? = nil,
+        inputTokens: Int64 = 0, outputTokens: Int64 = 0, cacheReadTokens: Int64 = 0,
+        totalTokens: Int64 = 0, contextUsedTokens: Int64 = 0, contextWindow: Int64 = 0,
+        contextUsedPercent: Double? = nil, compactionCount: Int = 0,
+        lastCompactedAt: String? = nil, healthTier: String = TelemetryHealthTier.unknown.rawValue,
+        healthReason: String? = nil, activeSessionsScanned: Int = 0,
+        sampledAt: String? = nil, expiresAt: String? = nil, source: String = "",
+        note: String? = nil
+    ) {
+        self.slot = slot
+        self.provider = provider
+        self.status = status
+        self.nativeRef = nativeRef
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.totalTokens = totalTokens
+        self.contextUsedTokens = contextUsedTokens
+        self.contextWindow = contextWindow
+        self.contextUsedPercent = contextUsedPercent
+        self.compactionCount = compactionCount
+        self.lastCompactedAt = lastCompactedAt
+        self.healthTier = healthTier
+        self.healthReason = healthReason
+        self.activeSessionsScanned = activeSessionsScanned
+        self.sampledAt = sampledAt
+        self.expiresAt = expiresAt
+        self.source = source
+        self.note = note
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case slot, provider, status
+        case nativeRef = "native_ref"
+        case inputTokens = "input_tokens"
+        case outputTokens = "output_tokens"
+        case cacheReadTokens = "cache_read_tokens"
+        case totalTokens = "total_tokens"
+        case contextUsedTokens = "context_used_tokens"
+        case contextWindow = "context_window"
+        case contextUsedPercent = "context_used_percent"
+        case compactionCount = "compaction_count"
+        case lastCompactedAt = "last_compacted_at"
+        case healthTier = "health_tier"
+        case healthReason = "health_reason"
+        case activeSessionsScanned = "active_sessions_scanned"
+        case sampledAt = "sampled_at"
+        case expiresAt = "expires_at"
+        case source, note
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        slot = try c.decodeIfPresent(String.self, forKey: .slot) ?? ""
+        provider = try c.decodeIfPresent(String.self, forKey: .provider) ?? ""
+        status = try c.decodeIfPresent(String.self, forKey: .status) ?? "unavailable"
+        nativeRef = try c.decodeIfPresent(String.self, forKey: .nativeRef)
+        inputTokens = try c.decodeIfPresent(Int64.self, forKey: .inputTokens) ?? 0
+        outputTokens = try c.decodeIfPresent(Int64.self, forKey: .outputTokens) ?? 0
+        cacheReadTokens = try c.decodeIfPresent(Int64.self, forKey: .cacheReadTokens) ?? 0
+        totalTokens = try c.decodeIfPresent(Int64.self, forKey: .totalTokens) ?? 0
+        contextUsedTokens = try c.decodeIfPresent(Int64.self, forKey: .contextUsedTokens) ?? 0
+        contextWindow = try c.decodeIfPresent(Int64.self, forKey: .contextWindow) ?? 0
+        contextUsedPercent = try c.decodeIfPresent(Double.self, forKey: .contextUsedPercent)
+        compactionCount = try c.decodeIfPresent(Int.self, forKey: .compactionCount) ?? 0
+        lastCompactedAt = try c.decodeIfPresent(String.self, forKey: .lastCompactedAt)
+        healthTier = try c.decodeIfPresent(String.self, forKey: .healthTier)
+            ?? TelemetryHealthTier.unknown.rawValue
+        healthReason = try c.decodeIfPresent(String.self, forKey: .healthReason)
+        activeSessionsScanned = try c.decodeIfPresent(Int.self, forKey: .activeSessionsScanned) ?? 0
+        sampledAt = try c.decodeIfPresent(String.self, forKey: .sampledAt)
+        expiresAt = try c.decodeIfPresent(String.self, forKey: .expiresAt)
+        source = try c.decodeIfPresent(String.self, forKey: .source) ?? ""
+        note = try c.decodeIfPresent(String.self, forKey: .note)
+    }
+
+    /// True only for a fresh or cached-but-valid sample.
+    public var isUsable: Bool { status == "ok" || status == "stale" }
+    public var isUnconfigured: Bool { status == "unconfigured" }
+    public var health: TelemetryHealthTier { TelemetryHealthTier(wire: healthTier) }
+
+    /// Clamped progress fraction for a context window that was actually
+    /// observed. Nil when the window or percentage is unknown.
+    public var contextFraction: Double? {
+        guard contextWindow > 0, let contextUsedPercent else { return nil }
+        return min(max(contextUsedPercent / 100, 0), 1)
+    }
+}
+
+public struct TelemetryList: Codable, Equatable, Sendable {
+    public let v: String
+    public let generatedAt: String
+    public let telemetry: [SessionTelemetry]
+
+    public init(v: String, generatedAt: String, telemetry: [SessionTelemetry]) {
+        self.v = v
+        self.generatedAt = generatedAt
+        self.telemetry = telemetry
+    }
+
+    public static let empty = TelemetryList(v: "0.1", generatedAt: "", telemetry: [])
+
+    enum CodingKeys: String, CodingKey {
+        case v
+        case generatedAt = "generated_at"
+        case telemetry
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        v = try c.decodeIfPresent(String.self, forKey: .v) ?? "0.1"
+        generatedAt = try c.decodeIfPresent(String.self, forKey: .generatedAt) ?? ""
+        telemetry = try c.decodeIfPresent([SessionTelemetry].self, forKey: .telemetry) ?? []
+    }
+}
+
 // MARK: - Errors and frozen common card
 
 public struct PigeonError: Codable, Equatable, Sendable, Error, LocalizedError {

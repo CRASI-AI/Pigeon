@@ -16,6 +16,7 @@ import (
 	"pigeon/internal/protocol"
 	"pigeon/internal/quota"
 	"pigeon/internal/store"
+	"pigeon/internal/telemetry"
 )
 
 func TestValidateBindAddrRules(t *testing.T) {
@@ -554,6 +555,84 @@ func TestCommandsHTTPAndQuotaNonBlocking(t *testing.T) {
 		}
 		return false
 	})
+}
+
+type blockingTelemetryProvider struct{}
+
+func (blockingTelemetryProvider) Snapshot(ctx context.Context) protocol.SessionTelemetry {
+	<-ctx.Done()
+	return protocol.SessionTelemetry{
+		Provider: "blocked", Status: protocol.TelemetryStatusUnavailable,
+		HealthTier: protocol.HealthTierUnknown, Note: "timed out",
+	}
+}
+
+func TestTelemetryHTTPIsAuthenticatedCachedAndNonBlocking(t *testing.T) {
+	agg := telemetry.NewAggregator([]telemetry.Entry{
+		{Slot: "executor", ProviderName: "dsh", Provider: blockingTelemetryProvider{}},
+		{Slot: "mapper", ProviderName: "mcode", Provider: telemetry.EmptyProvider{ProviderName: "mcode"}},
+	}, telemetry.AggregatorOptions{Timeout: time.Second, TTL: time.Minute, RefreshEvery: time.Hour})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	agg.Start(ctx)
+	e := newAPIEnv(t, func(o *Options) { o.Telemetry = agg })
+
+	if status, _ := e.do("GET", "/v0/telemetry", "", nil); status != http.StatusUnauthorized {
+		t.Fatalf("telemetry without token status=%d, want 401", status)
+	}
+	if status, _ := e.do("GET", "/v0/telemetry", "not-a-real-token", nil); status != http.StatusUnauthorized {
+		t.Fatalf("telemetry with wrong token status=%d, want 401", status)
+	}
+
+	// The HTTP path reads the cache only: it returns immediately while the
+	// background provider is still blocked.
+	start := time.Now()
+	status, body := e.do("GET", "/v0/telemetry", e.macToken, nil)
+	if status != http.StatusOK || time.Since(start) > 500*time.Millisecond {
+		t.Fatalf("telemetry status=%d elapsed=%v body=%s", status, time.Since(start), body)
+	}
+	var list protocol.TelemetryList
+	if err := json.Unmarshal(body, &list); err != nil || list.V != protocol.Version ||
+		list.GeneratedAt == "" || len(list.Telemetry) != 2 {
+		t.Fatalf("telemetry list = %s err=%v", body, err)
+	}
+	for _, item := range list.Telemetry {
+		if item.Slot == "mapper" && (item.Status != protocol.TelemetryStatusUnconfigured ||
+			item.HealthTier != protocol.HealthTierUnknown) {
+			t.Fatalf("mapper telemetry = %+v", item)
+		}
+	}
+
+	// After the bounded source timeout, the cache reports an honest unavailable
+	// state (not a 500 and not a fabricated context window).
+	waitFor(t, 4*time.Second, "blocked telemetry refresh to degrade", func() bool {
+		_, b := e.do("GET", "/v0/telemetry", e.macToken, nil)
+		var l protocol.TelemetryList
+		if json.Unmarshal(b, &l) != nil {
+			return false
+		}
+		for _, item := range l.Telemetry {
+			if item.Slot == "executor" {
+				return item.Status == protocol.TelemetryStatusUnavailable && item.HealthTier == protocol.HealthTierUnknown
+			}
+		}
+		return false
+	})
+}
+
+func TestTelemetryHTTPOffByDefaultAndEmptyListIsArray(t *testing.T) {
+	e := newAPIEnv(t)
+	status, body := e.do("GET", "/v0/telemetry", e.macToken, nil)
+	if status != http.StatusOK {
+		t.Fatalf("telemetry without aggregator status=%d body=%s", status, body)
+	}
+	if !strings.Contains(string(body), `"telemetry":[]`) {
+		t.Fatalf("telemetry without aggregator must be an empty array: %s", body)
+	}
+	var list protocol.TelemetryList
+	if err := json.Unmarshal(body, &list); err != nil || list.V != protocol.Version || len(list.Telemetry) != 0 {
+		t.Fatalf("empty telemetry envelope = %s err=%v", body, err)
+	}
 }
 
 func TestMissionMessagesReadOnlyAuthPaginationAndNotFound(t *testing.T) {

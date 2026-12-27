@@ -148,7 +148,7 @@ final class PigeonDaemon {
     private let logURL: URL
     private let logHandle: FileHandle
 
-    init(binary: URL, dataDir: URL) throws {
+    init(binary: URL, dataDir: URL, extraArguments: [String] = []) throws {
         self.binary = binary
         self.dataDir = dataDir
         self.socketPath = dataDir.appendingPathComponent("pigeond.sock").path
@@ -159,7 +159,7 @@ final class PigeonDaemon {
 
         let process = Process()
         process.executableURL = binary
-        process.arguments = ["serve", "--data-dir", dataDir.path, "--http-addr", "127.0.0.1:0"]
+        process.arguments = ["serve", "--data-dir", dataDir.path, "--http-addr", "127.0.0.1:0"] + extraArguments
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = logHandle
         process.standardError = logHandle

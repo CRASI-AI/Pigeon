@@ -46,6 +46,7 @@ public protocol PigeonHTTPTransport: AnyObject {
     func messages(missionID: String, limit: Int) async throws -> MessageList
     func artifactPreview(artifactID: String, maxBytes: Int?) async throws -> ArtifactPreview
     func quotas() async throws -> QuotaList
+    func telemetry() async throws -> TelemetryList
     func command(_ command: DeviceCommand) async throws -> CommandResponse
     func stop(reason: String, msgID: String) async throws -> StopResponse
     func pairComplete(code: String, name: String, platform: String) async throws -> PairCompleteResponse
@@ -53,6 +54,13 @@ public protocol PigeonHTTPTransport: AnyObject {
 }
 
 public extension PigeonHTTPTransport {
+    /// Test transports that do not model local telemetry inherit an empty
+    /// list. Production `PigeonHTTPClient` overrides this with the real
+    /// authenticated `GET /v0/telemetry` request.
+    func telemetry() async throws -> TelemetryList {
+        TelemetryList.empty
+    }
+
     /// Test transports that do not model APNs uploads inherit this default.
     /// Production `PigeonHTTPClient` overrides it with the real authenticated
     /// `POST /v0/devices/apns` request.
@@ -120,6 +128,10 @@ public final class PigeonHTTPClient: PigeonHTTPTransport {
 
     public func quotas() async throws -> QuotaList {
         try await get("/v0/quotas")
+    }
+
+    public func telemetry() async throws -> TelemetryList {
+        try await get("/v0/telemetry")
     }
 
     public func command(_ command: DeviceCommand) async throws -> CommandResponse {

@@ -316,6 +316,7 @@ func TestMCPIsStatelessAndDoesNotWriteLogsToStdout(t *testing.T) {
 			dep == "pigeon/internal/store" || strings.HasPrefix(dep, "pigeon/internal/store/"),
 			dep == "pigeon/internal/api" || strings.HasPrefix(dep, "pigeon/internal/api/"),
 			dep == "pigeon/internal/quota" || strings.HasPrefix(dep, "pigeon/internal/quota/"),
+			dep == "pigeon/internal/telemetry" || strings.HasPrefix(dep, "pigeon/internal/telemetry/"),
 			dep == "pigeon/internal/uds",
 			dep == "github.com/coder/websocket" || strings.HasPrefix(dep, "github.com/coder/websocket/"),
 			dep == "modernc.org/sqlite" || strings.HasPrefix(dep, "modernc.org/sqlite/"):
@@ -332,7 +333,7 @@ func TestWave2NetworkBoundaryIsConfinedToAPI(t *testing.T) {
 	files := loadGoFiles(t, root, ".", true, false)
 	routeLiterals := []string{
 		"/v0/snapshot", "/v0/events", "/v0/events/ws", "/v0/artifacts/",
-		"/v0/quotas", "/v0/commands", "/v0/stop", "/v0/pair/complete",
+		"/v0/quotas", "/v0/telemetry", "/v0/commands", "/v0/stop", "/v0/pair/complete",
 		"/v0/missions/{id}/messages", "/v0/devices/apns",
 	}
 	foundRoutes := map[string]bool{}
@@ -519,6 +520,102 @@ func TestQuotaBoundaryIsReadOnlyAndIsolated(t *testing.T) {
 		if !strings.Contains(quotaSrc, needle) {
 			t.Errorf("internal/quota source missing %q", needle)
 		}
+	}
+}
+
+// The telemetry package is a read-only leaf: stdlib plus protocol only. It
+// can never reach quota, the group chat, the ledger or a database, and its
+// only Provider method is Snapshot(ctx) called from the background refresh.
+func TestTelemetryBoundaryIsReadOnlyAndIsolated(t *testing.T) {
+	root := rootDir(t)
+	files := loadGoFiles(t, root, "internal/telemetry", false, true)
+	if len(files) == 0 {
+		t.Fatal("no internal/telemetry files found")
+	}
+	providerMethods := -1
+	for _, f := range files {
+		isTest := strings.HasSuffix(f.path, "_test.go")
+		for _, imp := range f.f.Imports {
+			p := importPath(imp)
+			if strings.HasPrefix(p, "pigeon/") {
+				if p != "pigeon/internal/protocol" {
+					t.Errorf("%s imports forbidden telemetry dependency %q", f.path, p)
+				}
+				continue
+			}
+			if !isStdlib(p) {
+				t.Errorf("%s imports external package %q; telemetry is zero-dependency", f.path, p)
+			}
+			switch p {
+			case "net/http", "database/sql":
+				t.Errorf("%s imports network/database package %q", f.path, p)
+			}
+		}
+		if isTest {
+			continue
+		}
+		ast.Inspect(f.f, func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.CallExpr:
+				if sel, ok := x.Fun.(*ast.SelectorExpr); ok {
+					if id, ok := sel.X.(*ast.Ident); ok && id.Name == "os" {
+						switch sel.Sel.Name {
+						case "Setenv", "Unsetenv", "WriteFile":
+							t.Errorf("%s calls forbidden read-only telemetry boundary hook %s.%s", f.path, id.Name, sel.Sel.Name)
+						}
+					}
+				}
+			case *ast.TypeSpec:
+				if x.Name.Name != "Provider" {
+					return true
+				}
+				it, ok := x.Type.(*ast.InterfaceType)
+				if !ok || it.Methods == nil {
+					return true
+				}
+				n := 0
+				for _, field := range it.Methods.List {
+					n += len(field.Names)
+					for _, name := range field.Names {
+						if name.Name != "Snapshot" {
+							t.Errorf("telemetry.Provider has method %q, want only Snapshot", name.Name)
+						}
+					}
+				}
+				providerMethods = n
+			}
+			return true
+		})
+	}
+	if providerMethods != 1 {
+		t.Errorf("telemetry.Provider interface has %d methods, want exactly one Snapshot(ctx)", providerMethods)
+	}
+	telemetrySrc := sourceOf(t, root, "internal/telemetry")
+	for _, needle := range []string{
+		"EmptyProvider", "TelemetryStatusUnconfigured", "io.LimitReader",
+		`exec.CommandContext(ctx, "zstd", "-dc", path)`, "compaction/end",
+		`"compactionSummary"`, "tokensBefore", "contextWindow", "io.Discard",
+	} {
+		if !strings.Contains(telemetrySrc, needle) {
+			t.Errorf("internal/telemetry source missing %q", needle)
+		}
+	}
+	mainSrc := mustReadFile(t, root, "cmd/pigeond/main.go")
+	for _, needle := range []string{
+		`"agy-brain-dir"`, `"dsh-sessions-dir"`, `"mcode-sessions-dir"`,
+		`"mcode-config-file"`, "buildTelemetryEntriesFromRoles",
+		"Telemetry: telAgg", "telAgg.Reconfigure",
+	} {
+		if !strings.Contains(mainSrc, needle) {
+			t.Errorf("cmd/pigeond/main.go is missing telemetry wiring %q", needle)
+		}
+	}
+	apiSrc := mustReadFile(t, root, "internal/api/server.go")
+	if !strings.Contains(apiSrc, `mux.HandleFunc("GET /v0/telemetry", s.authed(s.handleTelemetry))`) {
+		t.Error("GET /v0/telemetry must be registered inside s.authed(...)")
+	}
+	if !strings.Contains(apiSrc, "s.telemetry.Snapshot()") {
+		t.Error("GET /v0/telemetry must read the in-memory Aggregator cache")
 	}
 }
 

@@ -221,13 +221,114 @@ public enum HumanPresentation {
             return "Antigravity"
         case "codex":
             return "Codex"
-        case "dsf", "deepseek", "deepseek-flash":
+        case "dsf", "dsh", "deepseek", "deepseek-flash":
             return "DSF"
-        case "m4", "minimax", "minimax-code":
+        case "m4", "mcode", "minimax", "minimax-code":
             return "MiniMax"
         default:
             return value.isEmpty ? "未知引擎" : value
         }
+    }
+
+    // MARK: - Context health and local usage
+
+    /// Chinese label for a server-issued health tier. Unknown or unrecognised
+    /// tiers are shown honestly rather than being folded into a healthy state.
+    public static func contextHealthLabel(_ tier: String) -> String {
+        switch trimmed(tier).lowercased() {
+        case TelemetryHealthTier.healthy.rawValue: return "状态良好"
+        case TelemetryHealthTier.attention.rawValue: return "注意衰减"
+        case TelemetryHealthTier.recommended.rawValue: return "建议续接"
+        default: return "暂未采集"
+        }
+    }
+
+    /// Soft, explanatory copy. This is only a reminder: nothing here can
+    /// switch, restart or otherwise mutate a session.
+    public static func contextHealthExplanation(_ tier: String) -> String {
+        switch trimmed(tier).lowercased() {
+        case TelemetryHealthTier.healthy.rawValue:
+            return "上下文健康度良好，可继续当前会话（仅提醒）。"
+        case TelemetryHealthTier.attention.rawValue:
+            return "已发生压缩或上下文占用偏高，请留意上下文健康度（仅提醒，不会自动切换）。"
+        case TelemetryHealthTier.recommended.rawValue:
+            return "建议新建续接会话（仅提醒，不会自动切换）。"
+        default:
+            return "暂未采集到上下文健康度。"
+        }
+    }
+
+    public static func contextPercentText(_ value: Double) -> String {
+        let clamped = min(max(value, 0), 100)
+        if clamped.rounded() == clamped {
+            return "\(Int(clamped))%"
+        }
+        return String(format: "%.1f%%", locale: Locale(identifier: "en_US_POSIX"), clamped)
+    }
+
+    /// Compact token count for a single line: 940, 12.4K, 1.05M.
+    public static func compactTokenCount(_ value: Int64) -> String {
+        let clamped = max(value, 0)
+        guard clamped >= 1_000 else { return "\(clamped)" }
+        let units = ["K", "M", "B", "T"]
+        var scaled = Double(clamped)
+        var unitIndex = -1
+        while scaled >= 1_000, unitIndex < units.count - 1 {
+            scaled /= 1_000
+            unitIndex += 1
+        }
+        let decimals = unitIndex == 0 ? 1 : 2
+        var number = String(
+            format: "%.\(decimals)f", locale: Locale(identifier: "en_US_POSIX"), scaled
+        )
+        while number.hasSuffix("0") { number.removeLast() }
+        if number.hasSuffix(".") { number.removeLast() }
+        return "\(number)\(units[max(unitIndex, 0)])"
+    }
+
+    private static func groupedTokenCount(_ value: Int64) -> String {
+        let formatter = NumberFormatter()
+        formatter.numberStyle = .decimal
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.usesGroupingSeparator = true
+        formatter.groupingSeparator = ","
+        return formatter.string(from: NSNumber(value: max(value, 0))) ?? "\(value)"
+    }
+
+    public static func contextUsageSummary(for telemetry: SessionTelemetry) -> String {
+        if telemetry.contextWindow > 0, let percent = telemetry.contextUsedPercent {
+            return "\(compactTokenCount(telemetry.contextUsedTokens)) / \(compactTokenCount(telemetry.contextWindow)) · \(contextPercentText(percent))"
+        }
+        if telemetry.contextUsedTokens > 0 {
+            return "\(compactTokenCount(telemetry.contextUsedTokens)) · 上下文窗口未知"
+        }
+        return "上下文用量暂未采集"
+    }
+
+    public static func tokenUsageSummary(for telemetry: SessionTelemetry) -> String {
+        "输入 \(groupedTokenCount(telemetry.inputTokens)) · 输出 \(groupedTokenCount(telemetry.outputTokens)) · 缓存读取 \(groupedTokenCount(telemetry.cacheReadTokens)) · 总计 \(groupedTokenCount(telemetry.totalTokens))"
+    }
+
+    public static func compactionSummary(for telemetry: SessionTelemetry) -> String {
+        guard telemetry.compactionCount > 0 else { return "显式压缩 0 次" }
+        if let at = telemetry.lastCompactedAt, !trimmed(at).isEmpty {
+            return "显式压缩 \(telemetry.compactionCount) 次 · 最近 \(shortTimestamp(at))"
+        }
+        return "显式压缩 \(telemetry.compactionCount) 次"
+    }
+
+    /// Ultra-compact top-bar capsule text: "64% · 压1". Returns nil when
+    /// neither a context percentage nor a compaction count is available.
+    public static func telemetryCapsuleText(for telemetry: SessionTelemetry) -> String? {
+        guard telemetry.isUsable else { return nil }
+        var parts: [String] = []
+        if let percent = telemetry.contextUsedPercent {
+            parts.append(contextPercentText(percent))
+        }
+        if telemetry.compactionCount > 0 {
+            parts.append("压\(telemetry.compactionCount)")
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     // MARK: - Artifact helpers

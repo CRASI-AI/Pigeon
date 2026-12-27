@@ -22,6 +22,7 @@ import (
 	"pigeon/internal/protocol"
 	"pigeon/internal/quota"
 	"pigeon/internal/store"
+	"pigeon/internal/telemetry"
 	"pigeon/internal/uds"
 	udsclient "pigeon/internal/uds/client"
 
@@ -139,12 +140,18 @@ address must be loopback or an explicit private unicast IP (RFC1918, Tailscale
 100.64.0.0/10, or IPv6 ULA); wildcard 0.0.0.0, :: and empty-host binds are
 rejected before any socket is opened. --agy-proxy and --codex-sessions-dir are
 optional native quota source settings. The quota cache is refreshed in the
-background and never blocks the control plane.
+background and never blocks the control plane. Read-only local telemetry path
+overrides: --agy-brain-dir, --dsh-sessions-dir, --mcode-sessions-dir and
+--mcode-config-file (Codex reuses --codex-sessions-dir).
 `)
 	dataDir := fs.String("data-dir", "", "private Hub data directory (required)")
 	httpAddr := fs.String("http-addr", "", "optional loopback/private unicast HTTP+WS address; empty disables HTTP")
 	agyProxy := fs.String("agy-proxy", "", "optional proxy URL injected only into the agy usage child process")
 	codexSessionsDir := fs.String("codex-sessions-dir", "", "optional Codex rollout sessions root for read-only quota scan (default ~/.codex/sessions)")
+	agyBrainDir := fs.String("agy-brain-dir", "", "optional Antigravity brain root for read-only local telemetry (default ~/.gemini/antigravity[/-cli]/brain)")
+	dshSessionsDir := fs.String("dsh-sessions-dir", "", "optional DSF session root for read-only local telemetry (default ~/.dsh/sessions)")
+	mcodeSessionsDir := fs.String("mcode-sessions-dir", "", "optional MiniMax Code session root for read-only local telemetry (default ~/.minimax/v2/sessions)")
+	mcodeConfigFile := fs.String("mcode-config-file", "", "optional MiniMax Code config file for context window lookup (default ~/.minimax/config.yaml)")
 	apnsKeyFile := fs.String("apns-key-file", "", "optional path to an Apple APNs .p8 auth key; empty silently disables push")
 	apnsKeyID := fs.String("apns-key-id", "", "APNs key id paired with --apns-key-file")
 	apnsTeamID := fs.String("apns-team-id", "", "Apple Developer team id paired with --apns-key-file")
@@ -274,6 +281,11 @@ background and never blocks the control plane.
 			quota.AggregatorOptions{},
 		)
 		agg.Start(qctx)
+		telAgg := telemetry.NewAggregator(
+			buildTelemetryEntriesFromRoles(roles, *agyBrainDir, *codexSessionsDir, *dshSessionsDir, *mcodeSessionsDir, *mcodeConfigFile),
+			telemetry.AggregatorOptions{},
+		)
+		telAgg.Start(qctx)
 		hub.SetRolesChangedHook(func() {
 			current, err := hub.ListRoles(context.Background())
 			if err != nil {
@@ -281,8 +293,9 @@ background and never blocks the control plane.
 				return
 			}
 			agg.Reconfigure(buildQuotaEntriesFromRoles(current, *agyProxy, *codexSessionsDir))
+			telAgg.Reconfigure(buildTelemetryEntriesFromRoles(current, *agyBrainDir, *codexSessionsDir, *dshSessionsDir, *mcodeSessionsDir, *mcodeConfigFile))
 		})
-		apiSrv, err = api.Listen(*httpAddr, hub, api.Options{Quota: agg, Logger: logger})
+		apiSrv, err = api.Listen(*httpAddr, hub, api.Options{Quota: agg, Telemetry: telAgg, Logger: logger})
 		if err != nil {
 			qcancel()
 			_ = srv.Close()
@@ -483,6 +496,52 @@ func buildQuotaEntriesFromRoles(roles []protocol.RoleProfile, agyProxy, codexSes
 			}
 		}
 		entries = append(entries, quota.Entry{Slot: role.Slot, ProviderName: kind, Provider: provider})
+	}
+	return entries
+}
+
+// buildTelemetryEntriesFromRoles turns the durable role table into read-only
+// telemetry entries. Aliases resolve to one canonical provider family; an
+// unknown engine stays visible through the honest unconfigured placeholder.
+// Disabled roles and roles without an engine binding are omitted.
+func buildTelemetryEntriesFromRoles(roles []protocol.RoleProfile, agyBrainDir, codexSessionsDir, dshSessionsDir, mcodeSessionsDir, mcodeConfigFile string) []telemetry.Entry {
+	ordered := append([]protocol.RoleProfile(nil), roles...)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		if ordered[i].SortOrder != ordered[j].SortOrder {
+			return ordered[i].SortOrder < ordered[j].SortOrder
+		}
+		return ordered[i].Slot < ordered[j].Slot
+	})
+	entries := make([]telemetry.Entry, 0, len(ordered))
+	for _, role := range ordered {
+		if !role.Enabled {
+			continue
+		}
+		kind := strings.TrimSpace(role.ProviderKind)
+		var provider telemetry.Provider
+		providerName := kind
+		switch kind {
+		case "", "none":
+			continue
+		case "agy":
+			provider = telemetry.NewAgyProvider(telemetry.AgyOptions{Dir: agyBrainDir})
+		case "codex":
+			provider = telemetry.NewCodexProvider(telemetry.CodexOptions{Dir: codexSessionsDir})
+		case "dsf", "dsh":
+			providerName = "dsh"
+			provider = telemetry.NewDSHProvider(telemetry.DSHOptions{Dir: dshSessionsDir})
+		case "m4", "mcode":
+			providerName = "mcode"
+			provider = telemetry.NewMCodeProvider(telemetry.MCodeOptions{
+				Dir: mcodeSessionsDir, ConfigFile: mcodeConfigFile,
+			})
+		default:
+			provider = telemetry.EmptyProvider{
+				ProviderName: kind,
+				Note:         "local telemetry source for this engine is not integrated yet",
+			}
+		}
+		entries = append(entries, telemetry.Entry{Slot: role.Slot, ProviderName: providerName, Provider: provider})
 	}
 	return entries
 }

@@ -22,6 +22,7 @@ import (
 	"pigeon/internal/core"
 	"pigeon/internal/protocol"
 	"pigeon/internal/quota"
+	"pigeon/internal/telemetry"
 )
 
 const (
@@ -39,6 +40,7 @@ var tailscaleCGNAT = &net.IPNet{IP: net.IPv4(100, 64, 0, 0), Mask: net.CIDRMask(
 // Options tunes the optional sync API. Zero values select safe defaults.
 type Options struct {
 	Quota        *quota.Aggregator
+	Telemetry    *telemetry.Aggregator
 	Logger       *log.Logger
 	Heartbeat    time.Duration
 	PollInterval time.Duration
@@ -97,6 +99,7 @@ func (c *wsConn) closeNow() {
 type Server struct {
 	hub       *core.Hub
 	quota     *quota.Aggregator
+	telemetry *telemetry.Aggregator
 	logger    *log.Logger
 	ln        net.Listener
 	httpSrv   *http.Server
@@ -136,7 +139,7 @@ func Listen(addr string, hub *core.Hub, opts Options) (*Server, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
-		hub: hub, quota: opts.Quota, logger: opts.Logger, ln: ln,
+		hub: hub, quota: opts.Quota, telemetry: opts.Telemetry, logger: opts.Logger, ln: ln,
 		heartbeat: heartbeat, pollEvery: pollEvery, ctx: ctx, cancel: cancel,
 		conns: make(map[string]map[*wsConn]struct{}), wakeCh: make(chan struct{}),
 	}
@@ -280,6 +283,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /v0/missions/{id}/messages", s.authed(s.handleMissionMessages))
 	mux.HandleFunc("GET /v0/artifacts/{id}", s.authed(s.handleArtifact))
 	mux.HandleFunc("GET /v0/quotas", s.authed(s.handleQuotas))
+	mux.HandleFunc("GET /v0/telemetry", s.authed(s.handleTelemetry))
 	mux.HandleFunc("POST /v0/commands", s.authed(s.handleCommands))
 	mux.HandleFunc("POST /v0/devices/apns", s.authed(s.handleDeviceAPNS))
 	mux.HandleFunc("POST /v0/stop", s.authed(s.handleStop))
@@ -449,6 +453,18 @@ func (s *Server) handleQuotas(w http.ResponseWriter, _ *http.Request, _ protocol
 	out := protocol.QuotaList{V: protocol.Version, GeneratedAt: time.Now().UTC().Format(time.RFC3339), Quotas: []protocol.QuotaSnapshot{}}
 	if s.quota != nil {
 		out.Quotas = s.quota.Snapshot()
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleTelemetry(w http.ResponseWriter, _ *http.Request, _ protocol.DeviceView) {
+	out := protocol.TelemetryList{
+		V:           protocol.Version,
+		GeneratedAt: time.Now().UTC().Format(time.RFC3339),
+		Telemetry:   []protocol.SessionTelemetry{},
+	}
+	if s.telemetry != nil {
+		out.Telemetry = s.telemetry.Snapshot()
 	}
 	writeJSON(w, http.StatusOK, out)
 }

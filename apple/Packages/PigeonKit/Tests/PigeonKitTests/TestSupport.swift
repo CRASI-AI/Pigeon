@@ -137,6 +137,8 @@ final class FakeHTTPTransport: PigeonHTTPTransport {
     var eventsHandler: ((Int64, Int) async throws -> EventsBatch)?
     var messagesHandler: ((String, Int) async throws -> MessageList)?
     var quotasHandler: (() async throws -> QuotaList)?
+    var telemetryCalls = 0
+    var telemetryHandler: (() async throws -> TelemetryList)?
     var commandHandler: ((DeviceCommand) async throws -> CommandResponse)?
     var stopHandler: ((String, String) async throws -> StopResponse)?
     var pairHandler: ((String, String, String) async throws -> PairCompleteResponse)?
@@ -168,6 +170,12 @@ final class FakeHTTPTransport: PigeonHTTPTransport {
     func quotas() async throws -> QuotaList {
         guard let quotasHandler else { throw Failure.unimplemented("quotas") }
         return try await quotasHandler()
+    }
+
+    func telemetry() async throws -> TelemetryList {
+        telemetryCalls += 1
+        guard let telemetryHandler else { return .empty }
+        return try await telemetryHandler()
     }
 
     func command(_ command: DeviceCommand) async throws -> CommandResponse {

@@ -90,7 +90,7 @@ private struct MacShellView: View {
                     }
                 }
                 Section("全局") {
-                    Label("全局额度", systemImage: "gauge.with.needle")
+                    Label("额度与用量", systemImage: "gauge.with.needle")
                         .tag(MacDestination.quotas)
                     Label("角色管理", systemImage: "person.2.badge.gearshape")
                         .tag(MacDestination.roles)
@@ -162,7 +162,7 @@ private struct MacShellView: View {
         case .connection:
             PairingConnectionView(store: store)
         case .none:
-            Text("从左侧选择一个群聊，或打开全局额度 / 角色管理 / 配对与连接。")
+            Text("从左侧选择一个群聊，或打开额度与用量 / 角色管理 / 配对与连接。")
                 .foregroundStyle(.secondary)
         }
     }

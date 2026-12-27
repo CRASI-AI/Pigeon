@@ -48,6 +48,8 @@ public final class PigeonStore: ObservableObject {
     @Published public private(set) var serverURL: URL?
     @Published public private(set) var quotas: [QuotaSnapshot] = []
     @Published public private(set) var quotaError: String?
+    @Published public private(set) var telemetry: [SessionTelemetry] = []
+    @Published public private(set) var telemetryError: String?
     @Published public private(set) var lastErrorMessage: String?
     @Published public private(set) var lastCommandErrorMessage: String?
     @Published public private(set) var lastArtifactError: String?
@@ -127,6 +129,11 @@ public final class PigeonStore: ObservableObject {
     public func sessions(for missionID: String) -> [SessionSnapshot] {
         state.sessions.filter { session in session.missionID == missionID && session.active }
             .sorted { lhs, rhs in lhs.slot < rhs.slot }
+    }
+
+    /// Latest cached local telemetry for one capability slot, if any.
+    public func telemetry(for slot: String) -> SessionTelemetry? {
+        telemetry.first { item in item.slot == slot }
     }
 
     public func pendingGateCount(for missionID: String) -> Int {
@@ -223,6 +230,8 @@ public final class PigeonStore: ObservableObject {
             state = PigeonState()
             quotas = []
             quotaError = nil
+            telemetry = []
+            telemetryError = nil
             lastSyncedAt = nil
             connectionState = .connecting
             startSyncLoop()
@@ -249,6 +258,8 @@ public final class PigeonStore: ObservableObject {
         state = PigeonState()
         quotas = []
         quotaError = nil
+        telemetry = []
+        telemetryError = nil
         lastSyncedAt = nil
         lastErrorMessage = nil
         lastCommandErrorMessage = nil
@@ -466,8 +477,10 @@ public final class PigeonStore: ObservableObject {
         }
         lastSyncedAt = Date()
         lastErrorMessage = nil
-        // Quota is a separate non-blocking read; it must never hold the WS.
+        // Quota and local telemetry are separate non-blocking reads; neither
+        // must ever hold the WebSocket.
         Task { [weak self] in await self?.refreshQuotas() }
+        Task { [weak self] in await self?.refreshTelemetry() }
         Task { [weak self] in await self?.uploadAPNSTokenIfPossible() }
     }
 
@@ -573,6 +586,8 @@ public final class PigeonStore: ObservableObject {
         state = PigeonState()
         quotas = []
         quotaError = nil
+        telemetry = []
+        telemetryError = nil
         lastSyncedAt = nil
         lastCommandErrorMessage = nil
         artifactPreviews = [:]
@@ -844,6 +859,7 @@ public final class PigeonStore: ObservableObject {
             PigeonReducer.apply(upsertedRole: role, to: &state)
             lastSyncedAt = Date()
             Task { [weak self] in await self?.refreshQuotas() }
+            Task { [weak self] in await self?.refreshTelemetry() }
             return true
         } catch {
             return handleCommandError(error)
@@ -880,6 +896,7 @@ public final class PigeonStore: ObservableObject {
             PigeonReducer.apply(deletedRoleSlot: slot, to: &state)
             lastSyncedAt = Date()
             Task { [weak self] in await self?.refreshQuotas() }
+            Task { [weak self] in await self?.refreshTelemetry() }
             return true
         } catch {
             return handleCommandError(error)
@@ -898,6 +915,22 @@ public final class PigeonStore: ObservableObject {
             handleUnauthorized()
         } catch {
             quotaError = Self.message(for: error)
+        }
+    }
+
+    /// Non-blocking read of GET /v0/telemetry. A 401 is treated exactly like
+    /// any other revoked-device response. Failure keeps the last good list
+    /// visible and only records a friendly error.
+    public func refreshTelemetry() async {
+        guard connectionState != .unpaired, connectionState != .revoked else { return }
+        do {
+            let list = try await http.telemetry()
+            telemetry = list.telemetry
+            telemetryError = nil
+        } catch let error as PigeonClientError where error.isUnauthorized {
+            handleUnauthorized()
+        } catch {
+            telemetryError = Self.message(for: error)
         }
     }
 

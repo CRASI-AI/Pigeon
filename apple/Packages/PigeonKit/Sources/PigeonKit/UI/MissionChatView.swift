@@ -151,6 +151,10 @@ struct MissionChatView: View {
                     }
                     ForEach(sessions) { session in
                         let tone = HumanPresentation.roleTone(slot: session.slot, roles: store.roles)
+                        let telemetry = store.telemetry(for: session.slot)
+                        let capsule = telemetry.flatMap { item in
+                            HumanPresentation.telemetryCapsuleText(for: item)
+                        }
                         HStack(spacing: 4) {
                             Circle().fill(sessionColor(session)).frame(width: 6, height: 6)
                             Text(HumanPresentation.roleDisplayName(slot: session.slot, roles: store.roles))
@@ -158,10 +162,23 @@ struct MissionChatView: View {
                             Text(sessionStateLabel(session.state))
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
+                            if let telemetry, telemetry.isUsable {
+                                Circle()
+                                    .fill(telemetryHealthColor(telemetry.healthTier))
+                                    .frame(width: 5, height: 5)
+                                if let capsule {
+                                    Text(capsule)
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(telemetryHealthColor(telemetry.healthTier))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                }
+                            }
                         }
                         .padding(.horizontal, 7)
                         .padding(.vertical, 3)
                         .background(tone.color.opacity(0.10), in: Capsule())
+                        .fixedSize(horizontal: true, vertical: false)
                     }
                 }
             }
@@ -199,6 +216,15 @@ struct MissionChatView: View {
         case "waiting_human": return "待拍板"
         case "idle": return "空闲"
         default: return state
+        }
+    }
+
+    private func telemetryHealthColor(_ tier: String) -> Color {
+        switch tier {
+        case TelemetryHealthTier.healthy.rawValue: return .green
+        case TelemetryHealthTier.attention.rawValue: return .orange
+        case TelemetryHealthTier.recommended.rawValue: return .red
+        default: return .secondary
         }
     }
 
