@@ -45,6 +45,10 @@ func (h *Hub) Stop(ctx context.Context, reason string) (ControlView, error) {
 	// fail-closed rather than silently accepting old tokens.
 	h.tokens.revokeAll()
 	var out ControlView
+	var (
+		stoppedSeq int64
+		stoppedAt  int64
+	)
 	err := h.st.Write(ctx, func(q *store.Queries) error {
 		ctrl, err := q.GetControl(ctx)
 		if err != nil {
@@ -108,12 +112,17 @@ func (h *Hub) Stop(ctx context.Context, reason string) (ControlView, error) {
 		if err := q.AppendEvent(ctx, evt); err != nil {
 			return err
 		}
+		stoppedSeq = evt.Seq
+		stoppedAt = now
 		out = controlView(ctrl, evt.Seq)
 		return nil
 	})
 	if err != nil {
 		h.failClosed.Store(true)
 		return ControlView{}, protocol.E(protocol.CodeInternal, "stop could not be persisted; hub remains fail-closed")
+	}
+	if stoppedSeq > 0 {
+		h.firePushEvent(neutralEventView(stoppedSeq, "", "control.stopped", "control:global", out.Rev, "", stoppedAt))
 	}
 	h.notify.Broadcast()
 	return out, nil

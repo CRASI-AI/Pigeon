@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"pigeon/internal/api"
+	"pigeon/internal/apns"
 	"pigeon/internal/core"
 	pigeonmcp "pigeon/internal/mcp"
 	"pigeon/internal/protocol"
@@ -35,6 +36,9 @@ Usage:
   pigeond serve --data-dir <dir> [--http-addr <loopback-or-private-ip:port>]
       Start the single-instance Hub (SQLite WAL + private UDS at <dir>/pigeond.sock).
       HTTP/WS sync API is OFF unless --http-addr is given; wildcard binds are rejected.
+      Optional APNs lock-screen hints: --apns-key-file <p8> --apns-key-id <id>
+      --apns-team-id <team> --apns-topic <bundle-id> [--apns-env sandbox|production]
+      [--apns-proxy <url>]. Without --apns-key-file APNs is silently off.
   pigeond mcp --socket <path>
       Start the stateless stdio MCP server. Capability token is read from PIGEON_TOKEN.
   pigeond admin <command> --socket <path> [flags]
@@ -141,6 +145,12 @@ background and never blocks the control plane.
 	httpAddr := fs.String("http-addr", "", "optional loopback/private unicast HTTP+WS address; empty disables HTTP")
 	agyProxy := fs.String("agy-proxy", "", "optional proxy URL injected only into the agy usage child process")
 	codexSessionsDir := fs.String("codex-sessions-dir", "", "optional Codex rollout sessions root for read-only quota scan (default ~/.codex/sessions)")
+	apnsKeyFile := fs.String("apns-key-file", "", "optional path to an Apple APNs .p8 auth key; empty silently disables push")
+	apnsKeyID := fs.String("apns-key-id", "", "APNs key id paired with --apns-key-file")
+	apnsTeamID := fs.String("apns-team-id", "", "Apple Developer team id paired with --apns-key-file")
+	apnsTopic := fs.String("apns-topic", "", "APNs topic (the app bundle id) paired with --apns-key-file")
+	apnsEnv := fs.String("apns-env", "sandbox", "APNs environment: sandbox or production")
+	apnsProxy := fs.String("apns-proxy", "", "optional proxy URL set only on the APNs http.Transport.Proxy")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -155,6 +165,24 @@ background and never blocks the control plane.
 		if err := api.ValidateBindAddr(*httpAddr); err != nil {
 			return fmt.Errorf("refusing --http-addr: %w", err)
 		}
+	}
+	apnsEnvValue := strings.ToLower(strings.TrimSpace(*apnsEnv))
+	if apnsEnvValue == "" {
+		apnsEnvValue = "sandbox"
+	}
+	var apnsKeyPEM []byte
+	if *apnsKeyFile != "" {
+		if strings.TrimSpace(*apnsKeyID) == "" || strings.TrimSpace(*apnsTeamID) == "" || strings.TrimSpace(*apnsTopic) == "" {
+			return errors.New("--apns-key-file requires --apns-key-id, --apns-team-id and --apns-topic")
+		}
+		if apnsEnvValue != "sandbox" && apnsEnvValue != "production" {
+			return errors.New("--apns-env must be sandbox or production")
+		}
+		keyBytes, readErr := os.ReadFile(*apnsKeyFile)
+		if readErr != nil {
+			return fmt.Errorf("read --apns-key-file: %w", readErr)
+		}
+		apnsKeyPEM = keyBytes
 	}
 	abs, err := uds.PrepareDataDir(*dataDir)
 	if err != nil {
@@ -271,6 +299,42 @@ background and never blocks the control plane.
 		logger.Printf("http api listening on %s", apiSrv.Addr())
 	}
 
+	// APNs stays silently disabled unless --apns-key-file is present. The
+	// client owns its own proxy-scoped transport and never mutates the process
+	// environment. The hook receives only neutral event summaries.
+	var apnsClient *apns.Client
+	if *apnsKeyFile != "" {
+		client, aerr := apns.NewClient(apns.Config{
+			KeyPEM: apnsKeyPEM, KeyID: strings.TrimSpace(*apnsKeyID),
+			TeamID: strings.TrimSpace(*apnsTeamID), Topic: strings.TrimSpace(*apnsTopic),
+			Environment: apnsEnvValue, ProxyURL: strings.TrimSpace(*apnsProxy),
+			Logger: logger,
+			OnInvalidToken: func(deviceID string) {
+				clearCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				if _, err := hub.UpdateDeviceAPNS(clearCtx, deviceID, ""); err != nil {
+					logger.Printf("apns invalid-token clear failed")
+				}
+			},
+		})
+		if aerr != nil {
+			if quotaStop != nil {
+				quotaStop()
+			}
+			if apiSrv != nil {
+				_ = apiSrv.Close()
+			}
+			_ = srv.Close()
+			_ = st.Close()
+			return fmt.Errorf("configure APNs push: %w", aerr)
+		}
+		apnsClient = client
+		hub.SetPushEventHook(func(ev protocol.EventView) {
+			dispatchAPNSPushEvent(hub, client, logger, ev)
+		})
+		logger.Printf("apns push enabled (env=%s)", apnsEnvValue)
+	}
+
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	shutdownDone := make(chan struct{})
@@ -297,11 +361,56 @@ background and never blocks the control plane.
 	if quotaStop != nil {
 		quotaStop()
 	}
+	if apnsClient != nil {
+		apnsClient.Close()
+	}
 	_ = st.Close()
 	if serveErr != nil {
 		return serveErr
 	}
 	return nil
+}
+
+// dispatchAPNSPushEvent is the composition-layer bridge from the core's
+// neutral event summaries to APNs. It never reads gate/message projection
+// bodies: only the event kind, mission id, entity ref and the mission title
+// (already bounded and sanitized by internal/apns) are used.
+func dispatchAPNSPushEvent(hub *core.Hub, client *apns.Client, logger *log.Logger, ev protocol.EventView) {
+	if client == nil {
+		return
+	}
+	switch ev.Kind {
+	case "gate.created", "control.stopped", "report.ready", "report.done":
+	default:
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	missionTitle := ""
+	if ev.MissionID != "" {
+		if title, ok := hub.MissionTitle(ctx, ev.MissionID); ok {
+			missionTitle = title
+		}
+	}
+	gateID := ""
+	if ev.Kind == "gate.created" {
+		gateID = ev.EntityRef
+	}
+	devices, err := hub.ListDevices(ctx)
+	if err != nil {
+		logger.Printf("apns device lookup failed")
+		return
+	}
+	n := apns.Notification{
+		Kind: ev.Kind, MissionID: ev.MissionID, MissionTitle: missionTitle, GateID: gateID,
+	}
+	for _, device := range devices {
+		if !device.Active || device.APNSToken == "" {
+			continue
+		}
+		client.Enqueue(device.ID, device.APNSToken, n)
+	}
 }
 
 // defaultRoleSeeds is the first-run preset written only when the durable role

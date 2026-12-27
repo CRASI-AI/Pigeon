@@ -1,8 +1,8 @@
-# Pigeon Wave 3a · Tailscale Serve 联调与 Xcode 签名指南（脱敏）
+# Pigeon Wave 3a/3b · Tailscale Serve 联调与 Xcode 签名指南（脱敏）
 
 > 本指南只描述操作步骤，不包含任何本机绝对路径、真实 Team ID、私人 Bundle ID、
 > 邮箱、设备标识或凭据。所有 `<...>` 都是需要你本机替换的占位符。
-> 本波次不声明 APNs Push entitlement，也不执行任何 `tailscale funnel` 命令。
+> Wave 3b 的锁屏推送只发送脱敏摘要；不执行任何 `tailscale funnel` 命令。
 
 ## 0. 红线与拓扑
 
@@ -150,7 +150,11 @@ PRODUCT_BUNDLE_IDENTIFIER = <YOUR_UNIQUE_BUNDLE_ID>
 - 勾选 **Automatically manage signing**；
 - 在 Team 下拉里选择你在付费 Apple Developer Program 的 Team；
 - 确认 Signing Certificate / Provisioning Profile 由 Xcode 自动生成；
-- 不要去勾 **Push Notifications**，本波次不声明 Push entitlement（Wave 3b 再接 APNs）。
+- Wave 3b 已在工程里加入两份平台 entitlement（`PigeonApp-iOS.entitlements` 声明
+  `aps-environment = development`；`PigeonApp-macOS.entitlements` 声明
+  `com.apple.developer.aps-environment = development`）。确认所选 App ID 已在
+  Developer 后台开启 Push Notifications，并让它随自动签名生成对应的描述文件；
+  不要把 Team ID、Bundle ID 或描述文件写回仓库。
 
 如果 Xcode 把 Team 写回了 `project.pbxproj`，请把那一行移到未入库的
 `LocalSigning.xcconfig`，不要在提交中包含 Team ID。也可以直接从本地覆盖配置
@@ -177,5 +181,65 @@ tailscale serve reset                 # 关闭本机 Serve 反代
 pigeond admin revoke-device --socket ~/.pigeon/pigeond.sock --device-id <device-id>
 ```
 
-不要在仓库里保留 `LocalSigning.xcconfig`、真实配对码、设备 Token、Team ID 或个人
-路径。Wave 3a 不发送 APNs 推送，也不在服务端生成 `.p8`（留待 Wave 3b）。
+不要在仓库里保留 `LocalSigning.xcconfig`、真实配对码、设备 Token、Team ID、APNs
+Key ID 或个人路径。
+
+## 6. Wave 3b · APNs `.p8` 存放与启动参数（脱敏）
+
+### 6.1 `.p8` 只放在仓库外
+
+在 Apple Developer 后台创建 APNs Auth Key 后，把下载到的 `.p8` 放在仓库外的
+本机私有目录，建议：
+
+```sh
+mkdir -p ~/.pigeon
+chmod 700 ~/.pigeon
+mv <下载的 APNs-AuthKey>.p8 ~/.pigeon/apns-auth.p8
+chmod 600 ~/.pigeon/apns-auth.p8
+```
+
+- 仓库内**零** `.p8` 文件；架构守卫测试会扫描并拒绝任何 `.p8`。
+- `.p8` 只出现一次下载机会，请自行做好离线备份；不要粘贴进聊天、Issue、日志或代码。
+- `Key ID` 与 `Team ID` 同样不要写进仓库；用本机 shell 参数或未入库的本地配置传入。
+- 在 Developer 后台的 Keys 页面确认该 Key 的 APNs 能力已启用；轮换时新建 Key，
+  替换 `~/.pigeon/apns-auth.p8` 并重启 `pigeond`。
+
+### 6.2 带 APNs 参数启动 `pigeond serve`
+
+在原本的启动命令上增量加入以下可选参数（**你放好 `.p8` 之前不要重启当前进程**）：
+
+```sh
+pigeond serve --data-dir ~/.pigeon --http-addr 127.0.0.1:8787 \
+  --apns-key-file ~/.pigeon/apns-auth.p8 \
+  --apns-key-id <KEY_ID> \
+  --apns-team-id <TEAM_ID> \
+  --apns-topic <BUNDLE_ID> \
+  --apns-env sandbox \
+  --apns-proxy <OPTIONAL_HTTP_PROXY_URL>
+```
+
+- `--apns-key-file` 为空时 APNs 静默关闭，其它 APNs 参数被忽略；
+- 配置了 `--apns-key-file` 时，必须同时给出 `--apns-key-id`、`--apns-team-id`、
+  `--apns-topic`（通常就是 App 的 Bundle ID）；
+- `--apns-env` 默认 `sandbox`，正式分发前才改成 `production`；
+- `--apns-proxy` 只写入 APNs 自己的 `http.Transport.Proxy`，不会调用
+  `os.Setenv`，也不会改动本机或子进程代理；不需要代理就省略该参数；
+- 启动后 stderr 只出现不含 token/Key 的 `apns push enabled (env=...)` 摘要；
+  队列满时只打印累计丢弃计数，不打印设备 token 或推送内容。
+
+### 6.3 客户端与推送内容
+
+- 客户端在「配对与连接」页的「锁屏推送提醒」处申请系统通知权限；批准后由系统
+  回调 APNs device token，再经已鉴权设备的
+  `POST /v0/devices/apns` 上传（只能更新/清空自己）。原始 token 不显示、
+  不写日志、不落盘。
+- 只有四类中性事件会触发推送：`gate.created`、`control.stopped`、
+  `report.ready`、`report.done`。载荷只有固定类别标题、去除换行并按 rune 截断
+  至 ≤36 字的 mission 标题、`mission_id` / `gate_id` 路由标识与固定提示语；
+  不含 question / options / reason / reply_text / outcome / 正文 / 文件路径。
+- 点击通知会直接跳到对应 `mission_id` 的群聊并调用 `resumeFromForeground()`
+  重新拉取（快照 → 消息 → 事件游标），正文始终只经 Tailscale 内的 Hub 获取。
+- APNs 返回 `410`，或 `400` 且 reason 为 `BadDeviceToken` / `Unregistered`
+  时，服务端自动清空该设备的 `apns_token`；客户端下次注册会自动补传。
+- provider JWT 用 `.p8` 的 P-256 私钥做 ES256 签名（固定 64 字节 `r||s`），
+  缓存 45 分钟复用，避免触发 Apple 的 `TooManyProviderTokenUpdates`。

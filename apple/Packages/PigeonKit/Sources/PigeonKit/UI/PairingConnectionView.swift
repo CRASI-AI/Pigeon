@@ -51,6 +51,7 @@ struct PairingConnectionView: View {
 
                 if let device = store.pairedDevice {
                     pairedSection(device)
+                    notificationSection
                 } else {
                     pairingForm
                 }
@@ -142,6 +143,49 @@ struct PairingConnectionView: View {
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.green.opacity(0.06), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private var notificationSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .firstTextBaseline) {
+                Label("锁屏推送提醒", systemImage: "bell.badge")
+                    .font(.headline)
+                Spacer()
+                Text(store.notificationPermission.label)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(
+                        store.notificationPermission.isAuthorized ? Color.green : Color.secondary
+                    )
+            }
+            Text("新的审批、报告或任务完成时，只推送脱敏摘要与任务标题；点开通知后才从你的 Pigeon 服务拉取最新内容。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            switch store.notificationPermission {
+            case .notDetermined:
+                Button {
+                    Task { await store.enableNotificationPermission() }
+                } label: {
+                    Label("开启锁屏推送提醒", systemImage: "bell")
+                }
+                .buttonStyle(.borderedProminent)
+            case .denied:
+                Text("系统设置里已关闭通知：请允许 Pigeon 发送通知后重试。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Button("前往系统设置") { store.openNotificationSettings() }
+                    .buttonStyle(.bordered)
+            case .authorized:
+                Label("已开启", systemImage: "checkmark.circle.fill")
+                    .font(.callout)
+                    .foregroundStyle(.green)
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.secondary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
+        .task { await store.refreshNotificationPermission() }
     }
 
     private var diagnostics: some View {

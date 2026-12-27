@@ -1085,3 +1085,222 @@ func TestRoleCommandsSnapshotAndWebSocketSync(t *testing.T) {
 		t.Fatal("chat message disappeared after role deletion")
 	}
 }
+
+func TestDeviceAPNSTokenUpdateIsSelfOnlyValidatedAndClearable(t *testing.T) {
+	e := newAPIEnv(t)
+	ctx := context.Background()
+	path := "/v0/devices/apns"
+
+	if status, _ := e.do("POST", path, "", map[string]any{"apns_token": "aabb"}); status != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated APNs update status=%d, want 401", status)
+	}
+	if status, _ := e.do("GET", path, e.macToken, nil); status != http.StatusMethodNotAllowed {
+		t.Fatalf("GET APNs update status=%d, want 405", status)
+	}
+
+	valid := strings.Repeat("ab", 32)
+	status, body := e.do("POST", path, e.macToken, map[string]any{"apns_token": valid})
+	if status != http.StatusOK {
+		t.Fatalf("APNs update status=%d body=%s", status, body)
+	}
+	var updated protocol.DeviceView
+	if err := json.Unmarshal(body, &updated); err != nil {
+		t.Fatalf("decode APNs update response: %v body=%s", err, body)
+	}
+	if updated.ID != e.macDevice.ID || updated.APNSToken != valid || !updated.Active {
+		t.Fatalf("APNs update response = %+v", updated)
+	}
+	devices, err := e.hub.ListDevices(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokens := map[string]string{}
+	for _, d := range devices {
+		tokens[d.ID] = d.APNSToken
+	}
+	if tokens[e.macDevice.ID] != valid {
+		t.Fatalf("stored mac APNs token = %q", tokens[e.macDevice.ID])
+	}
+	if tokens[e.iphoneDevice.ID] != "" {
+		t.Fatalf("APNs update changed another device: %q", tokens[e.iphoneDevice.ID])
+	}
+
+	// The request has no device id field: naming another device is rejected by
+	// strict decoding and never reaches the store.
+	status, body = e.do("POST", path, e.macToken, map[string]any{
+		"apns_token": "should-not-apply", "device_id": e.iphoneDevice.ID,
+	})
+	if status != http.StatusBadRequest {
+		t.Fatalf("cross-device APNs update status=%d body=%s, want 400", status, body)
+	}
+	var envelope protocol.CommandResponse
+	if err := json.Unmarshal(body, &envelope); err != nil || envelope.Error == nil || envelope.Error.Code != protocol.CodeInvalidArgument {
+		t.Fatalf("cross-device error envelope = %s", body)
+	}
+	devices, _ = e.hub.ListDevices(ctx)
+	for _, d := range devices {
+		if d.ID == e.iphoneDevice.ID && d.APNSToken != "" {
+			t.Fatal("cross-device APNs update modified the other device")
+		}
+		if d.ID == e.macDevice.ID && d.APNSToken != valid {
+			t.Fatalf("rejected update changed the caller token: %q", d.APNSToken)
+		}
+	}
+
+	invalidBodies := []string{
+		`{"apns_token":"bad\nnewline"}`,
+		`{"apns_token":` + `"` + strings.Repeat("a", 4097) + `"}`,
+		`{"apns_token":5}`,
+		`{"apns_token":"ok","unknown":true}`,
+		`{"apns_token":"ok"} trailing`,
+		`not-json`,
+	}
+	for _, raw := range invalidBodies {
+		status, body := e.do("POST", path, e.macToken, raw)
+		if status != http.StatusBadRequest {
+			t.Errorf("invalid APNs body %q status=%d body=%s, want 400", raw, status, body)
+		}
+	}
+	devices, _ = e.hub.ListDevices(ctx)
+	for _, d := range devices {
+		if d.ID == e.macDevice.ID && d.APNSToken != valid {
+			t.Fatalf("an invalid update mutated the mac token: %q", d.APNSToken)
+		}
+	}
+
+	// Empty string clears only the authenticated device's token.
+	status, body = e.do("POST", path, e.macToken, map[string]any{"apns_token": ""})
+	if status != http.StatusOK {
+		t.Fatalf("clear APNs token status=%d body=%s", status, body)
+	}
+	var cleared protocol.DeviceView
+	if err := json.Unmarshal(body, &cleared); err != nil || cleared.ID != e.macDevice.ID || cleared.APNSToken != "" {
+		t.Fatalf("cleared device = %s err=%v", body, err)
+	}
+	devices, _ = e.hub.ListDevices(ctx)
+	for _, d := range devices {
+		if d.ID == e.macDevice.ID && d.APNSToken != "" {
+			t.Fatal("clear did not empty the authenticated device's APNs token")
+		}
+	}
+
+	// The other paired device can update its own token independently.
+	iphoneToken := strings.Repeat("cd", 32)
+	status, _ = e.do("POST", path, e.iphoneToken, map[string]any{"apns_token": iphoneToken})
+	if status != http.StatusOK {
+		t.Fatalf("iphone APNs update status=%d", status)
+	}
+	devices, _ = e.hub.ListDevices(ctx)
+	for _, d := range devices {
+		if d.ID == e.iphoneDevice.ID && d.APNSToken != iphoneToken {
+			t.Fatalf("iphone own APNs token = %q", d.APNSToken)
+		}
+		if d.ID == e.macDevice.ID && d.APNSToken != "" {
+			t.Fatalf("iphone update backfilled the mac token: %q", d.APNSToken)
+		}
+	}
+}
+
+func TestPushEventHookReceivesOnlyCommittedNeutralSummaries(t *testing.T) {
+	e := newAPIEnv(t)
+	ctx := context.Background()
+	hooks := make(chan protocol.EventView, 32)
+	e.hub.SetPushEventHook(func(ev protocol.EventView) { hooks <- ev })
+
+	waitKind := func(want string) protocol.EventView {
+		t.Helper()
+		deadline := time.After(5 * time.Second)
+		for {
+			select {
+			case ev := <-hooks:
+				if ev.Kind != want {
+					t.Fatalf("hook kind = %q, want %q (event=%+v)", ev.Kind, want, ev)
+				}
+				return ev
+			case <-deadline:
+				t.Fatalf("timed out waiting for %s hook", want)
+			}
+		}
+	}
+	callReport := func(msgID string, body map[string]any) protocol.Receipt {
+		t.Helper()
+		raw, err := json.Marshal(map[string]any{
+			"v": protocol.Version, "msg_id": msgID,
+			"mission_id": e.attach.MissionID, "run_id": e.attach.RunID,
+			"session_id": e.attach.SessionID, "generation": e.attach.Generation,
+			"turn_id": e.attach.TurnID, "caused_by": e.attach.ObserveOpID,
+			"body": body,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		receipt := e.hub.Call(ctx, e.attach.Token, protocol.ToolReport, raw)
+		if receipt.Error != nil || receipt.Status != protocol.StatusOK {
+			t.Fatalf("report %s receipt = %+v", msgID, receipt)
+		}
+		return receipt
+	}
+
+	callReport("api_push_ready", map[string]any{
+		"kind": "ready", "pack_digest": strings.Repeat("a", 64),
+		"scope_ref": "scope:push", "next_ref": "next:push",
+	})
+	ready := waitKind("report.ready")
+	if ready.MissionID != e.mission.ID || ready.Seq == 0 || len(ready.Projection) != 0 {
+		t.Fatalf("report.ready neutral event = %+v", ready)
+	}
+
+	callReport("api_push_done", map[string]any{
+		"kind": "done", "outcome": "green", "artifact_ids": []string{},
+	})
+	done := waitKind("report.done")
+	if done.MissionID != e.mission.ID || done.Seq == 0 || len(done.Projection) != 0 {
+		t.Fatalf("report.done neutral event = %+v", done)
+	}
+
+	rawAsk, err := json.Marshal(map[string]any{
+		"v": protocol.Version, "msg_id": "api_push_ask",
+		"mission_id": e.attach.MissionID, "run_id": e.attach.RunID,
+		"session_id": e.attach.SessionID, "generation": e.attach.Generation,
+		"turn_id": e.attach.TurnID, "caused_by": e.attach.ObserveOpID,
+		"body": map[string]any{
+			"kind": "question", "question": "PRIVATE QUESTION must not reach the hook",
+			"options": []string{"yes", "no"}, "reason": "PRIVATE REASON", "wait_ms": 0,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt := e.hub.Call(ctx, e.attach.Token, protocol.ToolAskHuman, rawAsk)
+	if receipt.Error != nil || receipt.Status != protocol.StatusPending {
+		t.Fatalf("ask_human receipt = %+v", receipt)
+	}
+	var gate core.GateView
+	if err := json.Unmarshal(receipt.Result, &gate); err != nil {
+		t.Fatalf("decode gate: %v", err)
+	}
+	created := waitKind("gate.created")
+	if created.MissionID != e.mission.ID || created.EntityRef != gate.GateID ||
+		created.Seq == 0 || len(created.Projection) != 0 {
+		t.Fatalf("gate.created neutral event = %+v gate=%s", created, gate.GateID)
+	}
+	if strings.Contains(string(created.Projection), "PRIVATE") {
+		t.Fatalf("hook event leaked gate projection: %s", created.Projection)
+	}
+
+	if _, err := e.hub.Stop(ctx, "push hook test"); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	stopped := waitKind("control.stopped")
+	if stopped.MissionID != "" || stopped.EntityRef != "control:global" ||
+		stopped.Seq == 0 || len(stopped.Projection) != 0 {
+		t.Fatalf("control.stopped neutral event = %+v", stopped)
+	}
+
+	// No duplicate hook callbacks for these committed events.
+	select {
+	case extra := <-hooks:
+		t.Fatalf("unexpected extra push hook event: %+v", extra)
+	case <-time.After(200 * time.Millisecond):
+	}
+}

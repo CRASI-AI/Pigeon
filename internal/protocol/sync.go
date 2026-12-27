@@ -184,6 +184,13 @@ type PairCompleteResponse struct {
 	Token  string     `json:"token"`
 }
 
+// UpdateAPNSRequest is the body of POST /v0/devices/apns. It intentionally
+// carries no device id: the handler only ever updates the device that
+// authenticated the request. An empty apns_token clears the stored token.
+type UpdateAPNSRequest struct {
+	APNSToken string `json:"apns_token"`
+}
+
 // DeviceCommand is the single mutation envelope of POST /v0/commands. Every
 // action carries msg_id (idempotency) and expected_rev (optimistic concurrency).
 // expected_rev means: create_mission -> 0; post/dispatch -> missions.rev;

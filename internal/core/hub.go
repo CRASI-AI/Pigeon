@@ -58,6 +58,11 @@ type Hub struct {
 	revokeHook       func(deviceID string)
 	rolesHookMu      sync.Mutex
 	rolesChangedHook func()
+	pushHookMu       sync.Mutex
+	pushEventHook    func(protocol.EventView)
+	// pushGateSeen deduplicates the gate.created notification hint. It is
+	// process-local and never persisted; no domain state depends on it.
+	pushGateSeen sync.Map
 }
 
 func NewHub(st *store.Store, opts Options) (*Hub, error) {
@@ -133,6 +138,63 @@ func (h *Hub) fireRolesChanged() {
 	}()
 }
 
+// SetPushEventHook installs a neutral, read-only notification sink. It is
+// called asynchronously after a committed event for one of the four benign
+// push kinds (gate.created, control.stopped, report.ready, report.done). The
+// hook receives only summary identity fields and never projection bodies or
+// message contents. Core never imports or knows about the APNs transport.
+// Passing nil removes the hook.
+func (h *Hub) SetPushEventHook(fn func(protocol.EventView)) {
+	h.pushHookMu.Lock()
+	h.pushEventHook = fn
+	h.pushHookMu.Unlock()
+}
+
+// firePushEvent invokes the push hook asynchronously so a slow observer can
+// never block a committed write transaction or its caller.
+func (h *Hub) firePushEvent(evt protocol.EventView) {
+	h.pushHookMu.Lock()
+	fn := h.pushEventHook
+	h.pushHookMu.Unlock()
+	if fn == nil {
+		return
+	}
+	go func() {
+		defer func() { _ = recover() }()
+		fn(evt)
+	}()
+}
+
+// neutralEventView builds the deliberately small, read-only event summary
+// handed to the push hook: identity and timing only, no projection payload.
+func neutralEventView(seq int64, missionID, kind, entityRef string, entityRev int64, opID string, atMS int64) protocol.EventView {
+	return protocol.EventView{
+		Seq: seq, MissionID: missionID, Kind: kind, EntityRef: entityRef,
+		EntityRev: entityRev, OpID: opID, At: nowRFC(atMS),
+	}
+}
+
+// MissionTitle returns just the mission display title for a push summary. It
+// never exposes gate payloads, message bodies, ledger entries or paths.
+func (h *Hub) MissionTitle(ctx context.Context, missionID string) (string, bool) {
+	if missionID == "" || !protocol.IsSafeRef(missionID, 128) {
+		return "", false
+	}
+	var title string
+	err := h.st.Read(ctx, func(q *store.Queries) error {
+		m, e := q.GetMission(ctx, missionID)
+		if e != nil {
+			return e
+		}
+		title = m.Title
+		return nil
+	})
+	if err != nil {
+		return "", false
+	}
+	return title, true
+}
+
 // Call is the single business entry point for all four upstream tools. Auth
 // happens before request parsing; all writes happen in short transactions.
 func (h *Hub) Call(ctx context.Context, token, tool string, rawArgs []byte) (out protocol.Receipt) {
@@ -161,7 +223,7 @@ func (h *Hub) Call(ctx context.Context, token, tool string, rawArgs []byte) (out
 	case protocol.ToolReport:
 		r, err = h.handleReport(ctx, claims, req)
 	case protocol.ToolAskHuman:
-		r, err = h.handleAskHuman(ctx, claims, req)
+		r, err = h.handleAskHumanWithPush(ctx, claims, req)
 	case protocol.ToolGateWait:
 		r, err = h.handleGateWait(ctx, claims, req)
 	case protocol.ToolHandoff:
@@ -180,6 +242,102 @@ func (h *Hub) Call(ctx context.Context, token, tool string, rawArgs []byte) (out
 		r.MsgID = req.MsgID
 	}
 	return r
+}
+
+// handleAskHumanWithPush watches the committed event log while ask_human is
+// waiting for a decision. gate.created is appended by handleAskHuman, which
+// may then block for up to 20 seconds; watching committed rows from Call lets
+// the neutral push hook observe it promptly without changing ask.go's
+// business flow. The hook only receives the zero-projection EventView.
+func (h *Hub) handleAskHumanWithPush(ctx context.Context, claims tokenClaims, req *protocol.Request) (protocol.Receipt, error) {
+	h.pushHookMu.Lock()
+	enabled := h.pushEventHook != nil
+	h.pushHookMu.Unlock()
+	if !enabled {
+		return h.handleAskHuman(ctx, claims, req)
+	}
+	start, err := h.HighWater(ctx)
+	if err != nil {
+		return h.handleAskHuman(ctx, claims, req)
+	}
+	watchCtx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		h.watchGateCreatedEvents(watchCtx, start)
+	}()
+	defer func() {
+		cancel()
+		wg.Wait()
+	}()
+	receipt, callErr := h.handleAskHuman(ctx, claims, req)
+	// A wait_ms == 0 ask returns before the watcher's next tick. Scan once
+	// synchronously (with a short detached context) before stopping the
+	// watcher; sync.Map deduplication makes this race-free with the ticker.
+	scanCtx, scanCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	h.scanGateCreatedEvents(scanCtx, start)
+	scanCancel()
+	return receipt, callErr
+}
+
+// watchGateCreatedEvents polls committed events (never uncommitted
+// transactions) while an ask_human call waits. Polling stops as soon as the
+// ask handler returns or the process shuts down.
+func (h *Hub) watchGateCreatedEvents(ctx context.Context, after int64) {
+	cursor := after
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		batch, err := h.EventsAfter(ctx, cursor, 200)
+		if err != nil {
+			continue
+		}
+		for _, ev := range batch.Events {
+			if ev.Seq > cursor {
+				cursor = ev.Seq
+			}
+			h.noteGateCreatedEvent(ev)
+		}
+	}
+}
+
+func (h *Hub) scanGateCreatedEvents(ctx context.Context, after int64) {
+	cursor := after
+	for i := 0; i < 100; i++ {
+		batch, err := h.EventsAfter(ctx, cursor, 200)
+		if err != nil || len(batch.Events) == 0 {
+			return
+		}
+		for _, ev := range batch.Events {
+			cursor = ev.Seq
+			h.noteGateCreatedEvent(ev)
+		}
+		if !batch.HasMore {
+			return
+		}
+	}
+}
+
+func (h *Hub) noteGateCreatedEvent(ev protocol.EventView) {
+	if ev.Kind != "gate.created" {
+		return
+	}
+	if ev.EntityRef == "" {
+		return
+	}
+	if _, loaded := h.pushGateSeen.LoadOrStore(ev.EntityRef, struct{}{}); loaded {
+		return
+	}
+	h.firePushEvent(protocol.EventView{
+		Seq: ev.Seq, MissionID: ev.MissionID, Kind: ev.Kind, EntityRef: ev.EntityRef,
+		EntityRev: ev.EntityRev, OpID: ev.OpID, At: ev.At,
+	})
 }
 
 func (h *Hub) preAuth(ctx context.Context, token, tool string) (tokenClaims, *protocol.Error) {

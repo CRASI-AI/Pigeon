@@ -30,6 +30,7 @@ public struct PigeonRootView: View {
             guard !didStart else { return }
             didStart = true
             await store.restore()
+            await store.syncRemoteNotificationRegistration()
         }
         .onChange(of: scenePhase) { _, newPhase in
             if newPhase == .active {
@@ -101,8 +102,17 @@ private struct MacShellView: View {
             detail
         }
         .navigationSplitViewStyle(.balanced)
-        .onAppear { ensureSelection(ids: store.missions.map(\.id)) }
-        .onChange(of: store.missions.map(\.id)) { _, ids in ensureSelection(ids: ids) }
+        .onAppear {
+            ensureSelection(ids: store.missions.map(\.id))
+            applyPendingMissionNavigation()
+        }
+        .onChange(of: store.missions.map(\.id)) { _, ids in
+            ensureSelection(ids: ids)
+            applyPendingMissionNavigation()
+        }
+        .onChange(of: store.pendingNavigationMissionID) { _, _ in
+            applyPendingMissionNavigation()
+        }
     }
 
     private var missionGroups: [MacMissionGroup] {
@@ -145,38 +155,69 @@ private struct MacShellView: View {
         if case .mission = selection { return true }
         return false
     }
+
+    /// A notification tap always replaces whatever is selected (quota, roles,
+    /// connection, or another chat) with the target mission's chat and asks
+    /// the store to catch up from the Hub.
+    private func applyPendingMissionNavigation() {
+        guard let missionID = store.pendingNavigationMissionID else { return }
+        selection = .mission(missionID)
+        store.consumePendingNavigationMissionID()
+        Task { await store.resumeFromForeground() }
+    }
 }
 #endif
 
 #if os(iOS)
 private struct PhoneShellView: View {
     @ObservedObject var store: PigeonStore
+    @State private var selectedTab = 0
+    @State private var chatPath: [String] = []
 
     var body: some View {
-        TabView {
-            NavigationStack {
+        TabView(selection: $selectedTab) {
+            NavigationStack(path: $chatPath) {
                 MissionListView(store: store)
                     .navigationDestination(for: String.self) { missionID in
                         MissionChatView(store: store, missionID: missionID)
                     }
             }
             .tabItem { Label("群聊", systemImage: "bubble.left.and.bubble.right") }
+            .tag(0)
 
             NavigationStack {
                 QuotaView(store: store)
             }
             .tabItem { Label("额度", systemImage: "gauge.with.needle") }
+            .tag(1)
 
             NavigationStack {
                 RoleManagementView(store: store)
             }
             .tabItem { Label("角色", systemImage: "person.2") }
+            .tag(2)
 
             NavigationStack {
                 PairingConnectionView(store: store)
             }
             .tabItem { Label("连接", systemImage: "link") }
+            .tag(3)
         }
+        .onAppear { applyPendingMissionNavigation() }
+        .onChange(of: store.pendingNavigationMissionID) { _, _ in
+            applyPendingMissionNavigation()
+        }
+    }
+
+    /// Always switch to the chat tab, replace the navigation path with the
+    /// notification's mission, consume the pending target, and force a
+    /// foreground catch-up read.
+    private func applyPendingMissionNavigation() {
+        guard let missionID = store.pendingNavigationMissionID else { return }
+        selectedTab = 0
+        chatPath = [missionID]
+        store.consumePendingNavigationMissionID()
+        Task { await store.resumeFromForeground() }
     }
 }
 #endif

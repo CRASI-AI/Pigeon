@@ -59,6 +59,7 @@ func (h *Hub) handleReport(ctx context.Context, claims tokenClaims, req *protoco
 		return h.handleReportArtifact(ctx, claims, req)
 	}
 	var resp protocol.Receipt
+	var pushEvt *protocol.EventView
 	err := h.st.Write(ctx, func(q *store.Queries) error {
 		_, sess, run, pe := h.bindRequestTx(ctx, q, claims, req)
 		if pe != nil {
@@ -149,6 +150,16 @@ func (h *Hub) handleReport(ctx context.Context, claims tokenClaims, req *protoco
 		if err := q.AppendEvent(ctx, evt); err != nil {
 			return err
 		}
+		// report.ready / report.done are committed here as a message plus a
+		// message.appended event. Expose a neutral, zero-projection summary to
+		// the optional push hook after this transaction succeeds.
+		if kind == "report.ready" || kind == "report.done" {
+			pushEvt = &protocol.EventView{
+				Seq: evt.Seq, MissionID: req.MissionID, Kind: kind,
+				EntityRef: evt.EntityRef, EntityRev: evt.EntityRev, OpID: evt.OpID,
+				At: nowRFC(now),
+			}
+		}
 		resp = protocol.NewReceipt(req.MsgID, opID, protocol.StatusOK, result, evt.Seq)
 		if err := h.insertOperationTx(ctx, q, claims, req, opID, parent.Depth, "completed", resp, now); err != nil {
 			return err
@@ -163,6 +174,9 @@ func (h *Hub) handleReport(ctx context.Context, claims tokenClaims, req *protoco
 	})
 	if err != nil {
 		return protocol.Receipt{}, err
+	}
+	if pushEvt != nil {
+		h.firePushEvent(*pushEvt)
 	}
 	return resp, nil
 }

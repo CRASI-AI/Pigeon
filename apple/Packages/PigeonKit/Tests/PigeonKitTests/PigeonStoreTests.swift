@@ -564,4 +564,251 @@ final class PigeonStoreTests: XCTestCase {
         continuation.finish()
         store.unpairLocal()
     }
+
+    // MARK: Wave 3b APNs registration, permission and notification navigation
+
+    private let apnsHexA = String(repeating: "ab", count: 32)
+    private let apnsHexB = String(repeating: "cd", count: 32)
+
+    private func configureLiveHandlers(_ http: FakeHTTPTransport) {
+        http.snapshotHandler = { Fixtures.snapshot() }
+        http.messagesHandler = { _, _ in Fixtures.emptyMessageList() }
+        http.eventsHandler = { after, _ in Fixtures.emptyEvents(after: after) }
+        http.quotasHandler = { Fixtures.emptyQuotaList() }
+    }
+
+    private func liveAPNsStream() -> (AsyncThrowingStream<PigeonWSFrame, Error>, AsyncThrowingStream<PigeonWSFrame, Error>.Continuation) {
+        let (stream, continuation) = AsyncThrowingStream<PigeonWSFrame, Error>.makeStream()
+        continuation.yield(helloFrame())
+        return (stream, continuation)
+    }
+
+    func testAPNSTokenRegisteredBeforeRestoreUploadsAutomatically() async {
+        let http = FakeHTTPTransport()
+        configureLiveHandlers(http)
+        let recorder = APNsRecordingTransport(inner: http)
+        let ws = FakeWSStreaming()
+        let (stream, continuation) = liveAPNsStream()
+        ws.queued = [stream]
+        let tokens = InMemoryTokenStore(initial: "token-apns")
+        let profiles = InMemoryProfileStore(baseURL: baseURL, device: device())
+        let store = PigeonStore(
+            http: recorder, ws: ws, tokenStore: tokens, profileStore: profiles,
+            apnsTokenTransportFactory: { _, _ in APNsRecordingTransport(inner: FakeHTTPTransport()) }
+        )
+
+        let beforeRestore = await store.registerAPNSToken(apnsHexA.uppercased())
+        XCTAssertFalse(beforeRestore)
+        XCTAssertTrue(recorder.apnsUpdates.isEmpty, "an unpaired store must not call the upload endpoint")
+
+        await store.restore()
+        let uploaded = await waitFor { store.connectionState == .online && recorder.apnsUpdates == [self.apnsHexA] }
+        XCTAssertTrue(uploaded, "restore should automatically upload the in-memory APNs token")
+        XCTAssertEqual(recorder.apnsUpdates, [apnsHexA], "the token is normalized to lowercase hex")
+
+        continuation.finish()
+        store.unpairLocal()
+    }
+
+    func testRegisterAPNSTokenUploadsImmediatelyWhenPaired() async {
+        let http = FakeHTTPTransport()
+        configureLiveHandlers(http)
+        let recorder = APNsRecordingTransport(inner: http)
+        let ws = FakeWSStreaming()
+        let (stream, continuation) = liveAPNsStream()
+        ws.queued = [stream]
+        let store = PigeonStore(
+            http: recorder, ws: ws,
+            tokenStore: InMemoryTokenStore(initial: "token-apns-online"),
+            profileStore: InMemoryProfileStore(baseURL: baseURL, device: device()),
+            apnsTokenTransportFactory: { _, _ in APNsRecordingTransport(inner: FakeHTTPTransport()) }
+        )
+
+        await store.restore()
+        let online = await waitFor { store.connectionState == .online }
+        XCTAssertTrue(online)
+        try? await Task.sleep(nanoseconds: 60_000_000)
+
+        let uploaded = await store.registerAPNSToken(apnsHexB)
+        XCTAssertTrue(uploaded)
+        XCTAssertEqual(recorder.apnsUpdates, [apnsHexB])
+
+        continuation.finish()
+        store.unpairLocal()
+    }
+
+    func testPairUploadsPendingAPNSTokenAfterSuccess() async {
+        let http = FakeHTTPTransport()
+        configureLiveHandlers(http)
+        http.pairHandler = { _, _, _ in
+            Fixtures.decode(PairCompleteResponse.self, """
+            {"v":"0.1","device":{"id":"dev_apns","name":"APNs phone","platform":"ios","active":true},
+             "token":"one-time-pair-token"}
+            """)
+        }
+        let recorder = APNsRecordingTransport(inner: http)
+        let ws = FakeWSStreaming()
+        let (stream, continuation) = liveAPNsStream()
+        ws.queued = [stream]
+        let store = PigeonStore(
+            http: recorder, ws: ws, tokenStore: InMemoryTokenStore(), profileStore: InMemoryProfileStore(),
+            apnsTokenTransportFactory: { _, _ in APNsRecordingTransport(inner: FakeHTTPTransport()) }
+        )
+
+        let pending = await store.registerAPNSToken(apnsHexA)
+        XCTAssertFalse(pending)
+        XCTAssertTrue(recorder.apnsUpdates.isEmpty)
+
+        let paired = await store.pair(
+            serverURL: "http://127.0.0.1:8787", code: "one-time-code",
+            deviceName: "APNs phone", platform: "ios"
+        )
+        XCTAssertTrue(paired)
+        let uploaded = await waitFor { recorder.apnsUpdates == [self.apnsHexA] }
+        XCTAssertTrue(uploaded, "pair should automatically upload a token registered before pairing")
+
+        continuation.finish()
+        store.unpairLocal()
+    }
+
+    func testUnpairLocalBestEffortClearsServerAPNSTokenWithCapturedCredentials() async {
+        let http = FakeHTTPTransport()
+        configureLiveHandlers(http)
+        let recorder = APNsRecordingTransport(inner: http)
+        let ws = FakeWSStreaming()
+        let (stream, continuation) = liveAPNsStream()
+        ws.queued = [stream]
+        var clearTransports: [APNsRecordingTransport] = []
+        let tokens = InMemoryTokenStore(initial: "token-apns-unpair")
+        let store = PigeonStore(
+            http: recorder, ws: ws, tokenStore: tokens,
+            profileStore: InMemoryProfileStore(baseURL: baseURL, device: device()),
+            apnsTokenTransportFactory: { url, bearer in
+                let transport = APNsRecordingTransport(inner: FakeHTTPTransport())
+                transport.baseURL = url
+                transport.bearerToken = bearer
+                clearTransports.append(transport)
+                return transport
+            }
+        )
+
+        await store.restore()
+        let online = await waitFor { store.connectionState == .online }
+        XCTAssertTrue(online)
+        let uploaded = await store.registerAPNSToken(apnsHexA)
+        XCTAssertTrue(uploaded)
+        XCTAssertEqual(recorder.apnsUpdates, [apnsHexA])
+
+        store.unpairLocal()
+        XCTAssertEqual(store.connectionState, .unpaired)
+        XCTAssertNil(store.pairedDevice)
+        XCTAssertNil(tokens.load())
+        XCTAssertNil(recorder.bearerToken)
+
+        let cleared = await waitFor { clearTransports.first?.apnsUpdates == [""] }
+        XCTAssertTrue(cleared, "local unpair must best-effort clear the server-side APNs token")
+        XCTAssertEqual(clearTransports.first?.bearerToken, "token-apns-unpair")
+        XCTAssertEqual(clearTransports.first?.baseURL, baseURL)
+        XCTAssertEqual(recorder.apnsUpdates, [apnsHexA], "the clear must not reuse the now-unauthenticated main transport")
+
+        continuation.finish()
+    }
+
+    func testNotificationPermissionStatesAndRequestHooks() async {
+        let store = PigeonStore(
+            http: FakeHTTPTransport(), ws: FakeWSStreaming(),
+            tokenStore: InMemoryTokenStore(), profileStore: InMemoryProfileStore()
+        )
+        XCTAssertEqual(store.notificationPermission, .notDetermined)
+        XCTAssertEqual(store.notificationPermission.label, "未申请")
+
+        var currentState = NotificationPermissionState.notDetermined
+        var requestOutcome = NotificationPermissionState.authorized
+        var requestCalls = 0
+        var registerCalls = 0
+        store.notificationPermissionReader = { currentState }
+        store.notificationPermissionRequester = {
+            requestCalls += 1
+            return requestOutcome
+        }
+        store.remoteNotificationRegistrar = { registerCalls += 1 }
+
+        await store.refreshNotificationPermission()
+        XCTAssertEqual(store.notificationPermission, .notDetermined)
+
+        let enabled = await store.enableNotificationPermission()
+        XCTAssertTrue(enabled)
+        XCTAssertEqual(requestCalls, 1)
+        XCTAssertEqual(registerCalls, 1)
+        XCTAssertEqual(store.notificationPermission, .authorized)
+        XCTAssertEqual(store.notificationPermission.label, "已开启")
+
+        currentState = .denied
+        requestOutcome = .denied
+        await store.refreshNotificationPermission()
+        XCTAssertEqual(store.notificationPermission, .denied)
+        XCTAssertEqual(store.notificationPermission.label, "系统设置已关闭")
+        let deniedAgain = await store.enableNotificationPermission()
+        XCTAssertFalse(deniedAgain)
+        XCTAssertEqual(requestCalls, 2)
+        XCTAssertEqual(registerCalls, 1)
+        XCTAssertEqual(store.notificationPermission, .denied)
+    }
+
+    func testNotificationTapMissionNavigationState() {
+        let store = PigeonStore(
+            http: FakeHTTPTransport(), ws: FakeWSStreaming(),
+            tokenStore: InMemoryTokenStore(), profileStore: InMemoryProfileStore()
+        )
+        XCTAssertNil(store.pendingNavigationMissionID)
+
+        store.openMissionFromNotification(missionID: "  mis_alpha\n")
+        XCTAssertEqual(store.pendingNavigationMissionID, "mis_alpha")
+
+        store.consumePendingNavigationMissionID()
+        XCTAssertNil(store.pendingNavigationMissionID)
+
+        store.openMissionFromNotification(missionID: "   ")
+        XCTAssertNil(store.pendingNavigationMissionID)
+    }
+}
+
+
+private final class APNsRecordingTransport: PigeonHTTPTransport {
+    let inner: FakeHTTPTransport
+    var apnsUpdates: [String] = []
+    var apnsError: Error?
+
+    init(inner: FakeHTTPTransport) { self.inner = inner }
+
+    var baseURL: URL? {
+        get { inner.baseURL }
+        set { inner.baseURL = newValue }
+    }
+
+    var bearerToken: String? {
+        get { inner.bearerToken }
+        set { inner.bearerToken = newValue }
+    }
+
+    func snapshot() async throws -> PigeonSnapshot { try await inner.snapshot() }
+    func events(after: Int64, limit: Int) async throws -> EventsBatch { try await inner.events(after: after, limit: limit) }
+    func messages(missionID: String, limit: Int) async throws -> MessageList {
+        try await inner.messages(missionID: missionID, limit: limit)
+    }
+    func artifactPreview(artifactID: String, maxBytes: Int?) async throws -> ArtifactPreview {
+        try await inner.artifactPreview(artifactID: artifactID, maxBytes: maxBytes)
+    }
+    func quotas() async throws -> QuotaList { try await inner.quotas() }
+    func command(_ command: DeviceCommand) async throws -> CommandResponse { try await inner.command(command) }
+    func stop(reason: String, msgID: String) async throws -> StopResponse {
+        try await inner.stop(reason: reason, msgID: msgID)
+    }
+    func pairComplete(code: String, name: String, platform: String) async throws -> PairCompleteResponse {
+        try await inner.pairComplete(code: code, name: name, platform: platform)
+    }
+    func updateAPNSToken(_ token: String) async throws {
+        apnsUpdates.append(token)
+        if let apnsError { throw apnsError }
+    }
 }

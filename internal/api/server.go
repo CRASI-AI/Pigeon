@@ -31,6 +31,7 @@ const (
 	maxCommandBody      = 1 << 20
 	maxStopBody         = 64 << 10
 	maxPairCompleteBody = 16 << 10
+	maxAPNSTokenBody    = 16 << 10
 )
 
 var tailscaleCGNAT = &net.IPNet{IP: net.IPv4(100, 64, 0, 0), Mask: net.CIDRMask(10, 32)}
@@ -280,6 +281,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /v0/artifacts/{id}", s.authed(s.handleArtifact))
 	mux.HandleFunc("GET /v0/quotas", s.authed(s.handleQuotas))
 	mux.HandleFunc("POST /v0/commands", s.authed(s.handleCommands))
+	mux.HandleFunc("POST /v0/devices/apns", s.authed(s.handleDeviceAPNS))
 	mux.HandleFunc("POST /v0/stop", s.authed(s.handleStop))
 	mux.HandleFunc("POST /v0/pair/complete", s.handlePairComplete)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -497,6 +499,29 @@ func (s *Server) handleStop(w http.ResponseWriter, r *http.Request, _ protocol.D
 		"epoch": ctrl.Epoch, "stopped": ctrl.Stopped, "rev": ctrl.Rev, "event_seq": ctrl.EventSeq,
 	})
 	s.broadcast()
+}
+
+// handleDeviceAPNS stores or clears the APNs device token for the
+// authenticated device only. protocol.UpdateAPNSRequest has no device id
+// field, so there is no way to address another device; strict decoding
+// rejects any attempt to add one.
+func (s *Server) handleDeviceAPNS(w http.ResponseWriter, r *http.Request, device protocol.DeviceView) {
+	body, err := readLimitedBody(w, r, maxAPNSTokenBody)
+	if err != nil {
+		writeProtocolError(w, protocol.E(protocol.CodeInvalidArgument, "request body is unreadable or too large"))
+		return
+	}
+	var req protocol.UpdateAPNSRequest
+	if pe := protocol.StrictDecode(body, &req); pe != nil {
+		writeProtocolError(w, pe)
+		return
+	}
+	updated, err := s.hub.UpdateDeviceAPNS(r.Context(), device.ID, req.APNSToken)
+	if err != nil {
+		writeProtocolError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
 }
 
 func (s *Server) handlePairComplete(w http.ResponseWriter, r *http.Request) {

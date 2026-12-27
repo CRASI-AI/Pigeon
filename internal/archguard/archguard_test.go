@@ -5,6 +5,8 @@ package archguard
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha256"
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -331,7 +333,7 @@ func TestWave2NetworkBoundaryIsConfinedToAPI(t *testing.T) {
 	routeLiterals := []string{
 		"/v0/snapshot", "/v0/events", "/v0/events/ws", "/v0/artifacts/",
 		"/v0/quotas", "/v0/commands", "/v0/stop", "/v0/pair/complete",
-		"/v0/missions/{id}/messages",
+		"/v0/missions/{id}/messages", "/v0/devices/apns",
 	}
 	foundRoutes := map[string]bool{}
 	apiPrefix := filepath.ToSlash(filepath.Join("internal", "api")) + "/"
@@ -383,7 +385,7 @@ func TestWave2NetworkBoundaryIsConfinedToAPI(t *testing.T) {
 		}
 	}
 	apiSrc := sourceOf(t, root, "internal/api")
-	for _, needle := range []string{"ValidateBindAddr", "IsUnspecified", "authed", "handleWS", "handleStop", "handlePairComplete"} {
+	for _, needle := range []string{"ValidateBindAddr", "IsUnspecified", "authed", "handleWS", "handleStop", "handlePairComplete", "handleDeviceAPNS"} {
 		if !strings.Contains(apiSrc, needle) {
 			t.Errorf("internal/api is missing expected Wave 2 guard/selector %q", needle)
 		}
@@ -652,8 +654,12 @@ func TestWave3aAppleBoundaries(t *testing.T) {
 			t.Errorf(".gitignore missing %q", needle)
 		}
 	}
-	// Scan text files in apple/ for a push capability declaration. Wave 3b
-	// owns APNs; Wave 3a must not declare the entitlement or background modes.
+	// Wave 3b admits a push entitlement ONLY in the two platform entitlement
+	// files, and only the development value. No other apple/ file may declare
+	// a push surface (or a background remote-notification mode).
+	iosEntitlements := "apple/PigeonApp/Shared/PigeonApp-iOS.entitlements"
+	macOSEntitlements := "apple/PigeonApp/Shared/PigeonApp-macOS.entitlements"
+	allowedEntitlements := map[string]bool{iosEntitlements: true, macOSEntitlements: true}
 	appleExts := map[string]bool{".swift": true, ".xcconfig": true, ".pbxproj": true, ".plist": true, ".entitlements": true}
 	err := filepath.WalkDir(filepath.Join(root, "apple"), func(path string, d os.DirEntry, err error) error {
 		if err != nil {
@@ -667,15 +673,27 @@ func TestWave3aAppleBoundaries(t *testing.T) {
 			return err
 		}
 		rel, _ := filepath.Rel(root, path)
+		rel = filepath.ToSlash(rel)
+		if allowedEntitlements[rel] {
+			return nil
+		}
 		for _, needle := range []string{"aps-environment", "com.apple.developer.aps-environment", "remote-notification"} {
 			if bytes.Contains(b, []byte(needle)) {
-				t.Errorf("%s declares Wave 3b push surface %q", rel, needle)
+				t.Errorf("%s declares a push surface %q outside the two platform entitlements files", rel, needle)
 			}
 		}
 		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	for rel, wantKey := range map[string]string{
+		iosEntitlements: "aps-environment", macOSEntitlements: "com.apple.developer.aps-environment",
+	} {
+		pairs := plistKeyStringPairs(t, mustReadFile(t, root, rel))
+		if len(pairs) != 1 || pairs[wantKey] != "development" {
+			t.Errorf("%s keys = %v, want exactly %s=development", rel, pairs, wantKey)
+		}
 	}
 	if !strings.Contains(pkg, "platforms:") {
 		t.Error("PigeonKit Package.swift should declare Apple platform minimums")
@@ -711,5 +729,164 @@ func TestSecurityMechanismsArePresent(t *testing.T) {
 	schemaSrc := read("internal/store/schema.go")
 	if strings.Contains(strings.ToLower(schemaSrc), "capability_token") || strings.Contains(strings.ToLower(schemaSrc), "plaintext_token") {
 		t.Error("schema appears to persist plaintext capability tokens; only in-memory hashes are allowed")
+	}
+}
+
+func plistKeyStringPairs(t *testing.T, src string) map[string]string {
+	t.Helper()
+	re := regexp.MustCompile(`(?s)<key>\s*([^<]+?)\s*</key>\s*<string>\s*([^<]*?)\s*</string>`)
+	pairs := map[string]string{}
+	for _, m := range re.FindAllStringSubmatch(src, -1) {
+		pairs[strings.TrimSpace(m[1])] = strings.TrimSpace(m[2])
+	}
+	return pairs
+}
+
+// Wave 3b mechanical boundaries: only the two platform entitlement files may
+// declare the aps-environment key, both set to development; the target's six
+// CODE_SIGN_ENTITLEMENTS settings are exact; go.mod/go.sum stay byte-identical
+// to the Wave 3a baseline; no .p8 key is committed; internal/apns remains a
+// zero-dependency stdlib leaf that cannot reach SQLite/core/store.
+func TestWave3bApplePushEntitlementsAndDependencyBoundaries(t *testing.T) {
+	root := rootDir(t)
+
+	// go.mod was not touched: compare both files to the Wave 3a baseline.
+	baselines := map[string]string{
+		"go.mod": "93fc8f5de4321f6998ee60625f86bf0adbbb127b212d6de8c579269893a34e97",
+		"go.sum": "86ccf8866a82c6e17e260083f8fc3678f3e1808043bed92be8ddf3b1d84df7d9",
+	}
+	for rel, want := range baselines {
+		b, err := os.ReadFile(filepath.Join(root, rel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := fmt.Sprintf("%x", sha256.Sum256(b)); got != want {
+			t.Errorf("%s changed from the zero-new-dependency baseline (sha256 %s)", rel, got)
+		}
+	}
+
+	// No `.p8` auth key may ever be stored in the repository.
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if d.Name() == ".git" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.EqualFold(filepath.Ext(path), ".p8") {
+			rel, _ := filepath.Rel(root, path)
+			t.Errorf("repository contains an APNs .p8 key file: %s", rel)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// internal/apns is a stdlib-only leaf: no database/sql, core or store
+	// import, directly or transitively, and it never mutates the environment
+	// or reads proxy settings from it.
+	apnsFiles := loadGoFiles(t, root, "internal/apns", false, true)
+	if len(apnsFiles) < 2 {
+		t.Fatalf("expected internal/apns production and test files, found %d", len(apnsFiles))
+	}
+	for _, f := range apnsFiles {
+		for _, imp := range f.f.Imports {
+			p := importPath(imp)
+			switch p {
+			case "database/sql", "pigeon/internal/core", "pigeon/internal/store":
+				t.Errorf("%s imports forbidden package %q", f.path, p)
+			}
+			if strings.HasPrefix(p, "pigeon/") {
+				t.Errorf("%s imports pigeon package %q; internal/apns must be a stdlib leaf", f.path, p)
+			}
+			if !isStdlib(p) {
+				t.Errorf("%s imports non-stdlib package %q; internal/apns is zero-dependency", f.path, p)
+			}
+		}
+		for _, needle := range []string{"os.Setenv", "os.Unsetenv", "ProxyFromEnvironment"} {
+			if bytes.Contains(f.src, []byte(needle)) {
+				t.Errorf("%s contains forbidden environment/proxy use %q", f.path, needle)
+			}
+		}
+	}
+	cmd := exec.Command("go", "list", "-deps", "./internal/apns")
+	cmd.Dir = root
+	cmd.Env = append(os.Environ(), "GOTOOLCHAIN=local")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go list -deps ./internal/apns: %v\n%s", err, out)
+	}
+	for _, dep := range strings.Fields(string(out)) {
+		switch dep {
+		case "database/sql", "pigeon/internal/core", "pigeon/internal/store":
+			t.Errorf("internal/apns transitively depends on forbidden package %q", dep)
+		}
+		if strings.HasPrefix(dep, "database/sql/") ||
+			strings.HasPrefix(dep, "pigeon/internal/core/") ||
+			strings.HasPrefix(dep, "pigeon/internal/store/") {
+			t.Errorf("internal/apns transitively depends on forbidden package %q", dep)
+		}
+	}
+	for _, f := range loadGoFiles(t, root, "internal/core", false, true) {
+		for _, imp := range f.f.Imports {
+			if importPath(imp) == "pigeon/internal/apns" {
+				t.Errorf("%s imports internal/apns; core must stay push-transport agnostic", f.path)
+			}
+		}
+	}
+
+	// The entitlement declarations are the only push surface: exact key/value,
+	// no Team ID or bundle id, and exactly the three CODE_SIGN_ENTITLEMENTS
+	// settings on both PigeonApp Debug and Release configurations.
+	pbx := mustReadFile(t, root, "apple/PigeonApp/PigeonApp.xcodeproj/project.pbxproj")
+	settings := []string{
+		"\"CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*]\" = Shared/PigeonApp-iOS.entitlements;",
+		"\"CODE_SIGN_ENTITLEMENTS[sdk=iphonesimulator*]\" = Shared/PigeonApp-iOS.entitlements;",
+		"\"CODE_SIGN_ENTITLEMENTS[sdk=macosx*]\" = Shared/PigeonApp-macOS.entitlements;",
+	}
+	for _, setting := range settings {
+		if n := strings.Count(pbx, setting); n != 2 {
+			t.Errorf("pbxproj %q count = %d, want Debug+Release once each", setting, n)
+		}
+	}
+	lineCount := 0
+	entitlementLineRE := regexp.MustCompile(`(?m)^[ \t]*"?CODE_SIGN_ENTITLEMENTS[^\n]*$`)
+	for _, line := range entitlementLineRE.FindAllString(pbx, -1) {
+		lineCount++
+		matched := false
+		for _, setting := range settings {
+			if strings.TrimSpace(line) == setting {
+				matched = true
+			}
+		}
+		if !matched {
+			t.Errorf("unexpected CODE_SIGN_ENTITLEMENTS line: %q", line)
+		}
+	}
+	if lineCount != 6 {
+		t.Errorf("CODE_SIGN_ENTITLEMENTS line count = %d, want 6", lineCount)
+	}
+	if regexp.MustCompile(`(?m)^[ \t]*DEVELOPMENT_TEAM[ \t]*=[ \t]*[^;\s]+`).MatchString(pbx) {
+		t.Error("pbxproj must not carry a concrete DEVELOPMENT_TEAM")
+	}
+	if strings.Contains(pbx, "PRODUCT_BUNDLE_IDENTIFIER") {
+		t.Error("pbxproj must not hard-code a bundle id; it stays in the neutral xcconfig")
+	}
+
+	mainSrc := mustReadFile(t, root, "cmd/pigeond/main.go")
+	for _, needle := range []string{
+		`"apns-key-file"`, `"apns-key-id"`, `"apns-team-id"`, `"apns-topic"`,
+		`"apns-env"`, `"apns-proxy"`, "SetPushEventHook", "api.sandbox.push.apple.com",
+	} {
+		if !strings.Contains(mainSrc, needle) && needle != "api.sandbox.push.apple.com" {
+			t.Errorf("cmd/pigeond/main.go is missing Wave 3b APNs wiring %q", needle)
+		}
+	}
+	if !strings.Contains(mustReadFile(t, root, "internal/apns/client.go"), "api.sandbox.push.apple.com") {
+		t.Error("internal/apns/client.go is missing the APNs sandbox endpoint")
 	}
 }

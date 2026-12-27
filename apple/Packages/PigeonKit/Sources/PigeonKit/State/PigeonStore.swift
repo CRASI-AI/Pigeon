@@ -3,6 +3,24 @@ import Foundation
 
 private struct StreamResetSignal: Error {}
 
+/// User-facing OS notification permission state. `denied` means the system
+/// setting is off and only Settings can change it (not another prompt).
+public enum NotificationPermissionState: Equatable, Sendable {
+    case notDetermined
+    case authorized
+    case denied
+
+    public var isAuthorized: Bool { self == .authorized }
+
+    public var label: String {
+        switch self {
+        case .notDetermined: return "未申请"
+        case .authorized: return "已开启"
+        case .denied: return "系统设置已关闭"
+        }
+    }
+}
+
 public enum PigeonConnectionState: Equatable, Sendable {
     case unpaired
     case connecting
@@ -40,24 +58,44 @@ public final class PigeonStore: ObservableObject {
     @Published public private(set) var isStopping = false
     @Published public private(set) var isRearming = false
     @Published public private(set) var isMutatingRole = false
+    @Published public private(set) var notificationPermission: NotificationPermissionState = .notDetermined
+    @Published public private(set) var pendingNavigationMissionID: String?
+
+    /// APNs device token material lives in memory only. It is never written
+    /// to UserDefaults, the Keychain, a log line, an error message or the UI.
+    private var apnsDeviceToken: String?
+    private var uploadedAPNSToken: String?
+    private var isUploadingAPNSToken = false
 
     private let http: any PigeonHTTPTransport
     private let ws: any PigeonWSStreaming
     private let tokenStore: any TokenStore
     private let profileStore: any ConnectionProfileStore
+    private let apnsTokenTransportFactory: (URL, String) -> any PigeonHTTPTransport
     private var syncTask: Task<Void, Never>?
     private var generation: UInt64 = 0
+
+    /// Installed by the app target's APNs bridge. The store itself only holds
+    /// the permission enum, so the package stays free of platform app APIs.
+    public var notificationPermissionRequester: (() async -> NotificationPermissionState)?
+    public var notificationPermissionReader: (() async -> NotificationPermissionState)?
+    public var remoteNotificationRegistrar: (() -> Void)?
+    public var notificationSettingsOpener: (() -> Void)?
 
     public init(
         http: any PigeonHTTPTransport = PigeonHTTPClient(),
         ws: any PigeonWSStreaming = PigeonWSClient(),
         tokenStore: any TokenStore,
-        profileStore: any ConnectionProfileStore = InMemoryProfileStore()
+        profileStore: any ConnectionProfileStore = InMemoryProfileStore(),
+        apnsTokenTransportFactory: ((URL, String) -> any PigeonHTTPTransport)? = nil
     ) {
         self.http = http
         self.ws = ws
         self.tokenStore = tokenStore
         self.profileStore = profileStore
+        self.apnsTokenTransportFactory = apnsTokenTransportFactory ?? { url, token in
+            PigeonHTTPClient(baseURL: url, bearerToken: token)
+        }
     }
 
     /// Production wiring: Keychain for the bearer token, UserDefaults only for
@@ -143,6 +181,8 @@ public final class PigeonStore: ObservableObject {
         pairedDevice = profileStore.loadDevice()
         connectionState = .connecting
         startSyncLoop()
+        uploadedAPNSToken = nil
+        Task { [weak self] in await self?.uploadAPNSTokenIfPossible() }
     }
 
     /// Pair with a one-time code: POST /v0/pair/complete. The returned bearer
@@ -183,6 +223,8 @@ public final class PigeonStore: ObservableObject {
             lastSyncedAt = nil
             connectionState = .connecting
             startSyncLoop()
+            uploadedAPNSToken = nil
+            Task { [weak self] in await self?.uploadAPNSTokenIfPossible() }
             return true
         } catch {
             lastErrorMessage = Self.message(for: error)
@@ -195,6 +237,7 @@ public final class PigeonStore: ObservableObject {
     /// to the pairing guide. It does not revoke the device server-side (use
     /// `pigeond admin revoke-device` for that; the next request will 401).
     public func unpairLocal() {
+        bestEffortClearServerAPNSToken()
         cancelSyncLoop()
         tokenStore.clear()
         http.bearerToken = nil
@@ -207,6 +250,8 @@ public final class PigeonStore: ObservableObject {
         lastErrorMessage = nil
         lastCommandErrorMessage = nil
         artifactPreviews = [:]
+        pendingNavigationMissionID = nil
+        uploadedAPNSToken = nil
         connectionState = .unpaired
     }
 
@@ -223,6 +268,115 @@ public final class PigeonStore: ObservableObject {
         // GET /v0/events?after=<state.cursor> (and message refresh where
         // needed), then GET /v0/events/ws?after=<cursor> again.
         startSyncLoop()
+    }
+
+    // MARK: APNs registration and notification navigation
+
+    /// Called by the app-layer `PigeonAPNsBridge` with the APNs device token
+    /// as lowercase hex. The token is kept only in memory. A paired device
+    /// uploads it immediately; otherwise the next pair/restore uploads it.
+    @discardableResult
+    public func registerAPNSToken(_ token: String) async -> Bool {
+        guard let normalized = Self.normalizeAPNSToken(token) else { return false }
+        apnsDeviceToken = normalized
+        uploadedAPNSToken = nil
+        await uploadAPNSTokenIfPossible()
+        return uploadedAPNSToken == normalized
+    }
+
+    private static func normalizeAPNSToken(_ token: String) -> String? {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 4096 else { return nil }
+        for scalar in trimmed.unicodeScalars {
+            if CharacterSet.whitespacesAndNewlines.contains(scalar) ||
+                CharacterSet.controlCharacters.contains(scalar) {
+                return nil
+            }
+        }
+        return trimmed.lowercased()
+    }
+
+    /// Best-effort upload of the in-memory APNs token to this paired device.
+    /// Success is remembered for the current connection; failures leave the
+    /// marker unset so the next bootstrap/foreground catch-up retries.
+    private func uploadAPNSTokenIfPossible() async {
+        guard let token = apnsDeviceToken, !token.isEmpty else { return }
+        guard connectionState != .unpaired, connectionState != .revoked else { return }
+        guard serverURL != nil, (http.bearerToken ?? "").isEmpty == false else { return }
+        guard uploadedAPNSToken != token, !isUploadingAPNSToken else { return }
+        isUploadingAPNSToken = true
+        defer { isUploadingAPNSToken = false }
+        do {
+            try await http.updateAPNSToken(token)
+            uploadedAPNSToken = token
+        } catch let error as PigeonClientError where error.isUnauthorized {
+            handleUnauthorized()
+        } catch {
+            // Deliberately silent: never surface an APNs token in an error
+            // message. The next bootstrap or foreground resume retries.
+        }
+    }
+
+    /// Capture the current credentials before local teardown and make one
+    /// best-effort authenticated clear call on a fresh transport. A clear is
+    /// only attempted when this session actually received an APNs token.
+    private func bestEffortClearServerAPNSToken() {
+        guard apnsDeviceToken != nil,
+              let url = serverURL,
+              let bearer = http.bearerToken, !bearer.isEmpty,
+              connectionState != .unpaired, connectionState != .revoked else { return }
+        let transport = apnsTokenTransportFactory(url, bearer)
+        Task { try? await transport.updateAPNSToken("") }
+    }
+
+    /// Refresh the cached OS notification permission through the app-layer
+    /// reader closure (no-op when no bridge is installed, e.g. unit tests).
+    public func refreshNotificationPermission() async {
+        guard let reader = notificationPermissionReader else { return }
+        notificationPermission = await reader()
+    }
+
+    /// One-tap enable from the pairing page: ask the OS, then trigger remote
+    /// notification registration when the permission is now authorized.
+    @discardableResult
+    public func enableNotificationPermission() async -> Bool {
+        if notificationPermission == .authorized {
+            remoteNotificationRegistrar?()
+            return true
+        }
+        guard let requester = notificationPermissionRequester else { return false }
+        notificationPermission = await requester()
+        if notificationPermission == .authorized {
+            remoteNotificationRegistrar?()
+            return true
+        }
+        return false
+    }
+
+    /// Called at launch/foreground so an already-authorized app re-registers
+    /// and receives a rotated APNs token.
+    public func syncRemoteNotificationRegistration() async {
+        await refreshNotificationPermission()
+        if notificationPermission == .authorized {
+            remoteNotificationRegistrar?()
+        }
+    }
+
+    public func openNotificationSettings() {
+        notificationSettingsOpener?()
+    }
+
+    /// App-level notification tap callback: remember the target mission. Root
+    /// views observe `pendingNavigationMissionID` to switch tabs/selection to
+    /// that mission's chat and call `resumeFromForeground()`.
+    public func openMissionFromNotification(missionID: String) {
+        let trimmed = missionID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        pendingNavigationMissionID = trimmed
+    }
+
+    public func consumePendingNavigationMissionID() {
+        pendingNavigationMissionID = nil
     }
 
     // MARK: Sync loop
@@ -311,6 +465,7 @@ public final class PigeonStore: ObservableObject {
         lastErrorMessage = nil
         // Quota is a separate non-blocking read; it must never hold the WS.
         Task { [weak self] in await self?.refreshQuotas() }
+        Task { [weak self] in await self?.uploadAPNSTokenIfPossible() }
     }
 
     private func catchUpEventsOnce() async throws {
@@ -341,6 +496,7 @@ public final class PigeonStore: ObservableObject {
         }
         lastSyncedAt = Date()
         lastErrorMessage = nil
+        Task { [weak self] in await self?.uploadAPNSTokenIfPossible() }
     }
 
     private func handle(_ effects: PigeonReducerEffects) async throws {
@@ -417,6 +573,8 @@ public final class PigeonStore: ObservableObject {
         lastSyncedAt = nil
         lastCommandErrorMessage = nil
         artifactPreviews = [:]
+        pendingNavigationMissionID = nil
+        uploadedAPNSToken = nil
         connectionState = .revoked
         lastErrorMessage = "设备已被撤销或未授权（401）：已清空本地 Token 并断开连接，请重新配对。"
     }

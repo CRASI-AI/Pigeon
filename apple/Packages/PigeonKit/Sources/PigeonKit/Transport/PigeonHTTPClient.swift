@@ -49,6 +49,16 @@ public protocol PigeonHTTPTransport: AnyObject {
     func command(_ command: DeviceCommand) async throws -> CommandResponse
     func stop(reason: String, msgID: String) async throws -> StopResponse
     func pairComplete(code: String, name: String, platform: String) async throws -> PairCompleteResponse
+    func updateAPNSToken(_ token: String) async throws
+}
+
+public extension PigeonHTTPTransport {
+    /// Test transports that do not model APNs uploads inherit this default.
+    /// Production `PigeonHTTPClient` overrides it with the real authenticated
+    /// `POST /v0/devices/apns` request.
+    func updateAPNSToken(_ token: String) async throws {
+        throw PigeonClientError.invalidConfiguration("APNs token upload is not supported by this transport")
+    }
 }
 
 /// Direct-connection HTTP client for the Pigeon sync API.
@@ -158,6 +168,16 @@ public final class PigeonHTTPClient: PigeonHTTPTransport {
         )
     }
 
+    /// Store or clear this device's APNs token. The server derives the device
+    /// from the bearer token; the request body never names another device.
+    /// Passing an empty string asks the server to clear the token.
+    public func updateAPNSToken(_ token: String) async throws {
+        let body = try JSONEncoder().encode(UpdateAPNSRequest(apnsToken: token))
+        let _: DeviceView = try await send(
+            method: "POST", path: "/v0/devices/apns", bodyData: body, authenticated: true
+        )
+    }
+
     // MARK: Request plumbing
 
     private func escape(_ component: String) -> String {
@@ -232,5 +252,13 @@ public final class PigeonHTTPClient: PigeonHTTPTransport {
         } catch {
             throw PigeonClientError.decoding(String(describing: error))
         }
+    }
+}
+
+private struct UpdateAPNSRequest: Encodable {
+    let apnsToken: String
+
+    enum CodingKeys: String, CodingKey {
+        case apnsToken = "apns_token"
     }
 }
