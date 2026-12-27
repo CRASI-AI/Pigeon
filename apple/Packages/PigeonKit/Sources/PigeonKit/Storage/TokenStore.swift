@@ -44,8 +44,21 @@ public final class InMemoryTokenStore: TokenStore {
 /// `kSecAttrSynchronizable = false`, so the credential never leaves this device
 /// through iCloud Keychain and is available only after the first unlock.
 public final class KeychainTokenStore: TokenStore {
-    public static let defaultService = "com.example.pigeon.app.device-token"
+    public static let legacyService = "com.example.pigeon.app.device-token"
     public static let defaultAccount = "device-bearer-token"
+
+    public static var defaultService: String {
+        resolvedService(bundleIdentifier: Bundle.main.bundleIdentifier)
+    }
+
+    public static func resolvedService(bundleIdentifier: String?) -> String {
+        if let id = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !id.isEmpty,
+           !id.hasPrefix("com.apple.dt.") {
+            return "\(id).device-token"
+        }
+        return legacyService
+    }
 
     private let service: String
     private let account: String
@@ -72,14 +85,30 @@ public final class KeychainTokenStore: TokenStore {
         return query
     }
 
-    public func load() -> String? {
-        var query = Self.identityQuery(service: service, account: account)
+    private func loadFrom(service targetService: String) -> String? {
+        var query = Self.identityQuery(service: targetService, account: account)
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
         guard status == errSecSuccess, let data = item as? Data else { return nil }
         return String(data: data, encoding: .utf8)
+    }
+
+    public func load() -> String? {
+        if let token = loadFrom(service: service) {
+            return token
+        }
+        // Seamless one-time migration from the Wave 3a placeholder service name
+        // to the bundle-scoped service name.
+        if service != Self.legacyService, let migrated = loadFrom(service: Self.legacyService) {
+            if save(migrated) {
+                let legacyIdentity = Self.identityQuery(service: Self.legacyService, account: account) as CFDictionary
+                _ = SecItemDelete(legacyIdentity)
+            }
+            return migrated
+        }
+        return nil
     }
 
     @discardableResult
@@ -97,5 +126,9 @@ public final class KeychainTokenStore: TokenStore {
     public func clear() {
         let identity = Self.identityQuery(service: service, account: account) as CFDictionary
         _ = SecItemDelete(identity)
+        if service != Self.legacyService {
+            let legacyIdentity = Self.identityQuery(service: Self.legacyService, account: account) as CFDictionary
+            _ = SecItemDelete(legacyIdentity)
+        }
     }
 }

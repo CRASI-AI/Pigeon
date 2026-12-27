@@ -372,6 +372,29 @@ final class PigeonStoreTests: XCTestCase {
         XCTAssertNil(memory.load())
     }
 
+    func testKeychainStoreResolvesServiceFromBundleIdentifier() {
+        XCTAssertEqual(
+            KeychainTokenStore.resolvedService(bundleIdentifier: "org.example.custom.pigeon"),
+            "org.example.custom.pigeon.device-token"
+        )
+        XCTAssertEqual(
+            KeychainTokenStore.resolvedService(bundleIdentifier: "  org.example.custom.pigeon  "),
+            "org.example.custom.pigeon.device-token"
+        )
+        XCTAssertEqual(
+            KeychainTokenStore.resolvedService(bundleIdentifier: nil),
+            KeychainTokenStore.legacyService
+        )
+        XCTAssertEqual(
+            KeychainTokenStore.resolvedService(bundleIdentifier: "   "),
+            KeychainTokenStore.legacyService
+        )
+        XCTAssertEqual(
+            KeychainTokenStore.resolvedService(bundleIdentifier: "com.apple.dt.xctest.tool"),
+            KeychainTokenStore.legacyService
+        )
+    }
+
     func testNormalizeBaseURLRejectsUnsupportedSchemes() {
         XCTAssertEqual(
             PigeonStore.normalizeBaseURL(" https://hub.example.ts.net/ ")?.absoluteString,
