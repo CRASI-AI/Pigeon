@@ -365,12 +365,9 @@ private struct RoleEditorSheet: View {
 
             Form {
                 Section("角色") {
-                    TextField("角色名称", text: $displayName)
+                    TextField("角色名称", text: $displayName, prompt: Text("例如：架构评审、测试官"))
                         .accessibilityLabel("角色名称")
-                    Text("例：架构评审、测试官")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    TextField("职责说明（可选）", text: $descriptionText, axis: .vertical)
+                    TextField("职责说明", text: $descriptionText, prompt: Text("可选，简述这个角色负责什么"), axis: .vertical)
                         .lineLimit(2...5)
                         .accessibilityLabel("职责说明")
                 }

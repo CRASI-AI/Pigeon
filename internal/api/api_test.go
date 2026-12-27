@@ -1086,6 +1086,219 @@ func TestRoleCommandsSnapshotAndWebSocketSync(t *testing.T) {
 	}
 }
 
+func TestMissionArchiveAndDeleteCommandsSyncWebSocket(t *testing.T) {
+	e := newAPIEnv(t)
+	ctx := context.Background()
+
+	artifactID, _ := e.reportArtifact("api-lifecycle.md", []byte("api archive preview\n"), "text/markdown")
+	rawAsk, err := json.Marshal(map[string]any{
+		"v": protocol.Version, "msg_id": "api_lifecycle_ask",
+		"mission_id": e.attach.MissionID, "run_id": e.attach.RunID,
+		"session_id": e.attach.SessionID, "generation": e.attach.Generation,
+		"turn_id": e.attach.TurnID, "caused_by": e.attach.ObserveOpID,
+		"body": map[string]any{
+			"kind": "question", "question": "Archive this mission?",
+			"options": []string{"yes", "no"}, "wait_ms": 0,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ask := e.hub.Call(ctx, e.attach.Token, protocol.ToolAskHuman, rawAsk)
+	if ask.Status != protocol.StatusPending || ask.Error != nil {
+		t.Fatalf("ask_human before archive = %+v", ask)
+	}
+	var gate core.GateView
+	if err := json.Unmarshal(ask.Result, &gate); err != nil || gate.GateID == "" {
+		t.Fatalf("decode pending gate: %v result=%s", err, ask.Result)
+	}
+
+	initial := e.snapshot(e.macToken)
+	var missionRev int64
+	for _, mission := range initial.Missions {
+		if mission.ID == e.mission.ID {
+			missionRev = mission.Rev
+		}
+	}
+	if missionRev == 0 {
+		t.Fatalf("initial snapshot missions = %+v", initial.Missions)
+	}
+	ws := e.dialWS(e.macToken, initial.HighWater)
+	if hello := readWSFrameOK(t, ws, 2*time.Second); hello.Type != "hello" {
+		t.Fatalf("hello frame = %+v", hello)
+	}
+
+	archivePayload := map[string]any{
+		"v": protocol.Version, "msg_id": "api_lifecycle_archive",
+		"action": protocol.CommandArchiveMission, "mission_id": e.mission.ID,
+		"expected_rev": missionRev,
+	}
+	status, body := e.do("POST", "/v0/commands", e.macToken, archivePayload)
+	if status != http.StatusOK {
+		t.Fatalf("archive_mission status=%d body=%s", status, body)
+	}
+	var archiveResp protocol.CommandResponse
+	if err := json.Unmarshal(body, &archiveResp); err != nil || archiveResp.Status != protocol.StatusOK ||
+		archiveResp.EventSeq == 0 || archiveResp.Replay {
+		t.Fatalf("archive_mission response = %s err=%v", body, err)
+	}
+	var archived core.MissionView
+	if err := json.Unmarshal(archiveResp.Result, &archived); err != nil {
+		t.Fatalf("decode archive result: %v result=%s", err, archiveResp.Result)
+	}
+	if archived.ID != e.mission.ID || archived.State != "archived" || archived.Rev != missionRev+1 {
+		t.Fatalf("archived mission = %+v", archived)
+	}
+	archiveEvents := readUntilSeq(t, ws, archiveResp.EventSeq, 3*time.Second)
+	archivedEvent, ok := findEvent(archiveEvents, archiveResp.EventSeq)
+	if !ok || archivedEvent.Kind != "mission.archived" || archivedEvent.EntityRef != e.mission.ID ||
+		archivedEvent.EntityRev != archived.Rev || archivedEvent.MissionID != e.mission.ID {
+		t.Fatalf("mission.archived event = %+v (ok=%v)", archivedEvent, ok)
+	}
+	var archivedProjection protocol.MissionSnapshot
+	if err := json.Unmarshal(archivedEvent.Projection, &archivedProjection); err != nil {
+		t.Fatalf("decode mission.archived projection: %v", err)
+	}
+	if archivedProjection.ID != e.mission.ID || archivedProjection.State != "archived" ||
+		archivedProjection.Rev != archived.Rev {
+		t.Fatalf("mission.archived projection = %+v", archivedProjection)
+	}
+	gateChanged := false
+	for _, ev := range archiveEvents {
+		if ev.Kind == "gate.changed" && ev.EntityRef == gate.GateID && ev.EntityRev == gate.Rev+1 {
+			gateChanged = true
+		}
+	}
+	if !gateChanged {
+		t.Fatalf("archive stream did not include the invalidated gate.changed event: %+v", archiveEvents)
+	}
+
+	afterArchive := e.snapshot(e.macToken)
+	for _, mission := range afterArchive.Missions {
+		if mission.ID == e.mission.ID && (mission.State != "archived" || mission.Rev != archived.Rev) {
+			t.Fatalf("snapshot archived mission = %+v", mission)
+		}
+	}
+	for _, session := range afterArchive.Sessions {
+		if session.MissionID == e.mission.ID {
+			t.Fatalf("snapshot still lists an active session after archive: %+v", session)
+		}
+	}
+	for _, candidate := range afterArchive.Gates {
+		if candidate.GateID == gate.GateID {
+			t.Fatalf("snapshot still lists open gate after archive: %+v", candidate)
+		}
+	}
+
+	// Archived history and artifact previews remain readable over HTTP.
+	status, body = e.do("GET", "/v0/missions/"+e.mission.ID+"/messages?limit=100", e.macToken, nil)
+	if status != http.StatusOK {
+		t.Fatalf("archived history status=%d body=%s", status, body)
+	}
+	var history protocol.MessageList
+	if err := json.Unmarshal(body, &history); err != nil || len(history.Messages) == 0 {
+		t.Fatalf("archived history = %s err=%v", body, err)
+	}
+	status, body = e.do("GET", "/v0/artifacts/"+artifactID, e.macToken, nil)
+	if status != http.StatusOK {
+		t.Fatalf("archived artifact preview status=%d body=%s", status, body)
+	}
+	var preview protocol.ArtifactPreview
+	if err := json.Unmarshal(body, &preview); err != nil || preview.Preview == "" {
+		t.Fatalf("archived artifact preview = %s err=%v", body, err)
+	}
+
+	// Writes to the archived mission are denied with the stable protocol code.
+	deniedPost := map[string]any{
+		"v": protocol.Version, "msg_id": "api_lifecycle_post_denied", "action": protocol.CommandPost,
+		"mission_id": e.mission.ID, "expected_rev": archived.Rev, "text": "must be denied",
+	}
+	status, body = e.do("POST", "/v0/commands", e.macToken, deniedPost)
+	if status != http.StatusBadRequest {
+		t.Fatalf("post to archived mission status=%d body=%s, want 400", status, body)
+	}
+	var deniedResp protocol.CommandResponse
+	if err := json.Unmarshal(body, &deniedResp); err != nil || deniedResp.Error == nil ||
+		deniedResp.Error.Code != protocol.CodeDenied {
+		t.Fatalf("post to archived mission response = %s err=%v", body, err)
+	}
+
+	deletePayload := map[string]any{
+		"v": protocol.Version, "msg_id": "api_lifecycle_delete",
+		"action": protocol.CommandDeleteMission, "mission_id": e.mission.ID,
+		"expected_rev": archived.Rev,
+	}
+	status, body = e.do("POST", "/v0/commands", e.macToken, deletePayload)
+	if status != http.StatusOK {
+		t.Fatalf("delete_mission status=%d body=%s", status, body)
+	}
+	var deleteResp protocol.CommandResponse
+	if err := json.Unmarshal(body, &deleteResp); err != nil || deleteResp.Status != protocol.StatusOK ||
+		deleteResp.EventSeq == 0 || deleteResp.Replay {
+		t.Fatalf("delete_mission response = %s err=%v", body, err)
+	}
+	var deleted core.MissionDeletedView
+	if err := json.Unmarshal(deleteResp.Result, &deleted); err != nil {
+		t.Fatalf("decode delete result: %v result=%s", err, deleteResp.Result)
+	}
+	if !deleted.Deleted || deleted.MissionID != e.mission.ID || deleted.Rev != archived.Rev+1 {
+		t.Fatalf("delete result = %+v", deleted)
+	}
+	deleteEvents := readUntilSeq(t, ws, deleteResp.EventSeq, 3*time.Second)
+	deletedEvent, ok := findEvent(deleteEvents, deleteResp.EventSeq)
+	if !ok || deletedEvent.Kind != "mission.deleted" || deletedEvent.EntityRef != e.mission.ID ||
+		deletedEvent.EntityRev != deleted.Rev || deletedEvent.MissionID != e.mission.ID {
+		t.Fatalf("mission.deleted event = %+v (ok=%v)", deletedEvent, ok)
+	}
+	var deletedProjection struct {
+		MissionID string `json:"mission_id"`
+		Rev       int64  `json:"rev"`
+		Deleted   bool   `json:"deleted"`
+	}
+	if err := json.Unmarshal(deletedEvent.Projection, &deletedProjection); err != nil {
+		t.Fatalf("decode mission.deleted projection: %v", err)
+	}
+	if deletedProjection.MissionID != e.mission.ID || deletedProjection.Rev != deleted.Rev ||
+		!deletedProjection.Deleted {
+		t.Fatalf("mission.deleted projection = %+v", deletedProjection)
+	}
+
+	afterDelete := e.snapshot(e.macToken)
+	for _, mission := range afterDelete.Missions {
+		if mission.ID == e.mission.ID {
+			t.Fatalf("snapshot still contains deleted mission: %+v", mission)
+		}
+	}
+	for _, session := range afterDelete.Sessions {
+		if session.MissionID == e.mission.ID {
+			t.Fatalf("snapshot still contains session of deleted mission: %+v", session)
+		}
+	}
+	for _, candidate := range afterDelete.Gates {
+		if candidate.MissionID == e.mission.ID {
+			t.Fatalf("snapshot still contains gate of deleted mission: %+v", candidate)
+		}
+	}
+	if status, _ := e.do("GET", "/v0/missions/"+e.mission.ID+"/messages", e.macToken, nil); status != http.StatusNotFound {
+		t.Fatalf("deleted mission history status=%d, want 404", status)
+	}
+	if status, _ := e.do("GET", "/v0/artifacts/"+artifactID, e.macToken, nil); status != http.StatusNotFound {
+		t.Fatalf("deleted artifact preview status=%d, want 404", status)
+	}
+
+	// Retained msg_id receipts make the delete safely replayable even though
+	// the mission row is gone.
+	status, body = e.do("POST", "/v0/commands", e.macToken, deletePayload)
+	if status != http.StatusOK {
+		t.Fatalf("delete_mission replay status=%d body=%s", status, body)
+	}
+	var deleteReplay protocol.CommandResponse
+	if err := json.Unmarshal(body, &deleteReplay); err != nil || !deleteReplay.Replay ||
+		string(deleteReplay.Result) != string(deleteResp.Result) {
+		t.Fatalf("delete_mission replay = %s err=%v", body, err)
+	}
+}
+
 func TestDeviceAPNSTokenUpdateIsSelfOnlyValidatedAndClearable(t *testing.T) {
 	e := newAPIEnv(t)
 	ctx := context.Background()

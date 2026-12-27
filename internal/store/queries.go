@@ -647,3 +647,127 @@ func (q *Queries) listLeases(ctx context.Context, query string, args ...any) ([]
 	}
 	return out, rows.Err()
 }
+
+// --- mission lifecycle -----------------------------------------------------
+
+// ListSessionsByMission returns every session generation owned by a mission.
+func (q *Queries) ListSessionsByMission(ctx context.Context, missionID string) ([]Session, error) {
+	rows, err := q.tx.QueryContext(ctx,
+		`SELECT `+sessionCols+` FROM sessions WHERE mission_id=? ORDER BY slot, generation`, missionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Session
+	for rows.Next() {
+		s, err := scanSession(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+// EndMissionSessions ends every active session generation for a mission. The
+// caller owns the surrounding transaction so the transition is atomic with
+// the mission state change and any approval invalidation.
+func (q *Queries) EndMissionSessions(ctx context.Context, missionID string, nowMS int64) (int64, error) {
+	res, err := q.tx.ExecContext(ctx,
+		`UPDATE sessions SET active=0, state='ended', rev=rev+1, updated_at=?
+		 WHERE mission_id=? AND active=1`, nowMS, missionID)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// InvalidatePendingGatesByMission invalidates every pending_human gate of a
+// mission and returns the updated rows so the caller can append one
+// gate.changed event per gate in the same transaction.
+func (q *Queries) InvalidatePendingGatesByMission(ctx context.Context, missionID string, nowMS int64) ([]Gate, error) {
+	gates, err := q.ListPendingGatesByMission(ctx, missionID)
+	if err != nil {
+		return nil, err
+	}
+	for i := range gates {
+		g := gates[i]
+		g.State = "invalidated"
+		g.Rev++
+		g.UpdatedAt = nowMS
+		if err := q.SaveGate(ctx, g); err != nil {
+			return nil, err
+		}
+		gates[i] = g
+	}
+	return gates, nil
+}
+
+// ReleaseMissionLeases releases every active write lease whose owner_session
+// belongs to a session of the mission. Fence values are never reset, so a
+// released lease cannot be revived by a stale owner.
+func (q *Queries) ReleaseMissionLeases(ctx context.Context, missionID string) (int64, error) {
+	res, err := q.tx.ExecContext(ctx,
+		`UPDATE leases SET state='released', rev=rev+1
+		 WHERE state='active'
+		   AND owner_session IN (SELECT id FROM sessions WHERE mission_id=?)`, missionID)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// ListExclusiveArtifactObjectKeysByMission returns the distinct object keys
+// referenced by this mission's artifacts and by no other mission. A shared
+// content-addressed object must survive until its last referencing mission
+// is deleted.
+func (q *Queries) ListExclusiveArtifactObjectKeysByMission(ctx context.Context, missionID string) ([]string, error) {
+	rows, err := q.tx.QueryContext(ctx,
+		`SELECT DISTINCT a.object_key FROM artifacts a
+		 WHERE a.mission_id=?
+		   AND NOT EXISTS (
+		     SELECT 1 FROM artifacts b
+		     WHERE b.object_key = a.object_key AND b.mission_id <> ?
+		   )
+		 ORDER BY a.object_key`, missionID, missionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			return nil, err
+		}
+		out = append(out, key)
+	}
+	return out, rows.Err()
+}
+
+// DeleteMissionCascade removes every mission-owned row in the strict
+// child-to-parent order required while PRAGMA foreign_keys = ON: gates,
+// messages, artifacts, sessions, runs, ledger_entries, missions. Global
+// events and device-operation receipts intentionally survive: the event log
+// is append-only, and the receipt row is what makes msg_id replay safe.
+func (q *Queries) DeleteMissionCascade(ctx context.Context, missionID string) error {
+	steps := []struct {
+		table string
+		where string
+	}{
+		{"gates", "mission_id=?"},
+		{"messages", "mission_id=?"},
+		{"artifacts", "mission_id=?"},
+		{"sessions", "mission_id=?"},
+		{"runs", "mission_id=?"},
+		{"ledger_entries", "mission_id=?"},
+		{"missions", "id=?"},
+	}
+	for _, step := range steps {
+		if _, err := q.tx.ExecContext(ctx,
+			`DELETE FROM `+step.table+` WHERE `+step.where, missionID); err != nil {
+			return fmt.Errorf("delete mission %s from %s: %w", missionID, step.table, err)
+		}
+	}
+	return nil
+}

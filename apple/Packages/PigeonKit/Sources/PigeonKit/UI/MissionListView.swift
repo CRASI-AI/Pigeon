@@ -22,6 +22,9 @@ struct MissionListRow: View {
             }
             Spacer(minLength: 6)
             VStack(alignment: .trailing, spacing: 4) {
+                if mission.state == "archived" {
+                    StatusPill(text: "已归档", color: .secondary)
+                }
                 if store.isStopped { StoppedBadge() }
                 PendingGateBadge(count: store.pendingGateCount(for: mission.id))
             }
@@ -35,11 +38,20 @@ struct MissionListRow: View {
 struct MissionListView: View {
     @ObservedObject var store: PigeonStore
     @State private var showingNewMission = false
+    @State private var showingArchived = false
+
+    private var activeMissions: [MissionSnapshot] {
+        store.missions.filter { mission in mission.state != "archived" }
+    }
+
+    private var archivedMissions: [MissionSnapshot] {
+        store.missions.filter { mission in mission.state == "archived" }
+    }
 
     private var groups: [WorkspaceGroup] {
         var order: [String] = []
         var buckets: [String: [MissionSnapshot]] = [:]
-        for mission in store.missions {
+        for mission in activeMissions {
             if buckets[mission.workspaceKey] == nil { order.append(mission.workspaceKey) }
             buckets[mission.workspaceKey, default: []].append(mission)
         }
@@ -57,6 +69,10 @@ struct MissionListView: View {
             if store.missions.isEmpty {
                 Text("还没有群。点右上角「新建群」创建第一个群聊。")
                     .foregroundStyle(.secondary)
+            } else if activeMissions.isEmpty {
+                Text("没有活跃的群聊。已归档的群聊可在下方展开查看或删除。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
             }
             ForEach(groups) { group in
                 Section {
@@ -67,6 +83,21 @@ struct MissionListView: View {
                     }
                 } header: {
                     Text(group.id)
+                }
+            }
+            if !archivedMissions.isEmpty {
+                Section {
+                    DisclosureGroup(isExpanded: $showingArchived) {
+                        ForEach(archivedMissions) { mission in
+                            NavigationLink(value: mission.id) {
+                                MissionListRow(store: store, mission: mission)
+                            }
+                        }
+                    } label: {
+                        Label("已归档（\(archivedMissions.count)）", systemImage: "archivebox")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
                 }
             }
         }
@@ -95,9 +126,7 @@ struct NewMissionSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var title = ""
     @State private var workspaceKey = ""
-    @State private var templateRef = "core/0.1"
     @State private var submitting = false
-    @State private var showingAdvanced = false
 
     private var existingProjects: [String] {
         var seen = Set<String>()
@@ -111,22 +140,15 @@ struct NewMissionSheet: View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("群聊名称，例如：Pigeon 界面打磨", text: $title)
-                    TextField("所属项目，例如：Pigeon", text: $workspaceKey)
+                    TextField("群聊名称", text: $title, prompt: Text("例如：Pigeon 界面打磨"))
+                    TextField("所属项目", text: $workspaceKey, prompt: Text("例如：Pigeon"))
                     if !existingProjects.isEmpty {
                         existingProjectPicker
                     }
                 } header: {
                     Text("群聊信息")
                 } footer: {
-                    Text("同一项目下的群会自动归在一起，且同一时间只允许一个任务修改该项目代码。")
-                }
-
-                DisclosureGroup("高级设置", isExpanded: $showingAdvanced) {
-                    TextField("协作模板", text: $templateRef)
-                    Text("默认 core/0.1，普通使用无需填写。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    Text("所属项目既是归类标签，也决定写冲突边界：同一项目同时只允许一个任务修改，不同项目可以并行。")
                 }
 
                 Section {
@@ -140,7 +162,7 @@ struct NewMissionSheet: View {
                         submitting = true
                         Task {
                             let ok = await store.createMission(
-                                title: title, workspaceKey: workspaceKey, templateRef: templateRef
+                                title: title, workspaceKey: workspaceKey, templateRef: "core/0.1"
                             )
                             submitting = false
                             if ok { dismiss() }

@@ -149,11 +149,15 @@ func (h *Hub) CreateRun(ctx context.Context, in CreateRunInput) (RunView, error)
 		if ctrl.Stopped {
 			return protocol.E(protocol.CodeStopped, "hub is stopped")
 		}
-		if _, err := q.GetMission(ctx, in.MissionID); err != nil {
+		mission, err := q.GetMission(ctx, in.MissionID)
+		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				return protocol.E(protocol.CodeNotFound, "mission not found")
 			}
 			return err
+		}
+		if mission.State == "archived" {
+			return protocol.E(protocol.CodeDenied, "mission is archived")
 		}
 		now := h.nowMS()
 		out = store.Run{
@@ -258,6 +262,16 @@ func (h *Hub) AttachObserve(ctx context.Context, in AttachObserveInput) (AttachO
 		}
 		if ctrl.Stopped {
 			return protocol.E(protocol.CodeStopped, "hub is stopped")
+		}
+		mission, err := q.GetMission(ctx, in.MissionID)
+		if errors.Is(err, store.ErrNotFound) {
+			return protocol.E(protocol.CodeNotFound, "mission not found")
+		}
+		if err != nil {
+			return err
+		}
+		if mission.State == "archived" {
+			return protocol.E(protocol.CodeDenied, "mission is archived")
 		}
 		run, err := q.GetRun(ctx, in.RunID)
 		if errors.Is(err, store.ErrNotFound) || (err == nil && run.MissionID != in.MissionID) {

@@ -57,6 +57,7 @@ private struct MacShellView: View {
     @ObservedObject var store: PigeonStore
     @State private var selection: MacDestination?
     @State private var showingNewMission = false
+    @State private var showingArchived = false
 
     var body: some View {
         NavigationSplitView {
@@ -69,9 +70,23 @@ private struct MacShellView: View {
                         }
                     }
                 }
-                if store.missions.isEmpty {
+                if activeMissions.isEmpty {
                     Section("群聊") {
-                        Text("还没有群").font(.caption).foregroundStyle(.secondary)
+                        Text("没有活跃的群").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                if !archivedMissions.isEmpty {
+                    Section {
+                        DisclosureGroup(isExpanded: $showingArchived) {
+                            ForEach(archivedMissions) { mission in
+                                MissionListRow(store: store, mission: mission)
+                                    .tag(MacDestination.mission(mission.id))
+                            }
+                        } label: {
+                            Label("已归档（\(archivedMissions.count)）", systemImage: "archivebox")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
                 Section("全局") {
@@ -103,11 +118,11 @@ private struct MacShellView: View {
         }
         .navigationSplitViewStyle(.balanced)
         .onAppear {
-            ensureSelection(ids: store.missions.map(\.id))
+            ensureSelection(previousIDs: [], ids: store.missions.map(\.id))
             applyPendingMissionNavigation()
         }
-        .onChange(of: store.missions.map(\.id)) { _, ids in
-            ensureSelection(ids: ids)
+        .onChange(of: store.missions.map(\.id)) { oldIDs, ids in
+            ensureSelection(previousIDs: oldIDs, ids: ids)
             applyPendingMissionNavigation()
         }
         .onChange(of: store.pendingNavigationMissionID) { _, _ in
@@ -115,10 +130,18 @@ private struct MacShellView: View {
         }
     }
 
+    private var activeMissions: [MissionSnapshot] {
+        store.missions.filter { mission in mission.state != "archived" }
+    }
+
+    private var archivedMissions: [MissionSnapshot] {
+        store.missions.filter { mission in mission.state == "archived" }
+    }
+
     private var missionGroups: [MacMissionGroup] {
         var order: [String] = []
         var buckets: [String: [MissionSnapshot]] = [:]
-        for mission in store.missions {
+        for mission in activeMissions {
             if buckets[mission.workspaceKey] == nil { order.append(mission.workspaceKey) }
             buckets[mission.workspaceKey, default: []].append(mission)
         }
@@ -144,16 +167,26 @@ private struct MacShellView: View {
         }
     }
 
-    private func ensureSelection(ids: [String]) {
-        if case .mission(let current) = selection, ids.contains(current) { return }
-        if selection == nil || isMissionSelection {
-            selection = ids.first.map(MacDestination.mission)
+    private func ensureSelection(previousIDs: [String], ids: [String]) {
+        let currentIDs = Set(ids)
+        if case .mission(let current) = selection {
+            if currentIDs.contains(current) { return }
+            // The selected mission was deleted. Prefer the next active mission
+            // in sidebar order, then fall back to the first active one. With no
+            // active mission left the selection is cleared.
+            let activeIDs = activeMissions.map(\.id)
+            if let previousIndex = previousIDs.firstIndex(of: current) {
+                for candidate in previousIDs.dropFirst(previousIndex + 1) where activeIDs.contains(candidate) {
+                    selection = .mission(candidate)
+                    return
+                }
+            }
+            selection = activeIDs.first.map(MacDestination.mission)
+            return
         }
-    }
-
-    private var isMissionSelection: Bool {
-        if case .mission = selection { return true }
-        return false
+        if selection == nil {
+            selection = activeMissions.first.map(\.id).map(MacDestination.mission)
+        }
     }
 
     /// A notification tap always replaces whatever is selected (quota, roles,
@@ -207,6 +240,15 @@ private struct PhoneShellView: View {
         .onChange(of: store.pendingNavigationMissionID) { _, _ in
             applyPendingMissionNavigation()
         }
+        .onChange(of: store.missions.map(\.id)) { _, ids in
+            pruneDeletedChatPath(ids)
+        }
+    }
+
+    private func pruneDeletedChatPath(_ ids: [String]) {
+        let alive = Set(ids)
+        guard chatPath.contains(where: { missionID in !alive.contains(missionID) }) else { return }
+        chatPath.removeAll { missionID in !alive.contains(missionID) }
     }
 
     /// Always switch to the chat tab, replace the navigation path with the

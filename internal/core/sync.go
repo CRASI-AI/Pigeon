@@ -421,6 +421,9 @@ func (h *Hub) postMessageTx(ctx context.Context, q *store.Queries, in PostMessag
 	if err != nil {
 		return PostMessageResult{}, protocol.E(protocol.CodeUnavailable, "mission unavailable")
 	}
+	if m.State == "archived" {
+		return PostMessageResult{}, protocol.E(protocol.CodeDenied, "mission is archived")
+	}
 	if m.Rev != in.ExpectedRev {
 		return PostMessageResult{}, protocol.E(protocol.CodeStaleRev, "mission revision is stale")
 	}

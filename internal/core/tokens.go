@@ -93,6 +93,23 @@ func (r *tokenRegistry) revokeAll() {
 	r.mu.Unlock()
 }
 
+// RevokeMission invalidates every in-memory capability token bound to one
+// mission. The hashes stay in memory so a revoked token is distinguishable
+// from an unknown one and can never be re-issued by an old reference.
+func (r *tokenRegistry) RevokeMission(missionID string) {
+	if missionID == "" {
+		return
+	}
+	r.mu.Lock()
+	for h, e := range r.entries {
+		if e.claims.MissionID == missionID {
+			e.revoked = true
+			r.entries[h] = e
+		}
+	}
+	r.mu.Unlock()
+}
+
 func (r *tokenRegistry) count() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()

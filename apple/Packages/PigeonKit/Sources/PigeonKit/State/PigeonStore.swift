@@ -55,6 +55,8 @@ public final class PigeonStore: ObservableObject {
     @Published public private(set) var pendingDecisionGateIDs: Set<String> = []
     @Published public private(set) var isPostingMessage = false
     @Published public private(set) var isCreatingMission = false
+    @Published public private(set) var isArchivingMission = false
+    @Published public private(set) var isDeletingMission = false
     @Published public private(set) var isStopping = false
     @Published public private(set) var isRearming = false
     @Published public private(set) var isMutatingRole = false
@@ -115,6 +117,7 @@ public final class PigeonStore: ObservableObject {
     public var isStopped: Bool { state.control?.stopped ?? false }
     public var tokenIsPresent: Bool { (http.bearerToken ?? "").isEmpty == false }
     public var canWrite: Bool { connectionState == .online && state.control?.stopped == false }
+    public var isMutatingMission: Bool { isArchivingMission || isDeletingMission }
     public var pendingGateTotal: Int { state.gates.values.filter { gate in gate.isPending }.count }
 
     public func messages(for missionID: String) -> [MessageView] {
@@ -647,6 +650,78 @@ public final class PigeonStore: ObservableObject {
         }
     }
 
+    // MARK: Mission lifecycle commands
+
+    /// Archive one mission. The server ends its sessions, invalidates pending
+    /// gates, releases leases and revokes capability tokens transactionally;
+    /// the receipt carries the authoritative archived MissionSnapshot.
+    @discardableResult
+    public func archiveMission(missionID: String) async -> Bool {
+        lastCommandErrorMessage = nil
+        do { try requireWritable() } catch { lastCommandErrorMessage = Self.message(for: error); return false }
+        guard let mission = state.missions.first(where: { candidate in candidate.id == missionID }) else {
+            lastCommandErrorMessage = "群不存在或快照尚未加载"
+            return false
+        }
+        guard !isArchivingMission, !isDeletingMission else { return false }
+        isArchivingMission = true
+        defer { isArchivingMission = false }
+        let command = DeviceCommand(
+            msgID: newMessageID("cmd"), action: CommandAction.archiveMission,
+            expectedRev: mission.rev, missionID: missionID
+        )
+        do {
+            let response = try await http.command(command)
+            guard let archived = response.result?.decoded(MissionSnapshot.self) else {
+                lastCommandErrorMessage = "archive_mission 回执无法解析"
+                return false
+            }
+            PigeonReducer.apply(archivedMission: archived, to: &state)
+            lastSyncedAt = Date()
+            return true
+        } catch {
+            return handleCommandError(error, missionID: missionID)
+        }
+    }
+
+    /// Permanently delete one mission and its exclusive artifact copies. The
+    /// server receipt is authoritative; the local projections keyed by the
+    /// mission are dropped immediately and a later WS event is idempotent.
+    @discardableResult
+    public func deleteMission(missionID: String) async -> Bool {
+        lastCommandErrorMessage = nil
+        do { try requireWritable() } catch { lastCommandErrorMessage = Self.message(for: error); return false }
+        guard let mission = state.missions.first(where: { candidate in candidate.id == missionID }) else {
+            lastCommandErrorMessage = "群不存在或快照尚未加载"
+            return false
+        }
+        guard !isDeletingMission, !isArchivingMission else { return false }
+        isDeletingMission = true
+        defer { isDeletingMission = false }
+        let command = DeviceCommand(
+            msgID: newMessageID("cmd"), action: CommandAction.deleteMission,
+            expectedRev: mission.rev, missionID: missionID
+        )
+        do {
+            let response = try await http.command(command)
+            let deleted = response.result?.decoded(MissionDeletedResult.self)
+            let deletedID = deleted.flatMap { result in
+                result.missionID.isEmpty ? nil : result.missionID
+            } ?? missionID
+            PigeonReducer.apply(deletedMissionID: deletedID, to: &state)
+            artifactPreviews = artifactPreviews.filter { entry in
+                entry.value.missionID != deletedID
+            }
+            if pendingNavigationMissionID == deletedID {
+                pendingNavigationMissionID = nil
+            }
+            lastSyncedAt = Date()
+            return true
+        } catch {
+            return handleCommandError(error, missionID: missionID)
+        }
+    }
+
     @discardableResult
     public func decide(
         gateID: String, decision: GateDecision, replyText: String = "",
@@ -890,7 +965,8 @@ public final class PigeonStore: ObservableObject {
     private func refreshAuthoritativeState(missionID: String?) async {
         do {
             try await refreshSnapshotKeepingCursor()
-            if let missionID, !missionID.isEmpty {
+            if let missionID, !missionID.isEmpty,
+               state.missions.contains(where: { mission in mission.id == missionID }) {
                 try await refreshMessages(missionID: missionID)
             }
             lastSyncedAt = Date()

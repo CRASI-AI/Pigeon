@@ -93,6 +93,12 @@ final class PigeonStoreTests: XCTestCase {
         let deletedRole = await store.deleteRole(slot: "alpha")
         XCTAssertFalse(deletedRole)
         XCTAssertEqual(http.commandCalls.count, commandsBefore)
+        let archivedMission = await store.archiveMission(missionID: "mis_alpha")
+        XCTAssertFalse(archivedMission)
+        XCTAssertEqual(http.commandCalls.count, commandsBefore)
+        let deletedMission = await store.deleteMission(missionID: "mis_alpha")
+        XCTAssertFalse(deletedMission)
+        XCTAssertEqual(http.commandCalls.count, commandsBefore)
 
         store.unpairLocal()
         XCTAssertEqual(store.connectionState, .unpaired)
@@ -582,6 +588,238 @@ final class PigeonStoreTests: XCTestCase {
         }
         XCTAssertTrue(refreshed)
         XCTAssertEqual(store.roles.first?.displayName, "新名")
+        XCTAssertEqual(store.state.cursor, cursorBefore)
+
+        continuation.finish()
+        store.unpairLocal()
+    }
+
+    func testArchiveMissionSendsCurrentRevisionAppliesReceiptAndClearsSessions() async {
+        let http = FakeHTTPTransport()
+        http.snapshotHandler = { Fixtures.snapshot() }
+        http.messagesHandler = { _, _ in Fixtures.emptyMessageList() }
+        http.eventsHandler = { after, _ in Fixtures.emptyEvents(after: after) }
+        http.quotasHandler = { Fixtures.emptyQuotaList() }
+        var sentCommand: DeviceCommand?
+        http.commandHandler = { command in
+            sentCommand = command
+            XCTAssertEqual(command.action, CommandAction.archiveMission)
+            XCTAssertEqual(command.expectedRev, 5)
+            XCTAssertEqual(command.missionID, "mis_alpha")
+            XCTAssertFalse(command.msgID.isEmpty)
+            let archived = Fixtures.decode(MissionSnapshot.self, """
+            {"id":"mis_alpha","title":"Alpha mission","workspace_key":"repo:alpha",
+             "template_ref":"core/0.1","ledger_rev":2,"state":"archived","rev":6,
+             "created_at":"2026-12-25T07:00:00Z","updated_at":"2026-12-25T08:20:00Z"}
+            """)
+            return CommandResponse(
+                v: "0.1", msgID: command.msgID, status: "ok",
+                result: Fixtures.jsonValue(archived), error: nil, eventSeq: 45, replay: false
+            )
+        }
+        let ws = FakeWSStreaming()
+        let (stream, continuation) = AsyncThrowingStream<PigeonWSFrame, Error>.makeStream()
+        continuation.yield(helloFrame())
+        ws.queued = [stream]
+        let store = PigeonStore(
+            http: http, ws: ws, tokenStore: InMemoryTokenStore(initial: "token-archive"),
+            profileStore: InMemoryProfileStore(baseURL: baseURL, device: device())
+        )
+
+        await store.restore()
+        let reachedOnline = await waitFor { store.connectionState == .online }
+        XCTAssertTrue(reachedOnline)
+        XCTAssertEqual(store.state.sessions.count, 1)
+        let cursorBefore = store.state.cursor
+
+        let archived = await store.archiveMission(missionID: "mis_alpha")
+        XCTAssertTrue(archived, store.lastCommandErrorMessage ?? "")
+        XCTAssertEqual(http.commandCalls.count, 1)
+        XCTAssertEqual(sentCommand?.action, CommandAction.archiveMission)
+        XCTAssertEqual(sentCommand?.expectedRev, 5)
+        XCTAssertFalse(sentCommand?.msgID.isEmpty ?? true)
+        XCTAssertEqual(store.missions.first?.state, "archived")
+        XCTAssertEqual(store.missions.first?.rev, 6)
+        XCTAssertTrue(store.state.sessions.isEmpty)
+        XCTAssertFalse(store.isArchivingMission)
+        XCTAssertEqual(store.state.cursor, cursorBefore)
+        XCTAssertTrue(store.state.messagesByMission["mis_alpha"]?.isEmpty ?? true)
+
+        continuation.finish()
+        store.unpairLocal()
+    }
+
+    func testArchiveMissionStaleRevisionRefreshesSnapshotWithoutMovingCursor() async {
+        let initial = Fixtures.snapshot()
+        let archivedMission = Fixtures.decode(MissionSnapshot.self, """
+        {"id":"mis_alpha","title":"Alpha mission","workspace_key":"repo:alpha",
+         "template_ref":"core/0.1","ledger_rev":2,"state":"archived","rev":6,
+         "created_at":"2026-12-25T07:00:00Z","updated_at":"2026-12-25T08:20:00Z"}
+        """)
+        let refreshed = PigeonSnapshot(
+            v: initial.v, streamID: initial.streamID, highWater: initial.highWater,
+            generatedAt: initial.generatedAt, control: initial.control,
+            missions: [archivedMission], sessions: [], gates: []
+        )
+        var snapshotIndex = 0
+        let snapshots = [initial, refreshed]
+        let http = FakeHTTPTransport()
+        http.snapshotHandler = {
+            let snapshot = snapshots[min(snapshotIndex, snapshots.count - 1)]
+            snapshotIndex += 1
+            return snapshot
+        }
+        http.messagesHandler = { _, _ in Fixtures.emptyMessageList() }
+        http.eventsHandler = { after, _ in Fixtures.emptyEvents(after: after) }
+        http.quotasHandler = { Fixtures.emptyQuotaList() }
+        http.commandHandler = { command in
+            XCTAssertEqual(command.action, CommandAction.archiveMission)
+            XCTAssertEqual(command.expectedRev, 5)
+            throw PigeonClientError.http(
+                status: 409, code: "STALE_REV", message: "mission revision is stale"
+            )
+        }
+        let ws = FakeWSStreaming()
+        let (stream, continuation) = AsyncThrowingStream<PigeonWSFrame, Error>.makeStream()
+        continuation.yield(helloFrame())
+        ws.queued = [stream]
+        let store = PigeonStore(
+            http: http, ws: ws, tokenStore: InMemoryTokenStore(initial: "token-archive-stale"),
+            profileStore: InMemoryProfileStore(baseURL: baseURL, device: device())
+        )
+
+        await store.restore()
+        let reachedOnline = await waitFor { store.connectionState == .online }
+        XCTAssertTrue(reachedOnline)
+        let cursorBefore = store.state.cursor
+
+        let archived = await store.archiveMission(missionID: "mis_alpha")
+        XCTAssertFalse(archived)
+        XCTAssertEqual(
+            store.lastCommandErrorMessage,
+            "状态刚刚已变化，已为你同步最新结果，请核对后再操作。"
+        )
+        let recovered = await waitFor {
+            http.snapshotCalls == 2 && store.missions.first?.state == "archived"
+        }
+        XCTAssertTrue(recovered)
+        XCTAssertEqual(store.missions.first?.rev, 6)
+        XCTAssertTrue(store.state.sessions.isEmpty)
+        XCTAssertEqual(store.state.cursor, cursorBefore)
+
+        continuation.finish()
+        store.unpairLocal()
+    }
+
+    func testDeleteMissionSendsCurrentRevisionClearsStateAndIsNotRefetchedAfterDeletion() async {
+        let http = FakeHTTPTransport()
+        http.snapshotHandler = { Fixtures.snapshot() }
+        http.messagesHandler = { _, _ in Fixtures.messageList() }
+        http.eventsHandler = { after, _ in Fixtures.emptyEvents(after: after) }
+        http.quotasHandler = { Fixtures.emptyQuotaList() }
+        var sentCommand: DeviceCommand?
+        http.commandHandler = { command in
+            sentCommand = command
+            XCTAssertEqual(command.action, CommandAction.deleteMission)
+            XCTAssertEqual(command.expectedRev, 5)
+            XCTAssertEqual(command.missionID, "mis_alpha")
+            XCTAssertFalse(command.msgID.isEmpty)
+            return CommandResponse(
+                v: "0.1", msgID: command.msgID, status: "ok",
+                result: .object([
+                    "mission_id": .string("mis_alpha"), "rev": .number(6), "deleted": .bool(true),
+                ]),
+                error: nil, eventSeq: 47, replay: false
+            )
+        }
+        let ws = FakeWSStreaming()
+        let (stream, continuation) = AsyncThrowingStream<PigeonWSFrame, Error>.makeStream()
+        continuation.yield(helloFrame())
+        ws.queued = [stream]
+        let store = PigeonStore(
+            http: http, ws: ws, tokenStore: InMemoryTokenStore(initial: "token-delete"),
+            profileStore: InMemoryProfileStore(baseURL: baseURL, device: device())
+        )
+
+        await store.restore()
+        let reachedOnline = await waitFor { store.connectionState == .online }
+        XCTAssertTrue(reachedOnline)
+        XCTAssertEqual(store.state.messagesByMission["mis_alpha"]?.count, 7)
+        XCTAssertFalse(store.state.gates.isEmpty)
+        let cursorBefore = store.state.cursor
+
+        let deleted = await store.deleteMission(missionID: "mis_alpha")
+        XCTAssertTrue(deleted, store.lastCommandErrorMessage ?? "")
+        XCTAssertEqual(http.commandCalls.count, 1)
+        XCTAssertEqual(sentCommand?.action, CommandAction.deleteMission)
+        XCTAssertEqual(sentCommand?.expectedRev, 5)
+        XCTAssertTrue(store.missions.isEmpty)
+        XCTAssertTrue(store.state.sessions.isEmpty)
+        XCTAssertTrue(store.state.gates.isEmpty)
+        XCTAssertNil(store.state.messagesByMission["mis_alpha"])
+        XCTAssertFalse(store.isDeletingMission)
+        XCTAssertEqual(store.state.cursor, cursorBefore)
+        XCTAssertEqual(http.messageCalls, 1, "deleting a mission must not refetch its history")
+
+        continuation.finish()
+        store.unpairLocal()
+    }
+
+    func testDeleteMissionStaleRevisionRefreshesSnapshotWithoutMovingCursor() async {
+        let initial = Fixtures.snapshot()
+        let archivedMission = Fixtures.decode(MissionSnapshot.self, """
+        {"id":"mis_alpha","title":"Alpha mission","workspace_key":"repo:alpha",
+         "template_ref":"core/0.1","ledger_rev":2,"state":"archived","rev":6,
+         "created_at":"2026-12-25T07:00:00Z","updated_at":"2026-12-25T08:20:00Z"}
+        """)
+        let refreshed = PigeonSnapshot(
+            v: initial.v, streamID: initial.streamID, highWater: initial.highWater,
+            generatedAt: initial.generatedAt, control: initial.control,
+            missions: [archivedMission], sessions: [], gates: []
+        )
+        var snapshotIndex = 0
+        let snapshots = [initial, refreshed]
+        let http = FakeHTTPTransport()
+        http.snapshotHandler = {
+            let snapshot = snapshots[min(snapshotIndex, snapshots.count - 1)]
+            snapshotIndex += 1
+            return snapshot
+        }
+        http.messagesHandler = { _, _ in Fixtures.emptyMessageList() }
+        http.eventsHandler = { after, _ in Fixtures.emptyEvents(after: after) }
+        http.quotasHandler = { Fixtures.emptyQuotaList() }
+        http.commandHandler = { command in
+            XCTAssertEqual(command.action, CommandAction.deleteMission)
+            XCTAssertEqual(command.expectedRev, 5)
+            throw PigeonClientError.http(
+                status: 409, code: "STALE_REV", message: "mission revision is stale"
+            )
+        }
+        let ws = FakeWSStreaming()
+        let (stream, continuation) = AsyncThrowingStream<PigeonWSFrame, Error>.makeStream()
+        continuation.yield(helloFrame())
+        ws.queued = [stream]
+        let store = PigeonStore(
+            http: http, ws: ws, tokenStore: InMemoryTokenStore(initial: "token-delete-stale"),
+            profileStore: InMemoryProfileStore(baseURL: baseURL, device: device())
+        )
+
+        await store.restore()
+        let reachedOnline = await waitFor { store.connectionState == .online }
+        XCTAssertTrue(reachedOnline)
+        let cursorBefore = store.state.cursor
+
+        let deleted = await store.deleteMission(missionID: "mis_alpha")
+        XCTAssertFalse(deleted)
+        XCTAssertEqual(
+            store.lastCommandErrorMessage,
+            "状态刚刚已变化，已为你同步最新结果，请核对后再操作。"
+        )
+        let recovered = await waitFor {
+            http.snapshotCalls == 2 && store.missions.first?.state == "archived"
+        }
+        XCTAssertTrue(recovered)
+        XCTAssertEqual(store.missions.first?.rev, 6)
         XCTAssertEqual(store.state.cursor, cursorBefore)
 
         continuation.finish()

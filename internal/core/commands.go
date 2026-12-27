@@ -109,6 +109,10 @@ func (h *Hub) HandleDeviceCommand(ctx context.Context, deviceID string, cmd prot
 		return h.commandDecide(ctx, deviceID, cmd)
 	case protocol.CommandRearm:
 		return h.commandRearm(ctx, deviceID, cmd)
+	case protocol.CommandArchiveMission:
+		return h.commandArchiveMission(ctx, deviceID, cmd)
+	case protocol.CommandDeleteMission:
+		return h.commandDeleteMission(ctx, deviceID, cmd)
 	case protocol.CommandUpsertRole:
 		return h.commandUpsertRole(ctx, deviceID, cmd)
 	case protocol.CommandDeleteRole:
@@ -271,6 +275,9 @@ func (h *Hub) commandDispatch(ctx context.Context, deviceID string, cmd protocol
 		}
 		if err != nil {
 			return err
+		}
+		if m.State == "archived" {
+			return protocol.E(protocol.CodeDenied, "mission is archived")
 		}
 		if m.Rev != cmd.ExpectedRev {
 			return protocol.E(protocol.CodeStaleRev, "mission revision is stale")

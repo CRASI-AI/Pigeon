@@ -459,8 +459,23 @@ public enum CommandAction {
     public static let dispatch = "dispatch"
     public static let decide = "decide"
     public static let rearm = "rearm"
+    public static let archiveMission = "archive_mission"
+    public static let deleteMission = "delete_mission"
     public static let upsertRole = "upsert_role"
     public static let deleteRole = "delete_role"
+}
+
+/// Receipt result and `mission.deleted` event projection for a permanently
+/// deleted mission. It deliberately carries identity only.
+public struct MissionDeletedResult: Codable, Equatable, Sendable {
+    public let missionID: String
+    public let rev: Int64
+    public let deleted: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case missionID = "mission_id"
+        case rev, deleted
+    }
 }
 
 public struct CommandResponse: Codable, Equatable, Sendable {

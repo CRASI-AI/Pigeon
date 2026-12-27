@@ -222,17 +222,20 @@ type DeviceCommand struct {
 }
 
 const (
-	CommandCreateMission = "create_mission"
-	CommandPost          = "post"
-	CommandDispatch      = "dispatch"
-	CommandDecide        = "decide"
-	CommandRearm         = "rearm"
-	CommandUpsertRole    = "upsert_role"
-	CommandDeleteRole    = "delete_role"
+	CommandCreateMission  = "create_mission"
+	CommandPost           = "post"
+	CommandDispatch       = "dispatch"
+	CommandDecide         = "decide"
+	CommandRearm          = "rearm"
+	CommandArchiveMission = "archive_mission"
+	CommandDeleteMission  = "delete_mission"
+	CommandUpsertRole     = "upsert_role"
+	CommandDeleteRole     = "delete_role"
 )
 
 var CommandActions = []string{
 	CommandCreateMission, CommandPost, CommandDispatch, CommandDecide, CommandRearm,
+	CommandArchiveMission, CommandDeleteMission,
 	CommandUpsertRole, CommandDeleteRole,
 }
 

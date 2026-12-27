@@ -3,11 +3,22 @@ import SwiftUI
 struct MissionChatView: View {
     @ObservedObject var store: PigeonStore
     let missionID: String
+    @Environment(\.dismiss) private var dismiss
     @State private var draft = ""
     @State private var confirmingKill = false
+    @State private var confirmingArchive = false
+    @State private var confirmingDelete = false
 
     private var mission: MissionSnapshot? {
         store.missions.first(where: { candidate in candidate.id == missionID })
+    }
+
+    private var missionExists: Bool {
+        store.missions.contains(where: { candidate in candidate.id == missionID })
+    }
+
+    private var isArchived: Bool {
+        mission?.state == "archived"
     }
 
     private var messages: [MessageView] {
@@ -15,33 +26,110 @@ struct MissionChatView: View {
     }
 
     var body: some View {
-        if let mission {
-            VStack(spacing: 0) {
-                statusBar(mission)
-                if let offline = store.offlineSummary {
-                    OfflineBanner(text: offline)
+        Group {
+            if let mission {
+                VStack(spacing: 0) {
+                    statusBar(mission)
+                    if mission.state == "archived" {
+                        archivedBanner
+                    }
+                    if let offline = store.offlineSummary {
+                        OfflineBanner(text: offline)
+                    }
+                    StoppedBanner(store: store)
+                    Divider()
+                    messageArea
+                    Divider()
+                    composer
                 }
-                StoppedBanner(store: store)
-                Divider()
-                messageArea
-                Divider()
-                composer
-            }
-            .navigationTitle(mission.title)
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .alert("确认全局急停？", isPresented: $confirmingKill) {
-                Button("取消", role: .cancel) {}
-                Button("确认急停", role: .destructive) {
-                    Task { await store.stop(reason: "client kill switch") }
+                .navigationTitle(mission.title)
+                #if os(iOS)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar(.hidden, for: .tabBar)
+                #endif
+                .toolbar {
+                    ToolbarItem(placement: .primaryAction) {
+                        missionManagementMenu(mission)
+                    }
                 }
-            } message: {
-                Text("所有群会立即暂停，尚未拍板的审批将自动作废，恢复后也不会重新打开。离线时不能急停。")
+                .alert("确认全局急停？", isPresented: $confirmingKill) {
+                    Button("取消", role: .cancel) {}
+                    Button("确认急停", role: .destructive) {
+                        Task { await store.stop(reason: "client kill switch") }
+                    }
+                } message: {
+                    Text("所有群会立即暂停，尚未拍板的审批将自动作废，恢复后也不会重新打开。离线时不能急停。")
+                }
+                .alert("确认归档群聊？", isPresented: $confirmingArchive) {
+                    Button("取消", role: .cancel) {}
+                    Button("归档群聊") {
+                        Task { await store.archiveMission(missionID: missionID) }
+                    }
+                } message: {
+                    Text("归档后，该群的活动会话与未决审批将停止；历史记录仍可只读查看，之后也可以再删除。")
+                }
+                .alert("确认解散并删除群聊？", isPresented: $confirmingDelete) {
+                    Button("取消", role: .cancel) {}
+                    Button("解散并删除", role: .destructive) {
+                        Task { await store.deleteMission(missionID: missionID) }
+                    }
+                } message: {
+                    Text("将永久删除 Pigeon 中的群聊记录及独占产物副本，无法恢复。不会触碰代码仓库或原始 AI 会话文件。")
+                }
+            } else {
+                ContentUnavailableView("群不存在", systemImage: "bubble.left.and.exclamationmark.bubble.left")
             }
-        } else {
-            ContentUnavailableView("群不存在", systemImage: "bubble.left.and.exclamationmark.bubble.left")
         }
+        .onChange(of: missionExists) { _, exists in
+            if !exists { dismissIfDeleted() }
+        }
+        .onAppear {
+            if !missionExists { dismissIfDeleted() }
+        }
+    }
+
+    private func dismissIfDeleted() {
+        #if os(iOS)
+        dismiss()
+        #endif
+    }
+
+    private var archivedBanner: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "archivebox")
+            Text("已归档 · 历史记录仅供只读查看")
+                .font(.callout.weight(.semibold))
+            Spacer(minLength: 0)
+        }
+        .foregroundStyle(.secondary)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.secondary.opacity(0.08))
+        .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder
+    private func missionManagementMenu(_ mission: MissionSnapshot) -> some View {
+        Menu {
+            Button {
+                confirmingArchive = true
+            } label: {
+                Label("归档群聊", systemImage: "archivebox")
+            }
+            .disabled(mission.state == "archived" || !store.canWrite || store.isMutatingMission)
+
+            Button(role: .destructive) {
+                confirmingDelete = true
+            } label: {
+                Label("解散并删除群聊", systemImage: "trash")
+            }
+            .disabled(!store.canWrite || store.isMutatingMission)
+        } label: {
+            Image(systemName: "ellipsis.circle")
+        }
+        .accessibilityLabel("群聊管理")
+        .help("群聊管理")
     }
 
     // MARK: Thin persistent status bar
@@ -168,10 +256,10 @@ struct MissionChatView: View {
                 composerNotice("离线中 · 暂不可发送或拍板", systemImage: "wifi.slash", tint: .orange)
             }
             HStack(alignment: .bottom, spacing: 8) {
-                TextField("发消息到本群…", text: $draft, axis: .vertical)
+                TextField(isArchived ? "已归档，仅可查看历史记录" : "发消息到本群…", text: $draft, axis: .vertical)
                     .textFieldStyle(.roundedBorder)
                     .lineLimit(1...4)
-                    .disabled(!store.canWrite)
+                    .disabled(!store.canWrite || isArchived)
                     .onSubmit { sendDraft() }
                 Button {
                     sendDraft()
@@ -183,7 +271,7 @@ struct MissionChatView: View {
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(!store.canWrite || store.isPostingMessage
+                .disabled(!store.canWrite || isArchived || store.isPostingMessage
                           || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
@@ -205,6 +293,7 @@ struct MissionChatView: View {
     }
 
     private func sendDraft() {
+        guard !isArchived else { return }
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         Task {

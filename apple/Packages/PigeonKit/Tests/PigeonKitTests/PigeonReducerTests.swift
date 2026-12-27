@@ -325,4 +325,81 @@ final class PigeonReducerTests: XCTestCase {
         XCTAssertEqual(state.roles.map(\.slot), ["beta"])
         XCTAssertEqual(state.roles.first?.displayName, "乙")
     }
+
+    func testMissionArchivedEventUpdatesMissionClearsSessionsAndRequestsSnapshotRefresh() {
+        var state = seededState()
+        XCTAssertEqual(state.sessions.count, 1)
+        let archived = Fixtures.decode(MissionSnapshot.self, """
+        {"id":"mis_alpha","title":"Alpha mission","workspace_key":"repo:alpha",
+         "template_ref":"core/0.1","ledger_rev":2,"state":"archived","rev":6,
+         "created_at":"2026-12-25T07:00:00Z","updated_at":"2026-12-25T08:20:00Z"}
+        """)
+        let archivedEvent = EventView(
+            seq: 43, missionID: "mis_alpha", kind: "mission.archived", entityRef: "mis_alpha",
+            entityRev: 6, opID: nil, projection: Fixtures.jsonValue(archived),
+            at: "2026-12-25T08:20:00Z"
+        )
+        let effects = PigeonReducer.apply(
+            events: [archivedEvent], streamID: "stream-alpha", highWater: 43, to: &state
+        )
+        XCTAssertEqual(state.missions.first?.state, "archived")
+        XCTAssertEqual(state.missions.first?.rev, 6)
+        XCTAssertTrue(state.sessions.isEmpty)
+        XCTAssertTrue(effects.snapshotRefresh)
+        XCTAssertEqual(state.cursor, 43)
+
+        // The command receipt is applied through the same authoritative path.
+        var receiptState = seededState()
+        PigeonReducer.apply(archivedMission: archived, to: &receiptState)
+        XCTAssertEqual(receiptState.missions.first, archived)
+        XCTAssertTrue(receiptState.sessions.isEmpty)
+
+        // A late older revision must not roll the archived mission back.
+        let stale = Fixtures.decode(MissionSnapshot.self, """
+        {"id":"mis_alpha","title":"Alpha mission","workspace_key":"repo:alpha",
+         "template_ref":"core/0.1","ledger_rev":2,"state":"active","rev":5,
+         "created_at":"2026-12-25T07:00:00Z","updated_at":"2026-12-25T07:30:00Z"}
+        """)
+        PigeonReducer.apply(archivedMission: stale, to: &receiptState)
+        XCTAssertEqual(receiptState.missions.first?.state, "archived")
+        XCTAssertEqual(receiptState.missions.first?.rev, 6)
+    }
+
+    func testMissionDeletedEventClearsMissionSessionsGatesAndMessages() {
+        var state = seededState()
+        _ = PigeonReducer.apply(messageList: Fixtures.messageList(), to: &state)
+        XCTAssertEqual(state.messagesByMission["mis_alpha"]?.count, 7)
+        XCTAssertFalse(state.gates.isEmpty)
+        XCTAssertFalse(state.sessions.isEmpty)
+
+        let deletedEvent = EventView(
+            seq: 43, missionID: "mis_alpha", kind: "mission.deleted", entityRef: "mis_alpha",
+            entityRev: 6, opID: nil,
+            projection: .object([
+                "mission_id": .string("mis_alpha"), "rev": .number(6), "deleted": .bool(true),
+            ]),
+            at: "2026-12-25T08:20:00Z"
+        )
+        let effects = PigeonReducer.apply(
+            events: [deletedEvent], streamID: "stream-alpha", highWater: 43, to: &state
+        )
+        XCTAssertTrue(state.missions.isEmpty)
+        XCTAssertTrue(state.sessions.isEmpty)
+        XCTAssertTrue(state.gates.isEmpty)
+        XCTAssertNil(state.messagesByMission["mis_alpha"])
+        XCTAssertFalse(effects.snapshotRefresh)
+        XCTAssertEqual(state.cursor, 43)
+
+        // A delete receipt (and any replayed event) is idempotent.
+        let result = Fixtures.decode(
+            MissionDeletedResult.self,
+            #"{"mission_id":"mis_alpha","rev":6,"deleted":true}"#
+        )
+        PigeonReducer.apply(deletedMission: result, to: &state)
+        PigeonReducer.apply(deletedMissionID: "mis_alpha", to: &state)
+        XCTAssertTrue(state.missions.isEmpty)
+        XCTAssertTrue(state.sessions.isEmpty)
+        XCTAssertTrue(state.gates.isEmpty)
+        XCTAssertNil(state.messagesByMission["mis_alpha"])
+    }
 }

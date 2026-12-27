@@ -200,6 +200,33 @@ public enum PigeonReducer {
                     createdAt: event.at, updatedAt: event.at
                 ))
             }
+        case "mission.archived":
+            if let mission = event.projection?.decoded(MissionSnapshot.self) {
+                apply(archivedMission: mission, to: &state)
+            } else if !event.entityRef.isEmpty,
+                      let index = state.missions.firstIndex(where: { mission in mission.id == event.entityRef }) {
+                let current = state.missions[index]
+                apply(archivedMission: MissionSnapshot(
+                    id: current.id, title: current.title, workspaceKey: current.workspaceKey,
+                    templateRef: current.templateRef, ledgerRev: current.ledgerRev, state: "archived",
+                    rev: max(event.entityRev, current.rev + 1), createdAt: current.createdAt,
+                    updatedAt: event.at
+                ), to: &state)
+            }
+            effects.snapshotRefresh = true
+        case "mission.deleted":
+            let projectionMissionID = event.projection?.objectValue?["mission_id"]?.stringValue ?? ""
+            let missionID: String
+            if !event.entityRef.isEmpty {
+                missionID = event.entityRef
+            } else if !projectionMissionID.isEmpty {
+                missionID = projectionMissionID
+            } else {
+                missionID = event.missionID ?? ""
+            }
+            if !missionID.isEmpty {
+                apply(deletedMissionID: missionID, to: &state)
+            }
         case "session.attached", "run.created", "dispatch.recorded":
             effects.snapshotRefresh = true
         case "role.upserted":
@@ -246,6 +273,34 @@ public enum PigeonReducer {
         } else {
             state.missions.append(mission)
         }
+    }
+
+    /// Apply an authoritative archive receipt or event projection. The
+    /// server also ends every active session of the mission in the same
+    /// transaction, so the local active-session list drops them immediately.
+    public static func apply(archivedMission mission: MissionSnapshot, to state: inout PigeonState) {
+        if let index = state.missions.firstIndex(where: { candidate in candidate.id == mission.id }) {
+            if state.missions[index].rev > mission.rev { return }
+            state.missions[index] = mission
+        } else {
+            state.missions.append(mission)
+        }
+        state.sessions.removeAll { session in session.missionID == mission.id }
+    }
+
+    /// Apply a permanent-delete receipt or event. Every client-side projection
+    /// keyed by the mission is removed; the server remains the source of truth
+    /// for the event log itself.
+    public static func apply(deletedMissionID missionID: String, to state: inout PigeonState) {
+        guard !missionID.isEmpty else { return }
+        state.missions.removeAll { mission in mission.id == missionID }
+        state.sessions.removeAll { session in session.missionID == missionID }
+        state.gates = state.gates.filter { entry in entry.value.missionID != missionID }
+        state.messagesByMission.removeValue(forKey: missionID)
+    }
+
+    public static func apply(deletedMission result: MissionDeletedResult, to state: inout PigeonState) {
+        apply(deletedMissionID: result.missionID, to: &state)
     }
 
     public static func apply(postResult result: PostMessageResult, to state: inout PigeonState) {
