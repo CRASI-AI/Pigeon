@@ -219,3 +219,114 @@ func TestPartialUniqueIndexesAndForeignKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestSchemaV4WorkspaceBindingsMigrationAndCRUD(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pigeon.db")
+	ctx := context.Background()
+	st, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := WallClock()
+	if err := st.Write(ctx, func(q *Queries) error {
+		return q.InsertMission(ctx, Mission{
+			ID: "mis_v4", Title: "migration fixture", WorkspaceKey: "repo:v4",
+			TemplateRef: "core/0.1", State: "active", Rev: 1, CreatedAt: now, UpdatedAt: now,
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an existing v3 database with live data, then reopen to apply the
+	// additive v4 migration exactly once.
+	if _, err := st.db.ExecContext(ctx, `DROP TABLE workspace_bindings`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.ExecContext(ctx, `PRAGMA user_version = 3`); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st2, err := Open(ctx, path)
+	if err != nil {
+		t.Fatalf("reopen for v4 migration: %v", err)
+	}
+	defer st2.Close()
+	var version int
+	if err := st2.db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil || version != 4 {
+		t.Fatalf("user_version = %d err=%v, want 4", version, err)
+	}
+	var ddl string
+	if err := st2.db.QueryRowContext(ctx,
+		`SELECT sql FROM sqlite_master WHERE type='table' AND name='workspace_bindings'`).Scan(&ddl); err != nil {
+		t.Fatal(err)
+	}
+	for _, needle := range []string{
+		"workspace_key", "primary_path", "extra_paths_json", "provider_hints_json",
+		"default_permission", "CHECK (default_permission IN ('readonly', 'workspace'))",
+	} {
+		if !strings.Contains(ddl, needle) {
+			t.Errorf("workspace_bindings DDL missing %q: %s", needle, ddl)
+		}
+	}
+	if err := st2.Read(ctx, func(q *Queries) error {
+		mission, err := q.GetMission(ctx, "mis_v4")
+		if err != nil || mission.Title != "migration fixture" {
+			t.Fatalf("existing mission changed across migration: %+v err=%v", mission, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	row := WorkspaceBinding{
+		WorkspaceKey: "repo:v4", PrimaryPath: filepath.Join(t.TempDir(), "workspace-fixture"),
+		ExtraPathsJSON: `["placeholder"]`, ProviderHintsJSON: `{"hint":"value"}`,
+		DefaultPermission: "readonly", Rev: 1, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := st2.Write(ctx, func(q *Queries) error {
+		if err := q.InsertWorkspaceBinding(ctx, row); err != nil {
+			return err
+		}
+		got, err := q.GetWorkspaceBinding(ctx, row.WorkspaceKey)
+		if err != nil || got.PrimaryPath != row.PrimaryPath || got.ExtraPathsJSON != row.ExtraPathsJSON ||
+			got.ProviderHintsJSON != row.ProviderHintsJSON || got.Rev != 1 {
+			t.Fatalf("get workspace binding = %+v err=%v", got, err)
+		}
+		alias, err := q.GetWorkspace(ctx, row.WorkspaceKey)
+		if err != nil || alias != got {
+			t.Fatalf("workspace alias = %+v err=%v", alias, err)
+		}
+		list, err := q.ListWorkspaceBindings(ctx)
+		if err != nil || len(list) != 1 {
+			t.Fatalf("list workspace bindings = %+v err=%v", list, err)
+		}
+		row.DefaultPermission = "workspace"
+		row.Rev = 2
+		row.UpdatedAt = now + 1
+		if err := q.SaveWorkspaceBinding(ctx, row); err != nil {
+			return err
+		}
+		updated, err := q.GetWorkspaceBinding(ctx, row.WorkspaceKey)
+		if err != nil || updated.Rev != 2 || updated.DefaultPermission != "workspace" {
+			t.Fatalf("updated workspace binding = %+v err=%v", updated, err)
+		}
+		bad := row
+		bad.WorkspaceKey = "repo:bad-permission"
+		bad.DefaultPermission = "elevated_once"
+		if err := q.InsertWorkspaceBinding(ctx, bad); err == nil {
+			t.Fatal("workspace_bindings accepted an invalid default_permission")
+		}
+		if err := q.DeleteWorkspaceBinding(ctx, row.WorkspaceKey); err != nil {
+			return err
+		}
+		if _, err := q.GetWorkspaceBinding(ctx, row.WorkspaceKey); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("deleted workspace lookup err=%v, want ErrNotFound", err)
+		}
+		if err := q.DeleteWorkspaceBinding(ctx, row.WorkspaceKey); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("second delete err=%v, want ErrNotFound", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

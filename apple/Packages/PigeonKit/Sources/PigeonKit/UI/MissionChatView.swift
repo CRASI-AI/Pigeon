@@ -1,5 +1,9 @@
 import SwiftUI
 
+private struct MissionSessionTelemetryTarget: Identifiable, Equatable {
+    let id: String
+}
+
 struct MissionChatView: View {
     @ObservedObject var store: PigeonStore
     let missionID: String
@@ -8,6 +12,9 @@ struct MissionChatView: View {
     @State private var confirmingKill = false
     @State private var confirmingArchive = false
     @State private var confirmingDelete = false
+    @State private var showingDispatchSheet = false
+    @State private var showingWorkspaceBinding = false
+    @State private var telemetryPopoverTarget: MissionSessionTelemetryTarget?
 
     private var mission: MissionSnapshot? {
         store.missions.first(where: { candidate in candidate.id == missionID })
@@ -23,6 +30,21 @@ struct MissionChatView: View {
 
     private var messages: [MessageView] {
         store.messages(for: missionID)
+    }
+
+    /// Re-fetch per-session telemetry whenever the active session set changes
+    /// (dispatch start, native_ref arrival, completion) and when entering the
+    /// chat. The high-water mark moves on every event, which covers
+    /// session.updated transitions before the session projection changes.
+    private var missionTelemetryRefreshKey: String {
+        let sessions = store.sessions(for: missionID).map { session in
+            "\(session.id)#\(session.slot)#\(session.state)#\(session.rev)"
+        }.joined(separator: "|")
+        // Session native_ref arrival and task completion are delivered as
+        // events; the high-water mark moves on every one of them, so it is
+        // the authoritative trigger even when the session projection itself
+        // has not changed yet.
+        return missionID + "|" + sessions + "|" + String(store.state.highWater)
     }
 
     var body: some View {
@@ -76,6 +98,17 @@ struct MissionChatView: View {
                 } message: {
                     Text("将永久删除 Pigeon 中的群聊记录及独占产物副本，无法恢复。不会触碰代码仓库或原始 AI 会话文件。")
                 }
+                .sheet(isPresented: $showingDispatchSheet) {
+                    DispatchSheet(store: store, missionID: missionID)
+                }
+                .sheet(isPresented: $showingWorkspaceBinding) {
+                    NavigationStack {
+                        WorkspaceBindingView(store: store, focusWorkspaceKey: mission.workspaceKey)
+                    }
+                }
+                .task(id: missionTelemetryRefreshKey) {
+                    await store.refreshMissionTelemetry(missionID: mission.id)
+                }
             } else {
                 ContentUnavailableView("群不存在", systemImage: "bubble.left.and.exclamationmark.bubble.left")
             }
@@ -112,6 +145,12 @@ struct MissionChatView: View {
     @ViewBuilder
     private func missionManagementMenu(_ mission: MissionSnapshot) -> some View {
         Menu {
+            Button {
+                showingWorkspaceBinding = true
+            } label: {
+                Label("工作区绑定", systemImage: "folder.badge.gearshape")
+            }
+
             Button {
                 confirmingArchive = true
             } label: {
@@ -150,39 +189,20 @@ struct MissionChatView: View {
                             .foregroundStyle(.secondary)
                     }
                     ForEach(sessions) { session in
-                        let tone = HumanPresentation.roleTone(slot: session.slot, roles: store.roles)
-                        let telemetry = store.telemetry(for: session.slot)
-                        let capsule = telemetry.flatMap { item in
-                            HumanPresentation.telemetryCapsuleText(for: item)
-                        }
-                        HStack(spacing: 4) {
-                            Circle().fill(sessionColor(session)).frame(width: 6, height: 6)
-                            Text(HumanPresentation.roleDisplayName(slot: session.slot, roles: store.roles))
-                                .font(.caption.weight(.semibold))
-                            Text(sessionStateLabel(session.state))
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                            if let telemetry, telemetry.isUsable {
-                                Circle()
-                                    .fill(telemetryHealthColor(telemetry.healthTier))
-                                    .frame(width: 5, height: 5)
-                                if let capsule {
-                                    Text(capsule)
-                                        .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(telemetryHealthColor(telemetry.healthTier))
-                                        .lineLimit(1)
-                                        .fixedSize(horizontal: true, vertical: false)
-                                }
-                            }
-                        }
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(tone.color.opacity(0.10), in: Capsule())
-                        .fixedSize(horizontal: true, vertical: false)
+                        sessionTelemetryCapsule(session, missionID: mission.id)
                     }
                 }
             }
             Spacer(minLength: 4)
+            Button {
+                Task { await store.refreshMissionTelemetry(missionID: mission.id) }
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.borderless)
+            .help("刷新当前群聊会话遥测")
+            .accessibilityLabel("刷新当前群聊会话遥测")
             Button {
                 confirmingKill = true
             } label: {
@@ -199,6 +219,79 @@ struct MissionChatView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
         .background(Color.secondary.opacity(0.04))
+    }
+
+    @ViewBuilder
+    private func sessionTelemetryCapsule(_ session: SessionSnapshot, missionID: String) -> some View {
+        let tone = HumanPresentation.roleTone(slot: session.slot, roles: store.roles)
+        let roleName = HumanPresentation.roleDisplayName(slot: session.slot, roles: store.roles)
+        let telemetry = store.missionTelemetry(missionID: missionID, slot: session.slot)
+        Button {
+            telemetryPopoverTarget = MissionSessionTelemetryTarget(id: session.id)
+        } label: {
+            HStack(spacing: 4) {
+                Circle().fill(sessionColor(session)).frame(width: 6, height: 6)
+                Text(roleName)
+                    .font(.caption.weight(.semibold))
+                Text(sessionStateLabel(session.state))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                if let telemetry, telemetry.isUsable {
+                    Circle()
+                        .fill(telemetryHealthColor(telemetry.healthTier))
+                        .frame(width: 5, height: 5)
+                    Text(missionSessionCapsuleText(telemetry))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(telemetryHealthColor(telemetry.healthTier))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(tone.color.opacity(0.10), in: Capsule())
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
+        .popover(
+            isPresented: telemetryPopoverBinding(for: session.id),
+            attachmentAnchor: .rect(.bounds),
+            arrowEdge: .bottom
+        ) {
+            MissionSessionContextPopover(
+                store: store, missionID: missionID, sessionID: session.id
+            )
+            .presentationCompactAdaptation(.popover)
+        }
+        .accessibilityLabel("\(roleName) 当前会话上下文健康度")
+        .help("点击查看 \(roleName) 当前会话上下文健康度")
+    }
+
+    private func telemetryPopoverBinding(for sessionID: String) -> Binding<Bool> {
+        Binding(
+            get: { telemetryPopoverTarget?.id == sessionID },
+            set: { isPresented in
+                if !isPresented, telemetryPopoverTarget?.id == sessionID {
+                    telemetryPopoverTarget = nil
+                }
+            }
+        )
+    }
+
+    /// Capsule text for one active mission session. Keeps the context
+    /// occupancy (percent when a window is known, otherwise compact tokens)
+    /// and always names the explicit compaction count, including 压0.
+    private func missionSessionCapsuleText(_ telemetry: SessionTelemetry) -> String {
+        guard telemetry.isUsable else { return "" }
+        var parts: [String] = []
+        if let percent = telemetry.contextUsedPercent {
+            parts.append(HumanPresentation.contextPercentText(percent))
+        } else if telemetry.contextUsedTokens > 0 {
+            parts.append(HumanPresentation.compactTokenCount(telemetry.contextUsedTokens))
+        }
+        parts.append("压\(telemetry.compactionCount)")
+        return parts.joined(separator: " · ")
     }
 
     private func sessionColor(_ session: SessionSnapshot) -> Color {
@@ -282,6 +375,15 @@ struct MissionChatView: View {
                 composerNotice("离线中 · 暂不可发送或拍板", systemImage: "wifi.slash", tint: .orange)
             }
             HStack(alignment: .bottom, spacing: 8) {
+                Button {
+                    showingDispatchSheet = true
+                } label: {
+                    Label("派发任务", systemImage: "paperplane.fill")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .disabled(!store.canWrite || isArchived)
+                .help("选择执行角色、会话、权限档位并派发任务")
                 TextField(isArchived ? "已归档，仅可查看历史记录" : "发消息到本群…", text: $draft, axis: .vertical)
                     .textFieldStyle(.roundedBorder)
                     .lineLimit(1...4)
@@ -447,7 +549,11 @@ private struct MessageRow: View {
     private var messageContent: some View {
         switch message.kind {
         case PigeonMessageKind.gateCard:
-            GateCardView(store: store, message: message)
+            if store.gate(for: message)?.kind == "risk" {
+                ElevatedRiskGateCardView(store: store, message: message)
+            } else {
+                GateCardView(store: store, message: message)
+            }
         case PigeonMessageKind.reportArtifact:
             ArtifactCardView(store: store, message: message)
         default:
@@ -461,8 +567,208 @@ private struct MessageRow: View {
         if message.kind == PigeonMessageKind.commandDispatch,
            let dispatch = message.dispatchBody {
             let slot = HumanPresentation.roleDisplayName(slot: dispatch.slot, roles: store.roles)
-            return "派发给 \(slot) · \(dispatch.objectiveRef)"
+            let details = message.dispatchDisplayDetails
+            var lines: [String] = []
+            let engine = details?.providerKind.map { kind in
+                HumanPresentation.quotaProviderDisplayName(kind)
+            }
+            let permission = details?.permissionTier.map { tier in
+                HumanPresentation.workspacePermissionDisplayName(tier)
+            }
+            let heading = [engine, permission].compactMap { value in value }.joined(separator: " · ")
+            lines.append(
+                "派发给 \(slot)" + (heading.isEmpty ? "" : " · \(heading)") +
+                    " · \(dispatch.objectiveRef)"
+            )
+            if let nativeID = details?.nativeSessionID, !nativeID.isEmpty {
+                lines.append("续接会话 · \(String(nativeID.prefix(12)))")
+            }
+            if let prompt = details?.prompt, !prompt.isEmpty {
+                lines.append(prompt)
+            }
+            return lines.joined(separator: "\n")
         }
         return MessagePresentation.fallbackText(for: message)
+    }
+}
+
+/// Lightweight tap target for one active seat capsule. All values are read
+/// from the store at render time so the popover follows the latest telemetry.
+private struct MissionSessionContextPopover: View {
+    @ObservedObject var store: PigeonStore
+    let missionID: String
+    let sessionID: String
+
+    private var session: SessionSnapshot? {
+        store.state.sessions.first { candidate in candidate.id == sessionID }
+    }
+
+    private var telemetry: SessionTelemetry? {
+        guard let session else { return nil }
+        return store.missionTelemetry(missionID: missionID, slot: session.slot)
+    }
+
+    private var slot: String {
+        session?.slot ?? telemetry?.slot ?? ""
+    }
+
+    private var roleName: String {
+        guard !slot.isEmpty else { return "未知角色" }
+        return HumanPresentation.roleDisplayName(slot: slot, roles: store.roles)
+    }
+
+    private var engineName: String {
+        if let provider = telemetry?.provider, !provider.isEmpty {
+            return HumanPresentation.quotaProviderDisplayName(provider)
+        }
+        if let role = store.roles.first(where: { candidate in candidate.slot == slot }),
+           let kind = role.providerKind, !kind.isEmpty {
+            return HumanPresentation.quotaProviderDisplayName(kind)
+        }
+        return "未知引擎"
+    }
+
+    private var shortSessionID: String {
+        let raw = telemetry?.sessionID ?? session?.id ?? sessionID
+        return String(raw.prefix(12))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("当前会话上下文健康度")
+                .font(.headline)
+
+            HStack(spacing: 8) {
+                if !slot.isEmpty {
+                    RoleAvatar(slot: slot, roles: store.roles)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(roleName)
+                        .font(.callout.weight(.semibold))
+                    Text(engineName)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+            }
+
+            Text("当前会话 \(shortSessionID)")
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+
+            if let telemetry, telemetry.isUsable {
+                usableContent(telemetry)
+            } else {
+                unavailableContent(telemetry)
+            }
+        }
+        .padding(16)
+        .frame(minWidth: 300, idealWidth: 330, maxWidth: 380, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private func usableContent(_ telemetry: SessionTelemetry) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if telemetry.contextWindow > 0, telemetry.contextUsedPercent != nil {
+                ProgressView(value: telemetry.contextFraction ?? 0)
+                    .progressViewStyle(.linear)
+                    .tint(healthColor(telemetry.healthTier))
+            }
+
+            Text("上下文占用：\(HumanPresentation.contextUsageSummary(for: telemetry))")
+                .font(.callout.monospacedDigit())
+                .fixedSize(horizontal: false, vertical: true)
+
+            Text("Token 用量：\(HumanPresentation.tokenUsageSummary(for: telemetry))")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Text("显式压缩 \(telemetry.compactionCount) 次")
+                .font(.callout.weight(.semibold))
+
+            if let at = telemetry.lastCompactedAt, !at.isEmpty {
+                Text("最近压缩：\(HumanPresentation.shortTimestamp(at))")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("最近压缩：暂无记录")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Divider()
+
+            HStack(spacing: 6) {
+                Text("上下文健康度")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                StatusPill(
+                    text: HumanPresentation.contextHealthLabel(telemetry.healthTier),
+                    color: healthColor(telemetry.healthTier)
+                )
+                Spacer(minLength: 0)
+            }
+
+            Text(healthReminder(telemetry))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Text("仅提醒：不会自动切换或重启当前会话。")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+
+            if let sampledAt = telemetry.sampledAt, !sampledAt.isEmpty {
+                Text("本地更新于 \(HumanPresentation.shortTimestamp(sampledAt))")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+            if let note = telemetry.note, !note.isEmpty {
+                Text(note)
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let nativeRef = telemetry.nativeRef, !nativeRef.isEmpty {
+                Text("原生会话 \(nativeRef)")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.tertiary)
+                    .textSelection(.enabled)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func unavailableContent(_ telemetry: SessionTelemetry?) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("暂未采集到该会话的本地上下文日志")
+                .font(.callout.weight(.semibold))
+            if let note = telemetry?.note, !note.isEmpty {
+                Text(note)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Text("该会话尚未产出本地会话引用，或本地日志暂不可读。这里不会用其他会话或全局数据代替。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func healthReminder(_ telemetry: SessionTelemetry) -> String {
+        if let reason = telemetry.healthReason, !reason.isEmpty { return reason }
+        return HumanPresentation.contextHealthExplanation(telemetry.healthTier)
+    }
+
+    private func healthColor(_ tier: String) -> Color {
+        switch tier {
+        case TelemetryHealthTier.healthy.rawValue: return .green
+        case TelemetryHealthTier.attention.rawValue: return .orange
+        case TelemetryHealthTier.recommended.rawValue: return .red
+        default: return .secondary
+        }
     }
 }

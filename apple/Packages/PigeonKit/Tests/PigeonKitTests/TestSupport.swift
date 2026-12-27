@@ -139,6 +139,11 @@ final class FakeHTTPTransport: PigeonHTTPTransport {
     var quotasHandler: (() async throws -> QuotaList)?
     var telemetryCalls = 0
     var telemetryHandler: (() async throws -> TelemetryList)?
+    var scopedTelemetryHandler: ((String?) async throws -> TelemetryList)?
+    var missionTelemetryCalls: [String] = []
+    var missionTelemetryHandler: ((String) async throws -> MissionTelemetryList)?
+    var workspaceSessionsCalls: [String] = []
+    var workspaceSessionsHandler: ((String) async throws -> WorkspaceSessionList)?
     var commandHandler: ((DeviceCommand) async throws -> CommandResponse)?
     var stopHandler: ((String, String) async throws -> StopResponse)?
     var pairHandler: ((String, String, String) async throws -> PairCompleteResponse)?
@@ -176,6 +181,37 @@ final class FakeHTTPTransport: PigeonHTTPTransport {
         telemetryCalls += 1
         guard let telemetryHandler else { return .empty }
         return try await telemetryHandler()
+    }
+
+    func telemetry(workspaceKey: String?) async throws -> TelemetryList {
+        if let scopedTelemetryHandler {
+            return try await scopedTelemetryHandler(workspaceKey)
+        }
+        guard let workspaceKey, !workspaceKey.isEmpty else {
+            return try await telemetry()
+        }
+        telemetryCalls += 1
+        guard let telemetryHandler else { return .empty }
+        let list = try await telemetryHandler()
+        return TelemetryList(
+            v: list.v, generatedAt: list.generatedAt, telemetry: list.telemetry,
+            scope: "global", workspaceKey: workspaceKey,
+            fallbackReason: "transport_fallback"
+        )
+    }
+
+    func missionTelemetry(missionID: String) async throws -> MissionTelemetryList {
+        missionTelemetryCalls.append(missionID)
+        if let missionTelemetryHandler {
+            return try await missionTelemetryHandler(missionID)
+        }
+        return MissionTelemetryList.empty(missionID: missionID)
+    }
+
+    func workspaceSessions(workspaceKey: String) async throws -> WorkspaceSessionList {
+        workspaceSessionsCalls.append(workspaceKey)
+        if let workspaceSessionsHandler { return try await workspaceSessionsHandler(workspaceKey) }
+        return WorkspaceSessionList(workspaceKey: workspaceKey)
     }
 
     func command(_ command: DeviceCommand) async throws -> CommandResponse {

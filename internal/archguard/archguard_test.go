@@ -317,6 +317,8 @@ func TestMCPIsStatelessAndDoesNotWriteLogsToStdout(t *testing.T) {
 			dep == "pigeon/internal/api" || strings.HasPrefix(dep, "pigeon/internal/api/"),
 			dep == "pigeon/internal/quota" || strings.HasPrefix(dep, "pigeon/internal/quota/"),
 			dep == "pigeon/internal/telemetry" || strings.HasPrefix(dep, "pigeon/internal/telemetry/"),
+			dep == "pigeon/internal/adapter" || strings.HasPrefix(dep, "pigeon/internal/adapter/"),
+			dep == "pigeon/internal/discovery" || strings.HasPrefix(dep, "pigeon/internal/discovery/"),
 			dep == "pigeon/internal/uds",
 			dep == "github.com/coder/websocket" || strings.HasPrefix(dep, "github.com/coder/websocket/"),
 			dep == "modernc.org/sqlite" || strings.HasPrefix(dep, "modernc.org/sqlite/"):
@@ -334,7 +336,8 @@ func TestWave2NetworkBoundaryIsConfinedToAPI(t *testing.T) {
 	routeLiterals := []string{
 		"/v0/snapshot", "/v0/events", "/v0/events/ws", "/v0/artifacts/",
 		"/v0/quotas", "/v0/telemetry", "/v0/commands", "/v0/stop", "/v0/pair/complete",
-		"/v0/missions/{id}/messages", "/v0/devices/apns",
+		"/v0/missions/{id}/messages", "/v0/missions/{id}/telemetry", "/v0/devices/apns",
+		"/v0/workspaces/",
 	}
 	foundRoutes := map[string]bool{}
 	apiPrefix := filepath.ToSlash(filepath.Join("internal", "api")) + "/"
@@ -386,7 +389,7 @@ func TestWave2NetworkBoundaryIsConfinedToAPI(t *testing.T) {
 		}
 	}
 	apiSrc := sourceOf(t, root, "internal/api")
-	for _, needle := range []string{"ValidateBindAddr", "IsUnspecified", "authed", "handleWS", "handleStop", "handlePairComplete", "handleDeviceAPNS"} {
+	for _, needle := range []string{"ValidateBindAddr", "IsUnspecified", "authed", "handleWS", "handleStop", "handlePairComplete", "handleDeviceAPNS", "handleWorkspaceSessions", "handleMissionTelemetry"} {
 		if !strings.Contains(apiSrc, needle) {
 			t.Errorf("internal/api is missing expected Wave 2 guard/selector %q", needle)
 		}
@@ -423,6 +426,9 @@ func TestWave2NetworkBoundaryIsConfinedToAPI(t *testing.T) {
 	// Wave 3a adds exactly one read-only route; it must stay inside authed.
 	if !strings.Contains(apiServerSrc, `mux.HandleFunc("GET /v0/missions/{id}/messages", s.authed(s.handleMissionMessages))`) {
 		t.Error("GET /v0/missions/{id}/messages must be registered inside s.authed(...)")
+	}
+	if !strings.Contains(apiServerSrc, `mux.HandleFunc("GET /v0/workspaces/{key}/sessions", s.authed(s.handleWorkspaceSessions))`) {
+		t.Error("GET /v0/workspaces/{key}/sessions must be registered inside s.authed(...)")
 	}
 }
 
@@ -616,6 +622,24 @@ func TestTelemetryBoundaryIsReadOnlyAndIsolated(t *testing.T) {
 	}
 	if !strings.Contains(apiSrc, "s.telemetry.Snapshot()") {
 		t.Error("GET /v0/telemetry must read the in-memory Aggregator cache")
+	}
+	if !strings.Contains(apiSrc, `mux.HandleFunc("GET /v0/missions/{id}/telemetry", s.authed(s.handleMissionTelemetry))`) {
+		t.Error("GET /v0/missions/{id}/telemetry must be registered inside s.authed(...)")
+	}
+	handlerStart := strings.Index(apiSrc, "func (s *Server) handleMissionTelemetry")
+	if handlerStart < 0 {
+		t.Fatal("internal/api/server.go is missing handleMissionTelemetry")
+	}
+	handlerSrc := apiSrc[handlerStart:]
+	if next := strings.Index(handlerSrc[len("func (s *Server) handleMissionTelemetry"):], "\nfunc "); next >= 0 {
+		handlerSrc = handlerSrc[:len("func (s *Server) handleMissionTelemetry")+next]
+	}
+	if !strings.Contains(handlerSrc, "ListMissionActiveSessions") ||
+		!strings.Contains(handlerSrc, "SnapshotForSession") {
+		t.Error("mission telemetry must enumerate active sessions and sample each exact native session")
+	}
+	if strings.Contains(handlerSrc, ".Snapshot()") {
+		t.Error("mission telemetry must never fall back to the global telemetry cache")
 	}
 }
 
@@ -985,5 +1009,229 @@ func TestWave3bApplePushEntitlementsAndDependencyBoundaries(t *testing.T) {
 	}
 	if !strings.Contains(mustReadFile(t, root, "internal/apns/client.go"), "api.sandbox.push.apple.com") {
 		t.Error("internal/apns/client.go is missing the APNs sandbox endpoint")
+	}
+}
+
+// INV-1 also covers the storage layer. Neither production code nor tests may
+// introduce a named engine/model token that would pull provider policy into
+// the neutral schema or DAO.
+func TestStoreHasNoHarnessModelCoupling(t *testing.T) {
+	root := rootDir(t)
+	files := loadGoFiles(t, root, "internal/store", false, true)
+	if len(files) < 4 {
+		t.Fatalf("expected store source + tests, found only %d Go files", len(files))
+	}
+	forbidden := regexp.MustCompile(`(?i)(^|[^a-z0-9])(neon|astra|m4|dsf|codex|agy|minimax|magpie)([^a-z0-9]|$)`)
+	for _, f := range files {
+		if m := forbidden.Find(f.src); m != nil {
+			t.Errorf("%s contains a forbidden model/Harness coupling token %q", f.path, m)
+		}
+	}
+}
+
+// Wave 4b-1 discovery is an isolated read-only leaf. SQLite must be opened via
+// the immutable URI and production code may not contain a write path. The
+// adapter package is likewise a leaf over protocol + stdlib and must retain
+// the process-group termination mechanisms.
+func TestWave4b1DiscoveryAndAdapterBoundaries(t *testing.T) {
+	root := rootDir(t)
+	forbiddenPathTokens := []string{".gemini/", ".codex/", ".dsh/", ".minimax/"}
+
+	discoveryFiles := loadGoFiles(t, root, "internal/discovery", false, false)
+	if len(discoveryFiles) == 0 {
+		t.Fatal("no non-test internal/discovery Go files found")
+	}
+	for _, f := range discoveryFiles {
+		if bytes.Contains(f.src, []byte("os.Setenv")) || bytes.Contains(f.src, []byte("os.Unsetenv")) {
+			t.Errorf("%s mutates the process environment", f.path)
+		}
+		if bytes.Contains(f.src, []byte("os.WriteFile")) || bytes.Contains(f.src, []byte("os.Create")) ||
+			bytes.Contains(f.src, []byte("os.Remove")) || bytes.Contains(f.src, []byte("os.Rename")) ||
+			bytes.Contains(f.src, []byte("os.Mkdir")) {
+			t.Errorf("%s contains a filesystem write hook", f.path)
+		}
+		for _, imp := range f.f.Imports {
+			p := importPath(imp)
+			switch {
+			case p == "pigeon/internal/protocol":
+			case p == "modernc.org/sqlite":
+			case isStdlib(p) && p != "net/http" && p != "os/exec":
+			default:
+				t.Errorf("%s imports forbidden discovery dependency %q", f.path, p)
+			}
+		}
+		for _, forbidden := range []string{`"pigeon/internal/adapter"`, `"pigeon/internal/core"`, `"pigeon/internal/store"`, `"pigeon/internal/telemetry"`} {
+			if strings.Contains(string(f.src), forbidden) {
+				t.Errorf("%s contains forbidden import literal %s", f.path, forbidden)
+			}
+		}
+		upper := strings.ToUpper(string(f.src))
+		for _, writeKeyword := range []string{"INSERT INTO", "UPDATE ", "DELETE FROM", "CREATE TABLE", "DROP TABLE"} {
+			if strings.Contains(upper, writeKeyword) {
+				t.Errorf("%s contains SQL write keyword %q", f.path, writeKeyword)
+			}
+		}
+	}
+	discoverySrc := sourceOf(t, root, "internal/discovery")
+	if !strings.Contains(discoverySrc, "mode=ro&immutable=1") {
+		t.Error("internal/discovery is missing the immutable SQLite DSN literal")
+	}
+
+	adapterFiles := loadGoFiles(t, root, "internal/adapter", false, false)
+	if len(adapterFiles) == 0 {
+		t.Fatal("no non-test internal/adapter Go files found")
+	}
+	for _, f := range adapterFiles {
+		for _, imp := range f.f.Imports {
+			p := importPath(imp)
+			if p == "pigeon/internal/protocol" || isStdlib(p) {
+				continue
+			}
+			t.Errorf("%s imports forbidden adapter dependency %q", f.path, p)
+		}
+		for _, needle := range []string{"os.Setenv", "os.Unsetenv", "ProxyFromEnvironment"} {
+			if bytes.Contains(f.src, []byte(needle)) {
+				t.Errorf("%s contains forbidden environment hook %q", f.path, needle)
+			}
+		}
+		for _, badPath := range forbiddenPathTokens {
+			if bytes.Contains(f.src, []byte(badPath)) {
+				t.Errorf("%s references a Harness global config path %q", f.path, badPath)
+			}
+		}
+	}
+	adapterSrc := sourceOf(t, root, "internal/adapter")
+	for _, needle := range []string{
+		"Setpgid: true", "syscall.Kill(-p.pid, syscall.SIGTERM)", "syscall.Kill(-p.pid, syscall.SIGKILL)",
+		"killGrace", "5 * time.Second", "noProxyValue", "NO_PROXY",
+	} {
+		if !strings.Contains(adapterSrc, needle) {
+			t.Errorf("internal/adapter is missing required isolation mechanism %q", needle)
+		}
+	}
+	if strings.Contains(adapterSrc, `"pigeon/internal/core"`) || strings.Contains(adapterSrc, `"pigeon/internal/store"`) {
+		t.Error("internal/adapter must reach the Hub only through its structural interface")
+	}
+
+	mainSrc := mustReadFile(t, root, "cmd/pigeond/main.go")
+	for _, needle := range []string{
+		`"codex-bin"`, `"agy-bin"`, "adapter.NewManager", "adapter.NewCodexRunner",
+		"adapter.NewAgyRunner", "discovery.NewScanner", "runnerManager.Attach()", "Discovery: scanner",
+	} {
+		if !strings.Contains(mainSrc, needle) {
+			t.Errorf("cmd/pigeond/main.go is missing Wave 4b-1 wiring %q", needle)
+		}
+	}
+	// Wave 4b-1.5 restores one narrow process-level loopback fallback in
+	// main(): exactly the two NO_PROXY pins and nothing else. Children and
+	// transports still own their isolated environment / Proxy function.
+	mainStart := strings.Index(mainSrc, "func main() {")
+	mainEnd := len(mainSrc)
+	if mainStart >= 0 {
+		if next := strings.Index(mainSrc[mainStart:], "\nfunc "); next >= 0 {
+			mainEnd = mainStart + next
+		}
+	}
+	for _, needle := range []string{
+		`_ = os.Setenv("NO_PROXY", noProxyValue)`,
+		`_ = os.Setenv("no_proxy", noProxyValue)`,
+	} {
+		if strings.Count(mainSrc, needle) != 1 {
+			t.Errorf("cmd/pigeond/main.go must contain exactly one %q", needle)
+		}
+		at := strings.Index(mainSrc, needle)
+		if mainStart < 0 || at < mainStart || at > mainEnd {
+			t.Errorf("cmd/pigeond/main.go NO_PROXY pin %q must live inside main()", needle)
+		}
+	}
+	if strings.Count(mainSrc, "os.Setenv(") != 2 || strings.Contains(mainSrc, "os.Unsetenv") {
+		t.Error("cmd/pigeond/main.go may only restore the two process-level NO_PROXY pins")
+	}
+	apiSrc := mustReadFile(t, root, "internal/api/server.go")
+	if !strings.Contains(apiSrc, `mux.HandleFunc("GET /v0/workspaces/{key}/sessions", s.authed(s.handleWorkspaceSessions))`) {
+		t.Error("workspace sessions route is not inside s.authed")
+	}
+	if !strings.Contains(apiSrc, "SnapshotForSession") {
+		t.Error("workspace telemetry scope must use the optional session-level telemetry helper")
+	}
+}
+
+// Wave 4b-1.5 keeps the two telemetry dimensions apart: the global page is
+// cloud subscription quota only, while each mission chat binds every active
+// seat capsule to that mission's exact active-session telemetry.
+func TestWave4b15MissionTelemetryDimensions(t *testing.T) {
+	root := rootDir(t)
+	quotaSrc := mustReadFile(t, root, "apple/Packages/PigeonKit/Sources/PigeonKit/UI/QuotaView.swift")
+	for _, needle := range []string{
+		`.navigationTitle("全局额度")`,
+		`Text("云端订阅额度暂未开放")`,
+		"store.quotas",
+	} {
+		if !strings.Contains(quotaSrc, needle) {
+			t.Errorf("QuotaView is missing the pure global quota surface %q", needle)
+		}
+	}
+	for _, forbidden := range []string{
+		"本地上下文与用量", "refreshTelemetry", "store.telemetry", "contextHealthLabel", "compactionSummary",
+	} {
+		if strings.Contains(quotaSrc, forbidden) {
+			t.Errorf("QuotaView still mixes local session telemetry %q into the global page", forbidden)
+		}
+	}
+	rootSrc := mustReadFile(t, root, "apple/Packages/PigeonKit/Sources/PigeonKit/UI/PigeonRootView.swift")
+	if !strings.Contains(rootSrc, `Label("全局额度", systemImage: "gauge.with.needle")`) {
+		t.Error("macOS sidebar must restore the 全局额度 entry")
+	}
+
+	chatSrc := mustReadFile(t, root, "apple/Packages/PigeonKit/Sources/PigeonKit/UI/MissionChatView.swift")
+	for _, needle := range []string{
+		"refreshMissionTelemetry(missionID:",
+		"missionTelemetry(missionID:",
+		"当前会话上下文健康度",
+		"暂未采集到该会话的本地上下文日志",
+		`压\(telemetry.compactionCount)`,
+		`显式压缩 \(telemetry.compactionCount) 次`,
+		"contextHealthLabel",
+		".popover(",
+	} {
+		if !strings.Contains(chatSrc, needle) {
+			t.Errorf("MissionChatView is missing per-session telemetry UI %q", needle)
+		}
+	}
+	for _, forbidden := range []string{
+		"refreshWorkspaceTelemetry", "workspaceTelemetryByKey", "store.telemetry(for:",
+	} {
+		if strings.Contains(chatSrc, forbidden) {
+			t.Errorf("MissionChatView still reads global/workspace telemetry %q", forbidden)
+		}
+	}
+
+	transportSrc := mustReadFile(t, root, "apple/Packages/PigeonKit/Sources/PigeonKit/Transport/PigeonHTTPClient.swift")
+	for _, needle := range []string{
+		"func missionTelemetry(missionID: String) async throws -> MissionTelemetryList",
+		`"/v0/missions/\(escape(missionID))/telemetry"`,
+	} {
+		if !strings.Contains(transportSrc, needle) {
+			t.Errorf("PigeonHTTPTransport is missing the mission telemetry read %q", needle)
+		}
+	}
+	storeSrc := mustReadFile(t, root, "apple/Packages/PigeonKit/Sources/PigeonKit/State/PigeonStore.swift")
+	for _, needle := range []string{
+		"@Published public private(set) var missionTelemetryByMission: [String: [SessionTelemetry]] = [:]",
+		"public func refreshMissionTelemetry(missionID: String) async",
+		"public func missionTelemetry(missionID: String, slot: String) -> SessionTelemetry?",
+		"missionTelemetryByMission.removeValue(forKey: deletedID)",
+	} {
+		if !strings.Contains(storeSrc, needle) {
+			t.Errorf("PigeonStore is missing the mission telemetry cache surface %q", needle)
+		}
+	}
+	modelsSrc := mustReadFile(t, root, "apple/Packages/PigeonKit/Sources/PigeonKit/Models/PigeonModels.swift")
+	for _, needle := range []string{
+		"public struct MissionTelemetryList", `case sessionID = "session_id"`,
+	} {
+		if !strings.Contains(modelsSrc, needle) {
+			t.Errorf("PigeonModels is missing the mission telemetry model %q", needle)
+		}
 	}
 }

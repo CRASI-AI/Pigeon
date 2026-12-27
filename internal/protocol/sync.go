@@ -6,15 +6,16 @@ import "encoding/json"
 // clients. It intentionally carries only control-plane identity: no bearer
 // tokens, token hashes, host paths or quota balances.
 type Snapshot struct {
-	V           string            `json:"v"`
-	StreamID    string            `json:"stream_id"`
-	HighWater   int64             `json:"high_water"`
-	GeneratedAt string            `json:"generated_at"`
-	Control     SnapshotControl   `json:"control"`
-	Missions    []MissionSnapshot `json:"missions"`
-	Sessions    []SessionSnapshot `json:"sessions"`
-	Gates       []GateSnapshot    `json:"gates"`
-	Roles       []RoleProfile     `json:"roles,omitempty"`
+	V                 string             `json:"v"`
+	StreamID          string             `json:"stream_id"`
+	HighWater         int64              `json:"high_water"`
+	GeneratedAt       string             `json:"generated_at"`
+	Control           SnapshotControl    `json:"control"`
+	Missions          []MissionSnapshot  `json:"missions"`
+	Sessions          []SessionSnapshot  `json:"sessions"`
+	Gates             []GateSnapshot     `json:"gates"`
+	Roles             []RoleProfile      `json:"roles,omitempty"`
+	WorkspaceBindings []WorkspaceBinding `json:"workspace_bindings"`
 }
 
 type SnapshotControl struct {
@@ -196,47 +197,56 @@ type UpdateAPNSRequest struct {
 // expected_rev means: create_mission -> 0; post/dispatch -> missions.rev;
 // decide -> gates.rev; rearm -> control.rev (with expected_epoch).
 type DeviceCommand struct {
-	V              string `json:"v,omitempty"`
-	MsgID          string `json:"msg_id"`
-	Action         string `json:"action"`
-	ExpectedRev    int64  `json:"expected_rev"`
-	MissionID      string `json:"mission_id,omitempty"`
-	Title          string `json:"title,omitempty"`
-	WorkspaceKey   string `json:"workspace_key,omitempty"`
-	TemplateRef    string `json:"template_ref,omitempty"`
-	Text           string `json:"text,omitempty"`
-	GateID         string `json:"gate_id,omitempty"`
-	Subject        string `json:"subject,omitempty"`
-	Decision       string `json:"decision,omitempty"`
-	ReplyText      string `json:"reply_text,omitempty"`
-	SelectedOption string `json:"selected_option,omitempty"`
-	Slot           string `json:"slot,omitempty"`
-	ObjectiveRef   string `json:"objective_ref,omitempty"`
-	ExpectedEpoch  int64  `json:"expected_epoch,omitempty"`
-	DisplayName    string `json:"display_name,omitempty"`
-	Description    string `json:"description,omitempty"`
-	ColorToken     string `json:"color_token,omitempty"`
-	ProviderKind   string `json:"provider_kind,omitempty"`
-	SortOrder      *int   `json:"sort_order,omitempty"`
-	Enabled        *bool  `json:"enabled,omitempty"`
+	V                          string            `json:"v,omitempty"`
+	MsgID                      string            `json:"msg_id"`
+	Action                     string            `json:"action"`
+	ExpectedRev                int64             `json:"expected_rev"`
+	MissionID                  string            `json:"mission_id,omitempty"`
+	Title                      string            `json:"title,omitempty"`
+	WorkspaceKey               string            `json:"workspace_key,omitempty"`
+	TemplateRef                string            `json:"template_ref,omitempty"`
+	Text                       string            `json:"text,omitempty"`
+	GateID                     string            `json:"gate_id,omitempty"`
+	Subject                    string            `json:"subject,omitempty"`
+	Decision                   string            `json:"decision,omitempty"`
+	ReplyText                  string            `json:"reply_text,omitempty"`
+	SelectedOption             string            `json:"selected_option,omitempty"`
+	Slot                       string            `json:"slot,omitempty"`
+	ObjectiveRef               string            `json:"objective_ref,omitempty"`
+	ExpectedEpoch              int64             `json:"expected_epoch,omitempty"`
+	DisplayName                string            `json:"display_name,omitempty"`
+	Description                string            `json:"description,omitempty"`
+	ColorToken                 string            `json:"color_token,omitempty"`
+	ProviderKind               string            `json:"provider_kind,omitempty"`
+	SortOrder                  *int              `json:"sort_order,omitempty"`
+	Enabled                    *bool             `json:"enabled,omitempty"`
+	PermissionTier             string            `json:"permission_tier,omitempty"`
+	NativeRef                  string            `json:"native_ref,omitempty"`
+	WorkspacePrimaryPath       string            `json:"workspace_primary_path,omitempty"`
+	WorkspaceExtraPaths        []string          `json:"workspace_extra_paths,omitempty"`
+	WorkspaceProviderHints     map[string]string `json:"workspace_provider_hints,omitempty"`
+	WorkspaceDefaultPermission string            `json:"workspace_default_permission,omitempty"`
 }
 
 const (
-	CommandCreateMission  = "create_mission"
-	CommandPost           = "post"
-	CommandDispatch       = "dispatch"
-	CommandDecide         = "decide"
-	CommandRearm          = "rearm"
-	CommandArchiveMission = "archive_mission"
-	CommandDeleteMission  = "delete_mission"
-	CommandUpsertRole     = "upsert_role"
-	CommandDeleteRole     = "delete_role"
+	CommandCreateMission   = "create_mission"
+	CommandPost            = "post"
+	CommandDispatch        = "dispatch"
+	CommandDecide          = "decide"
+	CommandRearm           = "rearm"
+	CommandArchiveMission  = "archive_mission"
+	CommandDeleteMission   = "delete_mission"
+	CommandUpsertRole      = "upsert_role"
+	CommandDeleteRole      = "delete_role"
+	CommandUpsertWorkspace = "upsert_workspace"
+	CommandDeleteWorkspace = "delete_workspace"
 )
 
 var CommandActions = []string{
 	CommandCreateMission, CommandPost, CommandDispatch, CommandDecide, CommandRearm,
 	CommandArchiveMission, CommandDeleteMission,
 	CommandUpsertRole, CommandDeleteRole,
+	CommandUpsertWorkspace, CommandDeleteWorkspace,
 }
 
 func ValidCommandAction(action string) bool {

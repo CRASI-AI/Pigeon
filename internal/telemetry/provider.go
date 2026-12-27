@@ -36,6 +36,105 @@ type Provider interface {
 	Snapshot(ctx context.Context) protocol.SessionTelemetry
 }
 
+// sessionSnapshotter is an optional helper implemented by concrete readers.
+// Provider stays intentionally single-method so the background Aggregator and
+// the existing zero-argument global contract are unchanged.
+type sessionSnapshotter interface {
+	SnapshotForSession(ctx context.Context, sessionID string) protocol.SessionTelemetry
+}
+
+func canonicalTelemetryProvider(name string) string {
+	value := strings.ToLower(strings.TrimSpace(name))
+	switch value {
+	case "dsf":
+		return "dsh"
+	case "m4":
+		return "mcode"
+	case "antigravity":
+		return "agy"
+	default:
+		return value
+	}
+}
+
+func candidateMatchesSession(text, sessionID string) bool {
+	id := strings.ToLower(strings.TrimSpace(sessionID))
+	if id == "" {
+		return false
+	}
+	haystack := strings.ToLower(text)
+	if strings.Contains(haystack, id) {
+		return true
+	}
+	short := strings.ToLower(shortUUIDRef(sessionID))
+	return len(short) >= 6 && strings.Contains(haystack, short)
+}
+
+// SnapshotForSession attempts a read-only sample for one known native session
+// reference. It uses the same bounded timeout as a background refresh and
+// never mutates the cache used by Snapshot(). The boolean reports whether a
+// matching telemetry provider entry was actually called.
+func (a *Aggregator) SnapshotForSession(ctx context.Context, providerName, sessionID string) (protocol.SessionTelemetry, bool) {
+	want := canonicalTelemetryProvider(providerName)
+	if want == "" || strings.TrimSpace(sessionID) == "" {
+		return protocol.SessionTelemetry{}, false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	a.mu.RLock()
+	entries := append([]aggregatorEntry(nil), a.entries...)
+	timeout := a.timeout
+	now := a.now()
+	a.mu.RUnlock()
+	for _, entry := range entries {
+		if canonicalTelemetryProvider(entry.providerName) != want {
+			continue
+		}
+		source, ok := entry.provider.(sessionSnapshotter)
+		if !ok {
+			continue
+		}
+		if timeout <= 0 {
+			timeout = defaultRefreshTimeout
+		}
+		if timeout > maxRefreshTimeout {
+			timeout = maxRefreshTimeout
+		}
+		cctx, cancel := context.WithTimeout(ctx, timeout)
+		resultCh := make(chan protocol.SessionTelemetry, 1)
+		go func() {
+			resultCh <- source.SnapshotForSession(cctx, sessionID)
+		}()
+		var fresh protocol.SessionTelemetry
+		select {
+		case fresh = <-resultCh:
+		case <-cctx.Done():
+			fresh = protocol.SessionTelemetry{
+				Provider: entry.providerName, Status: protocol.TelemetryStatusUnavailable,
+				HealthTier: protocol.HealthTierUnknown, Source: entry.providerName,
+				Note: "session telemetry timed out",
+			}
+		}
+		cancel()
+		if fresh.Slot == "" {
+			fresh.Slot = entry.slot
+		}
+		if fresh.Provider == "" {
+			fresh.Provider = entry.providerName
+		}
+		if fresh.Source == "" {
+			fresh.Source = entry.providerName
+		}
+		if fresh.SampledAt == "" {
+			fresh.SampledAt = now.UTC().Format(time.RFC3339)
+		}
+		applyHealth(&fresh)
+		return fresh, true
+	}
+	return protocol.SessionTelemetry{}, false
+}
+
 // EmptyProvider is an honest placeholder for role engines without a local
 // telemetry reader. It never invents context usage or compaction counts.
 type EmptyProvider struct {

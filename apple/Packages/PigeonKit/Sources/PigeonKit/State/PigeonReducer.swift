@@ -14,6 +14,7 @@ public struct PigeonState: Equatable, Sendable {
     public var sessions: [SessionSnapshot] = []
     public var gates: [String: GateSnapshot] = [:]
     public var roles: [RoleProfile] = []
+    public var workspaceBindings: [WorkspaceBinding] = []
     public var messagesByMission: [String: [MessageView]] = [:]
     /// Exact-seq dedup; late/out-of-order events are still applied at most once.
     public var appliedSeqs: Set<Int64> = []
@@ -57,6 +58,7 @@ public enum PigeonReducer {
         state.missions = snapshot.missions
         state.sessions = snapshot.sessions
         state.roles = sortedRoles(snapshot.roles)
+        state.workspaceBindings = sortedWorkspaceBindings(snapshot.workspaceBindings)
         for gate in snapshot.gates {
             upsertGate(gate, into: &state)
         }
@@ -241,6 +243,18 @@ public enum PigeonReducer {
             if !slot.isEmpty {
                 apply(deletedRoleSlot: slot, to: &state)
             }
+        case "workspace.upserted":
+            if let binding = event.projection?.decoded(WorkspaceBinding.self) {
+                apply(upsertedWorkspaceBinding: binding, to: &state)
+            } else {
+                effects.snapshotRefresh = true
+            }
+        case "workspace.deleted":
+            let projectionKey = event.projection?.objectValue?["workspace_key"]?.stringValue ?? ""
+            let key = event.entityRef.isEmpty ? projectionKey : event.entityRef
+            if !key.isEmpty {
+                apply(deletedWorkspaceKey: key, to: &state)
+            }
         default:
             break
         }
@@ -350,6 +364,20 @@ public enum PigeonReducer {
         state.roles = sortedRoles(state.roles)
     }
 
+    public static func apply(upsertedWorkspaceBinding binding: WorkspaceBinding, to state: inout PigeonState) {
+        if let index = state.workspaceBindings.firstIndex(where: { existing in existing.workspaceKey == binding.workspaceKey }) {
+            if state.workspaceBindings[index].rev > binding.rev { return }
+            state.workspaceBindings[index] = binding
+        } else {
+            state.workspaceBindings.append(binding)
+        }
+        state.workspaceBindings = sortedWorkspaceBindings(state.workspaceBindings)
+    }
+
+    public static func apply(deletedWorkspaceKey key: String, to state: inout PigeonState) {
+        state.workspaceBindings.removeAll { binding in binding.workspaceKey == key }
+    }
+
     // MARK: Upserts
 
     private static func sorted(_ messages: [MessageView]) -> [MessageView] {
@@ -364,6 +392,10 @@ public enum PigeonReducer {
             if lhs.sortOrder != rhs.sortOrder { return lhs.sortOrder < rhs.sortOrder }
             return lhs.slot < rhs.slot
         }
+    }
+
+    private static func sortedWorkspaceBindings(_ bindings: [WorkspaceBinding]) -> [WorkspaceBinding] {
+        bindings.sorted { lhs, rhs in lhs.workspaceKey < rhs.workspaceKey }
     }
 
     private static func upsertMessage(_ message: MessageView, into state: inout PigeonState) {

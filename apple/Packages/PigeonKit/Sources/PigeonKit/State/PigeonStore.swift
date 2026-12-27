@@ -50,6 +50,12 @@ public final class PigeonStore: ObservableObject {
     @Published public private(set) var quotaError: String?
     @Published public private(set) var telemetry: [SessionTelemetry] = []
     @Published public private(set) var telemetryError: String?
+    @Published public private(set) var missionTelemetryByMission: [String: [SessionTelemetry]] = [:]
+    @Published public private(set) var workspaceSessionsByKey: [String: [WorkspaceSessionRef]] = [:]
+    @Published public private(set) var workspaceSessionsLoadingKey: String?
+    @Published public private(set) var workspaceSessionsError: String?
+    @Published public private(set) var workspaceTelemetryByKey: [String: TelemetryList] = [:]
+    @Published public private(set) var workspaceTelemetryError: String?
     @Published public private(set) var lastErrorMessage: String?
     @Published public private(set) var lastCommandErrorMessage: String?
     @Published public private(set) var lastArtifactError: String?
@@ -62,6 +68,8 @@ public final class PigeonStore: ObservableObject {
     @Published public private(set) var isStopping = false
     @Published public private(set) var isRearming = false
     @Published public private(set) var isMutatingRole = false
+    @Published public private(set) var isMutatingWorkspace = false
+    @Published public private(set) var isDispatchingTask = false
     @Published public private(set) var notificationPermission: NotificationPermissionState = .notDetermined
     @Published public private(set) var pendingNavigationMissionID: String?
 
@@ -115,6 +123,7 @@ public final class PigeonStore: ObservableObject {
 
     public var missions: [MissionSnapshot] { state.missions }
     public var roles: [RoleProfile] { state.roles }
+    public var workspaceBindings: [WorkspaceBinding] { state.workspaceBindings }
     public var control: SnapshotControl? { state.control }
     public var isStopped: Bool { state.control?.stopped ?? false }
     public var tokenIsPresent: Bool { (http.bearerToken ?? "").isEmpty == false }
@@ -134,6 +143,35 @@ public final class PigeonStore: ObservableObject {
     /// Latest cached local telemetry for one capability slot, if any.
     public func telemetry(for slot: String) -> SessionTelemetry? {
         telemetry.first { item in item.slot == slot }
+    }
+
+    /// Latest cached per-mission telemetry for one active slot. When the
+    /// server supplied a session id it must match the slot's current active
+    /// session, so an older generation is never presented as current.
+    public func missionTelemetry(missionID: String, slot: String) -> SessionTelemetry? {
+        let items = missionTelemetryByMission[missionID] ?? []
+        let currentSessionID = state.sessions.first { session in
+            session.missionID == missionID && session.active && session.slot == slot
+        }?.id
+        return items.first { item in
+            guard item.slot == slot else { return false }
+            if let currentSessionID, let itemSessionID = item.sessionID, !itemSessionID.isEmpty {
+                return itemSessionID == currentSessionID
+            }
+            return true
+        }
+    }
+
+    public func workspaceBinding(for workspaceKey: String) -> WorkspaceBinding? {
+        state.workspaceBindings.first { binding in binding.workspaceKey == workspaceKey }
+    }
+
+    public func workspaceSessions(for workspaceKey: String) -> [WorkspaceSessionRef] {
+        workspaceSessionsByKey[workspaceKey] ?? []
+    }
+
+    public func workspaceTelemetry(for workspaceKey: String) -> TelemetryList? {
+        workspaceTelemetryByKey[workspaceKey]
     }
 
     public func pendingGateCount(for missionID: String) -> Int {
@@ -232,6 +270,12 @@ public final class PigeonStore: ObservableObject {
             quotaError = nil
             telemetry = []
             telemetryError = nil
+            missionTelemetryByMission = [:]
+            workspaceSessionsByKey = [:]
+            workspaceSessionsLoadingKey = nil
+            workspaceSessionsError = nil
+            workspaceTelemetryByKey = [:]
+            workspaceTelemetryError = nil
             lastSyncedAt = nil
             connectionState = .connecting
             startSyncLoop()
@@ -260,10 +304,16 @@ public final class PigeonStore: ObservableObject {
         quotaError = nil
         telemetry = []
         telemetryError = nil
+        missionTelemetryByMission = [:]
         lastSyncedAt = nil
         lastErrorMessage = nil
         lastCommandErrorMessage = nil
         artifactPreviews = [:]
+        workspaceSessionsByKey = [:]
+        workspaceSessionsLoadingKey = nil
+        workspaceSessionsError = nil
+        workspaceTelemetryByKey = [:]
+        workspaceTelemetryError = nil
         pendingNavigationMissionID = nil
         uploadedAPNSToken = nil
         connectionState = .unpaired
@@ -588,6 +638,12 @@ public final class PigeonStore: ObservableObject {
         quotaError = nil
         telemetry = []
         telemetryError = nil
+        missionTelemetryByMission = [:]
+        workspaceSessionsByKey = [:]
+        workspaceSessionsLoadingKey = nil
+        workspaceSessionsError = nil
+        workspaceTelemetryByKey = [:]
+        workspaceTelemetryError = nil
         lastSyncedAt = nil
         lastCommandErrorMessage = nil
         artifactPreviews = [:]
@@ -727,6 +783,7 @@ public final class PigeonStore: ObservableObject {
             artifactPreviews = artifactPreviews.filter { entry in
                 entry.value.missionID != deletedID
             }
+            missionTelemetryByMission.removeValue(forKey: deletedID)
             if pendingNavigationMissionID == deletedID {
                 pendingNavigationMissionID = nil
             }
@@ -903,6 +960,179 @@ public final class PigeonStore: ObservableObject {
         }
     }
 
+    // MARK: Workspace binding and dispatch commands
+
+    @discardableResult
+    public func upsertWorkspace(
+        workspaceKey: String,
+        primaryPath: String,
+        extraPaths: [String] = [],
+        providerHints: [String: String] = [:],
+        defaultPermission: WorkspacePermissionTier = .readonly
+    ) async -> Bool {
+        lastCommandErrorMessage = nil
+        let key = workspaceKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let primary = primaryPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty, !primary.isEmpty else {
+            lastCommandErrorMessage = "工作区标签与主目录不能为空"
+            return false
+        }
+        do { try requireWritable() } catch { lastCommandErrorMessage = Self.message(for: error); return false }
+        guard !isMutatingWorkspace else { return false }
+        let extras = extraPaths
+            .map { path in path.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { path in !path.isEmpty }
+        var hints: [String: String] = [:]
+        for (hintKey, hintValue) in providerHints {
+            let trimmedKey = hintKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedValue = hintValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedKey.isEmpty, !trimmedValue.isEmpty { hints[trimmedKey] = trimmedValue }
+        }
+        let existing = state.workspaceBindings.first { binding in binding.workspaceKey == key }
+        isMutatingWorkspace = true
+        defer { isMutatingWorkspace = false }
+        let command = DeviceCommand(
+            msgID: newMessageID("cmd"), action: CommandAction.upsertWorkspace,
+            expectedRev: existing?.rev ?? 0, workspaceKey: key,
+            workspacePrimaryPath: primary, workspaceExtraPaths: extras,
+            workspaceProviderHints: hints, workspaceDefaultPermission: defaultPermission.rawValue
+        )
+        do {
+            let response = try await http.command(command)
+            guard let binding = response.result?.decoded(WorkspaceBinding.self) else {
+                lastCommandErrorMessage = "工作区绑定回执无法解析"
+                return false
+            }
+            PigeonReducer.apply(upsertedWorkspaceBinding: binding, to: &state)
+            lastSyncedAt = Date()
+            return true
+        } catch {
+            return handleCommandError(error)
+        }
+    }
+
+    @discardableResult
+    public func deleteWorkspace(workspaceKey: String, expectedRev: Int64? = nil) async -> Bool {
+        lastCommandErrorMessage = nil
+        do { try requireWritable() } catch { lastCommandErrorMessage = Self.message(for: error); return false }
+        guard !isMutatingWorkspace else { return false }
+        let rev: Int64
+        if let expectedRev {
+            rev = expectedRev
+        } else if let existing = state.workspaceBindings.first(where: { binding in binding.workspaceKey == workspaceKey }) {
+            rev = existing.rev
+        } else {
+            lastCommandErrorMessage = "工作区绑定不存在或尚未同步"
+            return false
+        }
+        isMutatingWorkspace = true
+        defer { isMutatingWorkspace = false }
+        let command = DeviceCommand(
+            msgID: newMessageID("cmd"), action: CommandAction.deleteWorkspace,
+            expectedRev: rev, workspaceKey: workspaceKey
+        )
+        do {
+            _ = try await http.command(command)
+            PigeonReducer.apply(deletedWorkspaceKey: workspaceKey, to: &state)
+            workspaceSessionsByKey.removeValue(forKey: workspaceKey)
+            workspaceTelemetryByKey.removeValue(forKey: workspaceKey)
+            lastSyncedAt = Date()
+            return true
+        } catch {
+            return handleCommandError(error)
+        }
+    }
+
+    @discardableResult
+    public func dispatchTask(
+        missionID: String,
+        slot: String,
+        providerKind: String,
+        permission: WorkspacePermissionTier,
+        prompt: String,
+        nativeSessionID: String? = nil
+    ) async -> Bool {
+        lastCommandErrorMessage = nil
+        let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPrompt.isEmpty else {
+            lastCommandErrorMessage = "任务指令不能为空"
+            return false
+        }
+        do { try requireWritable() } catch { lastCommandErrorMessage = Self.message(for: error); return false }
+        guard let mission = state.missions.first(where: { candidate in candidate.id == missionID }) else {
+            lastCommandErrorMessage = "群不存在或快照尚未加载"
+            return false
+        }
+        guard mission.state != "archived" else {
+            lastCommandErrorMessage = "已归档的群不能派发任务"
+            return false
+        }
+        guard let binding = workspaceBinding(for: mission.workspaceKey) else {
+            lastCommandErrorMessage = "当前群的工作区尚未绑定目录，请先完成项目工作区绑定"
+            return false
+        }
+        guard !isDispatchingTask else { return false }
+        let nativeRef = nativeSessionID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        isDispatchingTask = true
+        defer { isDispatchingTask = false }
+        let command = DeviceCommand(
+            msgID: newMessageID("cmd"), action: CommandAction.dispatch,
+            expectedRev: mission.rev, missionID: missionID,
+            workspaceKey: mission.workspaceKey, text: trimmedPrompt, slot: slot,
+            objectiveRef: "objective:dispatch", providerKind: providerKind,
+            permissionTier: permission.rawValue,
+            nativeRef: (nativeRef?.isEmpty ?? true) ? nil : nativeRef,
+            workspacePrimaryPath: binding.primaryPath,
+            workspaceExtraPaths: binding.extraPaths,
+            workspaceProviderHints: binding.providerHints,
+            workspaceDefaultPermission: binding.defaultPermission
+        )
+        do {
+            _ = try await http.command(command)
+            lastSyncedAt = Date()
+            return true
+        } catch {
+            return handleCommandError(error, missionID: missionID)
+        }
+    }
+
+    /// Fetch the discovered local sessions for a bound workspace. Results are
+    /// cached per key and never contain transcript bodies or host paths.
+    public func loadWorkspaceSessions(for workspaceKey: String, force: Bool = false) async {
+        let key = workspaceKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty, connectionState != .unpaired, connectionState != .revoked else { return }
+        if !force, workspaceSessionsByKey[key] != nil { return }
+        workspaceSessionsLoadingKey = key
+        workspaceSessionsError = nil
+        defer {
+            if workspaceSessionsLoadingKey == key { workspaceSessionsLoadingKey = nil }
+        }
+        do {
+            let list = try await http.workspaceSessions(workspaceKey: key)
+            workspaceSessionsByKey[key] = list.sessions
+        } catch let error as PigeonClientError where error.isUnauthorized {
+            handleUnauthorized()
+        } catch {
+            workspaceSessionsError = Self.message(for: error)
+        }
+    }
+
+    /// Ask the server for workspace-scoped telemetry. The response states its
+    /// scope explicitly; the UI falls back to the global cache when needed.
+    public func refreshWorkspaceTelemetry(for workspaceKey: String) async {
+        let key = workspaceKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty, connectionState != .unpaired, connectionState != .revoked else { return }
+        do {
+            let list = try await http.telemetry(workspaceKey: key)
+            workspaceTelemetryByKey[key] = list
+            workspaceTelemetryError = nil
+        } catch let error as PigeonClientError where error.isUnauthorized {
+            handleUnauthorized()
+        } catch {
+            workspaceTelemetryError = Self.message(for: error)
+        }
+    }
+
     // MARK: Non-blocking reads
 
     public func refreshQuotas() async {
@@ -931,6 +1161,26 @@ public final class PigeonStore: ObservableObject {
             handleUnauthorized()
         } catch {
             telemetryError = Self.message(for: error)
+        }
+    }
+
+    /// Non-blocking read of GET /v0/missions/{id}/telemetry. Only this exact
+    /// mission's active-session items are cached; a 401 takes the same
+    /// revoked-device path as every other read. Failure keeps the last good
+    /// sample visible and the next session change or refresh retries.
+    public func refreshMissionTelemetry(missionID: String) async {
+        let id = missionID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty, connectionState != .unpaired, connectionState != .revoked else { return }
+        do {
+            let list = try await http.missionTelemetry(missionID: id)
+            guard list.missionID.isEmpty || list.missionID == id else { return }
+            guard state.missions.contains(where: { mission in mission.id == id }) else { return }
+            missionTelemetryByMission[id] = list.telemetry
+        } catch let error as PigeonClientError where error.isUnauthorized {
+            handleUnauthorized()
+        } catch {
+            // Keep the last good mission sample; the UI stays honest because
+            // missing items are rendered as "not collected yet".
         }
     }
 

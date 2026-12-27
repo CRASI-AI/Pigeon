@@ -20,6 +20,7 @@ import (
 	"github.com/coder/websocket"
 
 	"pigeon/internal/core"
+	"pigeon/internal/discovery"
 	"pigeon/internal/protocol"
 	"pigeon/internal/quota"
 	"pigeon/internal/telemetry"
@@ -41,6 +42,7 @@ var tailscaleCGNAT = &net.IPNet{IP: net.IPv4(100, 64, 0, 0), Mask: net.CIDRMask(
 type Options struct {
 	Quota        *quota.Aggregator
 	Telemetry    *telemetry.Aggregator
+	Discovery    *discovery.Scanner
 	Logger       *log.Logger
 	Heartbeat    time.Duration
 	PollInterval time.Duration
@@ -100,6 +102,7 @@ type Server struct {
 	hub       *core.Hub
 	quota     *quota.Aggregator
 	telemetry *telemetry.Aggregator
+	discovery *discovery.Scanner
 	logger    *log.Logger
 	ln        net.Listener
 	httpSrv   *http.Server
@@ -139,7 +142,7 @@ func Listen(addr string, hub *core.Hub, opts Options) (*Server, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
-		hub: hub, quota: opts.Quota, telemetry: opts.Telemetry, logger: opts.Logger, ln: ln,
+		hub: hub, quota: opts.Quota, telemetry: opts.Telemetry, discovery: opts.Discovery, logger: opts.Logger, ln: ln,
 		heartbeat: heartbeat, pollEvery: pollEvery, ctx: ctx, cancel: cancel,
 		conns: make(map[string]map[*wsConn]struct{}), wakeCh: make(chan struct{}),
 	}
@@ -281,6 +284,8 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /v0/events", s.authed(s.handleEvents))
 	mux.HandleFunc("GET /v0/events/ws", s.authed(s.handleWS))
 	mux.HandleFunc("GET /v0/missions/{id}/messages", s.authed(s.handleMissionMessages))
+	mux.HandleFunc("GET /v0/missions/{id}/telemetry", s.authed(s.handleMissionTelemetry))
+	mux.HandleFunc("GET /v0/workspaces/{key}/sessions", s.authed(s.handleWorkspaceSessions))
 	mux.HandleFunc("GET /v0/artifacts/{id}", s.authed(s.handleArtifact))
 	mux.HandleFunc("GET /v0/quotas", s.authed(s.handleQuotas))
 	mux.HandleFunc("GET /v0/telemetry", s.authed(s.handleTelemetry))
@@ -431,6 +436,106 @@ func (s *Server) handleMissionMessages(w http.ResponseWriter, r *http.Request, _
 	writeJSON(w, http.StatusOK, list)
 }
 
+// missionSessionRef keeps only a short, path-free reference. It is the only
+// native-session identifier allowed to leave this endpoint.
+func missionSessionRef(nativeRef string) string {
+	value := strings.TrimSpace(nativeRef)
+	if value == "" {
+		return ""
+	}
+	if i := strings.LastIndexAny(value, `/\`); i >= 0 {
+		value = value[i+1:]
+	}
+	value = strings.TrimSuffix(value, ".jsonl")
+	value = strings.TrimSuffix(value, ".zstd")
+	value = strings.TrimPrefix(value, "session-")
+	if runes := []rune(value); len(runes) > 12 {
+		value = string(runes[:12])
+	}
+	return value
+}
+
+// handleMissionTelemetry reads only the active sessions of the requested
+// mission. Each item is sampled through SnapshotForSession for that exact
+// native session reference. It never consults the global Snapshot() cache, so
+// one mission can never display another mission's (or a stale global) session.
+func (s *Server) handleMissionTelemetry(w http.ResponseWriter, r *http.Request, _ protocol.DeviceView) {
+	missionID := r.PathValue("id")
+	active, err := s.hub.ListMissionActiveSessions(r.Context(), missionID)
+	if err != nil {
+		writeProtocolError(w, err)
+		return
+	}
+	generatedAt := time.Now().UTC().Format(time.RFC3339)
+	out := protocol.MissionTelemetryList{
+		V: protocol.Version, MissionID: missionID, GeneratedAt: generatedAt,
+		Telemetry: make([]protocol.SessionTelemetry, 0, len(active)),
+	}
+	for _, session := range active {
+		item := protocol.SessionTelemetry{
+			Slot: session.Slot, SessionID: session.SessionID,
+			Provider: session.ProviderKind, NativeRef: missionSessionRef(session.NativeRef),
+			Status: protocol.TelemetryStatusUnavailable, HealthTier: protocol.HealthTierUnknown,
+			Source: session.ProviderKind, SampledAt: generatedAt,
+		}
+		switch {
+		case strings.TrimSpace(session.NativeRef) == "":
+			item.Note = "该会话尚未产出本地会话引用"
+		case strings.TrimSpace(session.ProviderKind) == "":
+			item.Note = "该席位尚未绑定可采集本地遥测的引擎"
+		case s.telemetry == nil:
+			item.Note = "本地遥测采集器不可用"
+		default:
+			snapshot, ok := s.telemetry.SnapshotForSession(r.Context(), session.ProviderKind, session.NativeRef)
+			if !ok {
+				item.Note = "本地遥测暂不支持该引擎的会话读取"
+				break
+			}
+			item = snapshot
+			item.Slot = session.Slot
+			item.SessionID = session.SessionID
+			item.NativeRef = missionSessionRef(session.NativeRef)
+			if item.Provider == "" {
+				item.Provider = session.ProviderKind
+			}
+			if item.SampledAt == "" {
+				item.SampledAt = generatedAt
+			}
+			if item.Status != protocol.TelemetryStatusOK && item.Status != protocol.TelemetryStatusStale {
+				item.Status = protocol.TelemetryStatusUnavailable
+				item.HealthTier = protocol.HealthTierUnknown
+				item.HealthReason = ""
+				if item.Note == "" {
+					item.Note = "暂未读取到该会话的本地上下文日志"
+				}
+			}
+		}
+		out.Telemetry = append(out.Telemetry, item)
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleWorkspaceSessions(w http.ResponseWriter, r *http.Request, _ protocol.DeviceView) {
+	key := r.PathValue("key")
+	binding, err := s.hub.GetWorkspaceBinding(r.Context(), key)
+	if err != nil {
+		writeProtocolError(w, err)
+		return
+	}
+	out := protocol.WorkspaceSessionList{
+		V: protocol.Version, WorkspaceKey: key,
+		GeneratedAt: time.Now().UTC().Format(time.RFC3339),
+		Sessions:    make([]protocol.WorkspaceSessionRef, 0),
+	}
+	if s.discovery != nil {
+		discovered, discoverErr := s.discovery.Discover(r.Context(), binding)
+		if discoverErr == nil {
+			out = discovered
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
 func (s *Server) handleArtifact(w http.ResponseWriter, r *http.Request, _ protocol.DeviceView) {
 	maxBytes := 0
 	if raw := r.URL.Query().Get("max_bytes"); raw != "" {
@@ -457,15 +562,67 @@ func (s *Server) handleQuotas(w http.ResponseWriter, _ *http.Request, _ protocol
 	writeJSON(w, http.StatusOK, out)
 }
 
-func (s *Server) handleTelemetry(w http.ResponseWriter, _ *http.Request, _ protocol.DeviceView) {
-	out := protocol.TelemetryList{
-		V:           protocol.Version,
-		GeneratedAt: time.Now().UTC().Format(time.RFC3339),
-		Telemetry:   []protocol.SessionTelemetry{},
+func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request, _ protocol.DeviceView) {
+	workspaceKey := strings.TrimSpace(r.URL.Query().Get("workspace_key"))
+	generatedAt := time.Now().UTC().Format(time.RFC3339)
+	if workspaceKey == "" {
+		out := protocol.TelemetryList{
+			V: protocol.Version, GeneratedAt: generatedAt,
+			Telemetry: []protocol.SessionTelemetry{},
+		}
+		if s.telemetry != nil {
+			out.Telemetry = s.telemetry.Snapshot()
+		}
+		writeJSON(w, http.StatusOK, out)
+		return
+	}
+	if !protocol.ValidWorkspaceKey(workspaceKey) {
+		writeProtocolError(w, protocol.E(protocol.CodeInvalidArgument, "workspace_key is invalid"))
+		return
+	}
+	out := protocol.ScopedTelemetryList{
+		V: protocol.Version, GeneratedAt: generatedAt, Scope: protocol.TelemetryScopeGlobal,
+		WorkspaceKey: workspaceKey, Telemetry: []protocol.SessionTelemetry{},
 	}
 	if s.telemetry != nil {
 		out.Telemetry = s.telemetry.Snapshot()
 	}
+	binding, err := s.hub.GetWorkspaceBinding(r.Context(), workspaceKey)
+	if err != nil {
+		var pe *protocol.Error
+		if errors.As(err, &pe) && pe.Code == protocol.CodeNotFound {
+			out.FallbackReason = "workspace_not_found"
+		} else {
+			out.FallbackReason = "workspace_unavailable"
+		}
+		writeJSON(w, http.StatusOK, out)
+		return
+	}
+	if s.discovery == nil {
+		out.FallbackReason = "discovery_unavailable"
+		writeJSON(w, http.StatusOK, out)
+		return
+	}
+	list, err := s.discovery.Discover(r.Context(), binding)
+	if err != nil {
+		out.FallbackReason = "discovery_unavailable"
+		writeJSON(w, http.StatusOK, out)
+		return
+	}
+	if s.telemetry != nil {
+		for _, ref := range list.Sessions {
+			snapshot, ok := s.telemetry.SnapshotForSession(r.Context(), ref.Provider, ref.SessionID)
+			if !ok || (snapshot.Status != protocol.TelemetryStatusOK && snapshot.Status != protocol.TelemetryStatusStale) {
+				continue
+			}
+			out.Scope = protocol.TelemetryScopeWorkspace
+			out.FallbackReason = ""
+			out.Telemetry = []protocol.SessionTelemetry{snapshot}
+			writeJSON(w, http.StatusOK, out)
+			return
+		}
+	}
+	out.FallbackReason = "no_workspace_session_telemetry"
 	writeJSON(w, http.StatusOK, out)
 }
 

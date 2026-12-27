@@ -150,6 +150,9 @@ public enum HumanPresentation {
         }
 
         let author = trimmed(message.authorID)
+        if let role = roles.first(where: { candidate in trimmed(candidate.slot) == author }) {
+            return (name: roleDisplayName(slot: role.slot, roles: roles), slot: role.slot, isHuman: false)
+        }
         return (name: author.isEmpty ? "未知角色" : author, slot: nil, isHuman: false)
     }
 
@@ -228,6 +231,21 @@ public enum HumanPresentation {
         default:
             return value.isEmpty ? "未知引擎" : value
         }
+    }
+
+    // MARK: - Workspace and dispatch presentation
+
+    public static func workspacePermissionDisplayName(_ raw: String) -> String {
+        switch trimmed(raw).lowercased() {
+        case "readonly": return "只读调研"
+        case "workspace": return "工作区读写"
+        case "elevated_once": return "单次提权（需审批）"
+        default: return trimmed(raw).isEmpty ? "只读调研" : trimmed(raw)
+        }
+    }
+
+    public static func workspaceTelemetryScopeLabel(_ scope: String?) -> String {
+        trimmed(scope ?? "").lowercased() == "workspace" ? "工作区" : "全局"
     }
 
     // MARK: - Context health and local usage

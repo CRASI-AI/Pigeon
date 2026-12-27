@@ -192,6 +192,57 @@ final class TelemetryIntegrationTests: XCTestCase {
         XCTAssertEqual(directList.telemetry.count, 4)
         XCTAssertFalse(directList.generatedAt.isEmpty)
 
+        // Per-mission telemetry: only this mission's active session, sampled
+        // for its exact native reference, never the global four-slot list.
+        let createdMission = await store.createMission(
+            title: "Mission telemetry", workspaceKey: "repo:telemetry-mission"
+        )
+        let createMissionError = await store.lastCommandErrorMessage ?? ""
+        XCTAssertTrue(createdMission, "create mission failed: \(createMissionError)")
+        let missionIDValue = await MainActor.run {
+            store.missions.first(where: { mission in mission.title == "Mission telemetry" })?.id
+        }
+        let missionID = try XCTUnwrap(missionIDValue)
+        let run = try server.admin("create-run", ["--mission-id", missionID])
+        let runID = try requireString(run, "id")
+        let attached = try server.admin("attach-observe", [
+            "--mission-id", missionID, "--run-id", runID, "--slot", "executor",
+            "--actor-id", "swift-telemetry-actor", "--native-ref", dshUUID,
+        ])
+        let sessionID = try requireString(attached, "session_id")
+
+        let missionList = try await direct.missionTelemetry(missionID: missionID)
+        XCTAssertEqual(missionList.missionID, missionID)
+        XCTAssertEqual(missionList.telemetry.count, 1)
+        let missionItem = try XCTUnwrap(missionList.telemetry.first)
+        XCTAssertEqual(missionItem.slot, "executor")
+        XCTAssertEqual(missionItem.sessionID, sessionID)
+        XCTAssertEqual(missionItem.provider, "dsh")
+        XCTAssertEqual(missionItem.status, "ok")
+        XCTAssertEqual(missionItem.compactionCount, 1)
+        XCTAssertEqual(missionItem.contextWindow, 100000)
+        XCTAssertEqual(missionItem.contextUsedTokens, 10000)
+        XCTAssertEqual(try XCTUnwrap(missionItem.contextUsedPercent), 10, accuracy: 0.0001)
+        XCTAssertEqual(missionItem.healthTier, "attention")
+        XCTAssertEqual(missionItem.nativeRef, "22222222-333")
+        XCTAssertFalse(missionItem.nativeRef?.contains("/") ?? false)
+        XCTAssertFalse(missionItem.nativeRef?.contains(dshRoot.path) ?? false)
+        XCTAssertFalse(missionItem.note?.contains(dshRoot.path) ?? false)
+
+        try await waitUntil("mission session to appear in store state") {
+            store.sessions(for: missionID).contains(where: { session in session.id == sessionID })
+        }
+        await store.refreshMissionTelemetry(missionID: missionID)
+        let cachedMissionTelemetry = await MainActor.run {
+            store.missionTelemetry(missionID: missionID, slot: "executor")
+        }
+        XCTAssertEqual(cachedMissionTelemetry?.sessionID, sessionID)
+        XCTAssertEqual(cachedMissionTelemetry?.compactionCount, 1)
+        let otherSlot = await MainActor.run {
+            store.missionTelemetry(missionID: missionID, slot: "reviewer")
+        }
+        XCTAssertNil(otherSlot)
+
         // Role hot reload: the server hook must reconfigure the telemetry
         // aggregator too, and the new slot must appear with real dsh data.
         let created = await store.upsertRole(

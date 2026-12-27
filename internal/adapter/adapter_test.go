@@ -1,0 +1,706 @@
+package adapter
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"pigeon/internal/protocol"
+)
+
+func writeExecutable(t *testing.T, dir, name, content string) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte(content), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+type recordingSink struct {
+	mu       sync.Mutex
+	refs     []string
+	progress []string
+	done     []string
+	failures []string
+}
+
+func (s *recordingSink) OnSessionRef(nativeID string) {
+	s.mu.Lock()
+	s.refs = append(s.refs, nativeID)
+	s.mu.Unlock()
+}
+
+func (s *recordingSink) OnProgress(summary string) {
+	s.mu.Lock()
+	s.progress = append(s.progress, summary)
+	s.mu.Unlock()
+}
+
+func (s *recordingSink) OnArtifact(name, mediaType string, data []byte) {}
+
+func (s *recordingSink) OnDone(summary string) {
+	s.mu.Lock()
+	s.done = append(s.done, summary)
+	s.mu.Unlock()
+}
+
+func (s *recordingSink) OnFailed(code, message string) {
+	s.mu.Lock()
+	s.failures = append(s.failures, code+":"+message)
+	s.mu.Unlock()
+}
+
+func (s *recordingSink) counts() (refs, progress, done, failures int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.refs), len(s.progress), len(s.done), len(s.failures)
+}
+
+func TestCodexArgumentsRespectVerifiedExecResumeSurface(t *testing.T) {
+	runner := NewCodexRunner("codex")
+	baseDir := t.TempDir()
+	primary := filepath.Join(baseDir, "work")
+	extra := filepath.Join(baseDir, "extra")
+	spec := DispatchSpec{
+		PrimaryPath: primary, ExtraPaths: []string{extra},
+		Permission: PermissionReadOnly, Prompt: "inspect the repository",
+	}
+	args, err := runner.Arguments(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(args, " ")
+	for _, needle := range []string{"exec --json", "-C " + primary, "--add-dir " + extra, "-s read-only", "inspect the repository"} {
+		if !strings.Contains(joined, needle) {
+			t.Fatalf("new codex args missing %q: %v", needle, args)
+		}
+	}
+	if strings.Contains(joined, "--dangerously-bypass-approvals-and-sandbox") {
+		t.Fatalf("readonly codex args unexpectedly bypass sandbox: %v", args)
+	}
+
+	workspaceSpec := spec
+	workspaceSpec.Permission = PermissionWorkspace
+	args, _ = runner.Arguments(workspaceSpec)
+	if !strings.Contains(strings.Join(args, " "), "-s workspace-write") {
+		t.Fatalf("workspace codex args = %v", args)
+	}
+
+	elevated := spec
+	elevated.Permission = PermissionElevatedOnce
+	args, _ = runner.Arguments(elevated)
+	joined = strings.Join(args, " ")
+	if !strings.Contains(joined, "--dangerously-bypass-approvals-and-sandbox") || strings.Contains(joined, "-s read-only") {
+		t.Fatalf("elevated codex args = %v", args)
+	}
+
+	resume := elevated
+	resume.NativeSessionID = "thread-123"
+	args, _ = runner.Arguments(resume)
+	joined = strings.Join(args, " ")
+	if !strings.Contains(joined, "exec resume --json --dangerously-bypass-approvals-and-sandbox thread-123") {
+		t.Fatalf("resume codex args = %v", args)
+	}
+	for _, unsupported := range []string{"-C", "-s", "--add-dir", primary, extra} {
+		if strings.Contains(" "+joined+" ", " "+unsupported+" ") {
+			t.Fatalf("resume passed unsupported flag %q: %v", unsupported, args)
+		}
+		if unsupported == primary || unsupported == extra {
+			if strings.Contains(joined, unsupported) {
+				t.Fatalf("resume leaked primary/add-dir path %q: %v", unsupported, args)
+			}
+		}
+	}
+	if args[len(args)-1] != "inspect the repository" {
+		t.Fatalf("resume prompt is not last: %v", args)
+	}
+}
+
+func TestAgyArgumentsMapPermissionTierAndOptionalFlags(t *testing.T) {
+	runner := NewAgyRunner("agy")
+	baseDir := t.TempDir()
+	primary := filepath.Join(baseDir, "work")
+	extra := filepath.Join(baseDir, "extra")
+	base := DispatchSpec{
+		PrimaryPath: primary, ExtraPaths: []string{extra},
+		ProviderHints: map[string]string{"agy": "project-alpha"},
+		Prompt:        "inspect", NativeSessionID: "conv-42",
+	}
+	cases := []struct {
+		permission PermissionTier
+		want       []string
+		absent     []string
+	}{
+		{PermissionReadOnly, []string{"--mode plan", "--sandbox", "--project project-alpha", "--add-dir " + extra, "--conversation conv-42"}, nil},
+		{PermissionWorkspace, []string{"--mode accept-edits", "--sandbox"}, nil},
+		{PermissionElevatedOnce, []string{"--mode auto"}, []string{"--sandbox", "--dangerously-skip-permissions"}},
+	}
+	for _, tc := range cases {
+		spec := base
+		spec.Permission = tc.permission
+		args, err := runner.Arguments(spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		joined := strings.Join(args, " ")
+		if !strings.HasPrefix(joined, "--print --output-format stream-json --no-server") {
+			t.Fatalf("agy base args = %v", args)
+		}
+		for _, needle := range tc.want {
+			if !strings.Contains(joined, needle) {
+				t.Fatalf("%s: agy args missing %q: %v", tc.permission, needle, args)
+			}
+		}
+		for _, needle := range tc.absent {
+			if strings.Contains(joined, needle) {
+				t.Fatalf("%s: agy args unexpectedly include %q: %v", tc.permission, needle, args)
+			}
+		}
+		if args[len(args)-1] != "inspect" {
+			t.Fatalf("%s: prompt is not last: %v", tc.permission, args)
+		}
+	}
+}
+
+func TestChildEnvironmentPinsNoProxyAndScopesAgyProxy(t *testing.T) {
+	t.Setenv("HTTP_PROXY", "http://parent.invalid:1")
+	t.Setenv("HTTPS_PROXY", "http://parent.invalid:2")
+	t.Setenv("NO_PROXY", "parent.invalid")
+	beforeHTTP := os.Getenv("HTTP_PROXY")
+	beforeNoProxy := os.Getenv("NO_PROXY")
+
+	codexEnv := environmentMap(childEnvironment(false, "http://child.invalid:9"))
+	if codexEnv["NO_PROXY"] != noProxyValue || codexEnv["no_proxy"] != noProxyValue {
+		t.Fatalf("codex NO_PROXY = %q/%q", codexEnv["NO_PROXY"], codexEnv["no_proxy"])
+	}
+	if codexEnv["HTTP_PROXY"] != beforeHTTP {
+		t.Fatalf("codex env unexpectedly replaced HTTP_PROXY: %q", codexEnv["HTTP_PROXY"])
+	}
+	agyEnv := environmentMap(childEnvironment(true, "http://child.invalid:9"))
+	for _, key := range []string{"HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"} {
+		if agyEnv[key] != "http://child.invalid:9" {
+			t.Fatalf("agy %s = %q", key, agyEnv[key])
+		}
+	}
+	if agyEnv["NO_PROXY"] != noProxyValue || agyEnv["no_proxy"] != noProxyValue {
+		t.Fatalf("agy NO_PROXY = %q/%q", agyEnv["NO_PROXY"], agyEnv["no_proxy"])
+	}
+	if os.Getenv("HTTP_PROXY") != beforeHTTP || os.Getenv("NO_PROXY") != beforeNoProxy {
+		t.Fatal("child environment construction mutated the parent process environment")
+	}
+}
+
+func TestCodexFakeCLIStreamsSessionProgressAndFinalAnswer(t *testing.T) {
+	base := t.TempDir()
+	workspace := filepath.Join(base, "workspace")
+	if err := os.MkdirAll(workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	script := writeExecutable(t, base, "fake-codex", `#!/bin/sh
+printf '%s\n' '{"type":"thread.started","thread_id":"thr_fake_123"}'
+printf '%s\n' '{"type":"item.updated","item":{"type":"agent_message","text":"working on it"}}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"final answer"}}'
+`)
+	runner := NewCodexRunner(script)
+	sink := &recordingSink{}
+	outcome, err := runner.Run(context.Background(), DispatchSpec{
+		PrimaryPath: workspace, Permission: PermissionReadOnly, Prompt: "do the task",
+	}, sink)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if outcome.SessionID != "thr_fake_123" || outcome.Summary != "final answer" {
+		t.Fatalf("outcome = %+v", outcome)
+	}
+	refs, progress, done, failures := sink.counts()
+	if refs != 1 || progress < 2 || done != 1 || failures != 0 {
+		t.Fatalf("sink counts refs=%d progress=%d done=%d failures=%d", refs, progress, done, failures)
+	}
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	if sink.done[0] != "final answer" {
+		t.Fatalf("done = %v", sink.done)
+	}
+}
+
+func TestAgyFakeCLIStreamsConversationAndReceivesScopedProxy(t *testing.T) {
+	base := t.TempDir()
+	workspace := filepath.Join(base, "workspace")
+	if err := os.MkdirAll(workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	script := writeExecutable(t, base, "fake-agy", `#!/bin/sh
+printf '%s\n' "$HTTP_PROXY" > proxy.txt
+printf '%s\n' "$NO_PROXY" > noproxy.txt
+printf '%s\n' "$*" > args.txt
+printf '%s\n' '{"type":"conversation.started","conversation_id":"conv_fake_9"}'
+printf '%s\n' '{"type":"assistant","text":"scanning"}'
+printf '%s\n' '{"type":"result","conversation_id":"conv_fake_9","result":"all done"}'
+`)
+	runner := NewAgyRunner(script)
+	sink := &recordingSink{}
+	outcome, err := runner.Run(context.Background(), DispatchSpec{
+		PrimaryPath: workspace, Permission: PermissionReadOnly, Prompt: "inspect",
+		ProxyURL: "http://127.0.0.1:7777",
+	}, sink)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if outcome.SessionID != "conv_fake_9" || outcome.Summary != "all done" {
+		t.Fatalf("outcome = %+v", outcome)
+	}
+	refs, progress, done, failures := sink.counts()
+	if refs != 1 || progress < 2 || done != 1 || failures != 0 {
+		t.Fatalf("sink counts refs=%d progress=%d done=%d failures=%d", refs, progress, done, failures)
+	}
+	if got := strings.TrimSpace(readTestFile(t, filepath.Join(workspace, "proxy.txt"))); got != "http://127.0.0.1:7777" {
+		t.Fatalf("agy child HTTP_PROXY = %q", got)
+	}
+	if got := strings.TrimSpace(readTestFile(t, filepath.Join(workspace, "noproxy.txt"))); got != noProxyValue {
+		t.Fatalf("agy child NO_PROXY = %q", got)
+	}
+	args := strings.TrimSpace(readTestFile(t, filepath.Join(workspace, "args.txt")))
+	if !strings.Contains(args, "--mode plan --sandbox") || !strings.Contains(args, "inspect") {
+		t.Fatalf("agy child args = %q", args)
+	}
+}
+
+func readTestFile(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func TestProcessGroupTerminationKillsShellAndChild(t *testing.T) {
+	base := t.TempDir()
+	workspace := filepath.Join(base, "workspace")
+	if err := os.MkdirAll(workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	script := writeExecutable(t, base, "fake-codex-group", `#!/bin/sh
+echo '{"type":"thread.started","thread_id":"thr_kill"}'
+sleep 30 &
+child=$!
+echo "$child" > child.pid
+wait "$child"
+`)
+	runner := NewCodexRunner(script)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := runner.Run(ctx, DispatchSpec{
+			PrimaryPath: workspace, Permission: PermissionReadOnly, Prompt: "wait",
+		}, &recordingSink{})
+		done <- err
+	}()
+	pidPath := filepath.Join(workspace, "child.pid")
+	waitForAdapter(t, 3*time.Second, "fake child pid file", func() bool {
+		_, err := os.Stat(pidPath)
+		return err == nil
+	})
+	pidText := strings.TrimSpace(readTestFile(t, pidPath))
+	childPID, err := strconv.Atoi(pidText)
+	if err != nil || childPID <= 0 {
+		t.Fatalf("invalid child pid %q", pidText)
+	}
+	start := time.Now()
+	cancel()
+	select {
+	case runErr := <-done:
+		if runErr == nil {
+			t.Fatal("cancelled run returned nil error")
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("cancelled runner did not return after process-group SIGTERM")
+	}
+	if time.Since(start) > 4*time.Second {
+		t.Fatal("process-group termination exceeded the immediate cancel budget")
+	}
+	waitForAdapter(t, 2*time.Second, "background child exit", func() bool {
+		return errors.Is(syscall.Kill(childPID, 0), syscall.ESRCH)
+	})
+}
+
+func TestProcessGroupFallsBackToSIGKILLAfterFiveSeconds(t *testing.T) {
+	base := t.TempDir()
+	workspace := filepath.Join(base, "workspace")
+	if err := os.MkdirAll(workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	script := writeExecutable(t, base, "fake-agy-stubborn", `#!/bin/sh
+trap '' TERM
+echo '{"type":"conversation.started","conversation_id":"conv_kill"}'
+( trap '' TERM; exec sleep 30 ) &
+child=$!
+echo "$child" > child.pid
+wait "$child"
+`)
+	runner := NewAgyRunner(script)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := runner.Run(ctx, DispatchSpec{
+			PrimaryPath: workspace, Permission: PermissionReadOnly, Prompt: "wait",
+		}, &recordingSink{})
+		done <- err
+	}()
+	pidPath := filepath.Join(workspace, "child.pid")
+	waitForAdapter(t, 3*time.Second, "stubborn child pid file", func() bool {
+		_, err := os.Stat(pidPath)
+		return err == nil
+	})
+	pidText := strings.TrimSpace(readTestFile(t, pidPath))
+	childPID, err := strconv.Atoi(pidText)
+	if err != nil || childPID <= 0 {
+		t.Fatalf("invalid child pid %q", pidText)
+	}
+	start := time.Now()
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(9 * time.Second):
+		t.Fatal("stubborn runner did not finish after SIGKILL fallback")
+	}
+	elapsed := time.Since(start)
+	if elapsed < 4500*time.Millisecond || elapsed > 8*time.Second {
+		t.Fatalf("SIGKILL fallback elapsed=%v, want about 5s", elapsed)
+	}
+	waitForAdapter(t, 2*time.Second, "stubborn child exit", func() bool {
+		return errors.Is(syscall.Kill(childPID, 0), syscall.ESRCH)
+	})
+}
+
+func waitForAdapter(t *testing.T, timeout time.Duration, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if cond() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+// --- Manager tests ---------------------------------------------------------
+
+type fakeHub struct {
+	mu sync.Mutex
+
+	binding protocol.WorkspaceBinding
+
+	acquireErr error
+	acquireFn  func() (protocol.WorkspaceLease, error)
+
+	acquireCalls int
+	releaseCalls int
+	progress     []protocol.RunProgressReport
+	done         []protocol.RunDoneReport
+	failed       []protocol.RunFailedReport
+	artifacts    []protocol.RunArtifactInput
+	nativeRefs   []string
+	finished     []protocol.ExecutionFinish
+
+	dispatchHook     func(protocol.DispatchJob)
+	stopHook         func()
+	missionEndedHook func(string)
+}
+
+func newFakeHub(binding protocol.WorkspaceBinding) *fakeHub {
+	return &fakeHub{binding: binding}
+}
+
+func (h *fakeHub) GetWorkspaceBinding(context.Context, string) (protocol.WorkspaceBinding, error) {
+	return h.binding, nil
+}
+func (h *fakeHub) BeginExecution(_ context.Context, job protocol.DispatchJob) (protocol.ExecutionSession, error) {
+	return protocol.ExecutionSession{
+		SessionID: "ses_fake", TurnID: "trn_fake", Generation: 1,
+		ActorID: "runner:fake", RunID: job.RunID,
+	}, nil
+}
+func (h *fakeHub) SetExecutionSessionNativeRef(_ context.Context, _, nativeRef string) error {
+	h.mu.Lock()
+	h.nativeRefs = append(h.nativeRefs, nativeRef)
+	h.mu.Unlock()
+	return nil
+}
+func (h *fakeHub) FinishExecution(_ context.Context, finish protocol.ExecutionFinish) error {
+	h.mu.Lock()
+	h.finished = append(h.finished, finish)
+	h.mu.Unlock()
+	return nil
+}
+func (h *fakeHub) AcquireWorkspaceLease(_ context.Context, workspaceKey, sessionID, turnID string, _ int64) (protocol.WorkspaceLease, error) {
+	h.mu.Lock()
+	h.acquireCalls++
+	err := h.acquireErr
+	fn := h.acquireFn
+	h.mu.Unlock()
+	if fn != nil {
+		return fn()
+	}
+	if err != nil {
+		return protocol.WorkspaceLease{}, err
+	}
+	return protocol.WorkspaceLease{
+		WorkspaceKey: workspaceKey, Fence: 7, OwnerSession: sessionID,
+		TurnID: turnID, State: "active", Rev: 1,
+	}, nil
+}
+func (h *fakeHub) ReleaseWorkspaceLease(context.Context, string, string, string, int64) error {
+	h.mu.Lock()
+	h.releaseCalls++
+	h.mu.Unlock()
+	return nil
+}
+func (h *fakeHub) ReportExecutionProgress(_ context.Context, report protocol.RunProgressReport) error {
+	h.mu.Lock()
+	h.progress = append(h.progress, report)
+	h.mu.Unlock()
+	return nil
+}
+func (h *fakeHub) ReportExecutionDone(_ context.Context, report protocol.RunDoneReport) error {
+	h.mu.Lock()
+	h.done = append(h.done, report)
+	h.mu.Unlock()
+	return nil
+}
+func (h *fakeHub) ReportExecutionFailed(_ context.Context, report protocol.RunFailedReport) error {
+	h.mu.Lock()
+	h.failed = append(h.failed, report)
+	h.mu.Unlock()
+	return nil
+}
+func (h *fakeHub) StoreExecutionArtifact(_ context.Context, in protocol.RunArtifactInput) (string, error) {
+	h.mu.Lock()
+	h.artifacts = append(h.artifacts, in)
+	id := "art_" + strconv.Itoa(len(h.artifacts))
+	h.mu.Unlock()
+	return id, nil
+}
+func (h *fakeHub) SetDispatchHook(fn func(protocol.DispatchJob)) { h.dispatchHook = fn }
+func (h *fakeHub) SetStopHook(fn func())                         { h.stopHook = fn }
+func (h *fakeHub) SetMissionEndedHook(fn func(string))           { h.missionEndedHook = fn }
+
+type funcRunner struct {
+	kind string
+	run  func(ctx context.Context, spec DispatchSpec, sink EventSink) (RunOutcome, error)
+}
+
+func (r *funcRunner) ProviderKind() string { return r.kind }
+func (r *funcRunner) Capabilities() Capabilities {
+	return Capabilities{SupportsResume: true, SupportsStreamJSON: true, SupportsAddDir: true}
+}
+func (r *funcRunner) Run(ctx context.Context, spec DispatchSpec, sink EventSink) (RunOutcome, error) {
+	return r.run(ctx, spec, sink)
+}
+
+func baseJob(permission string) protocol.DispatchJob {
+	return protocol.DispatchJob{
+		MissionID: "mis_test", RunID: "run_test", OperationID: "op_test",
+		Slot: "executor", ProviderKind: "engine-a", WorkspaceKey: "repo:test",
+		Permission: permission, Prompt: "do the work",
+	}
+}
+
+func baseBinding(t *testing.T) protocol.WorkspaceBinding {
+	t.Helper()
+	return protocol.WorkspaceBinding{
+		WorkspaceKey: "repo:test", PrimaryPath: t.TempDir(),
+		DefaultPermission: protocol.WorkspacePermissionReadOnly,
+	}
+}
+
+func TestManagerReportsUnsupportedEngineIntoChat(t *testing.T) {
+	hub := newFakeHub(baseBinding(t))
+	manager := NewManager(hub, ManagerOptions{})
+	manager.HandleDispatch(protocol.DispatchJob{
+		MissionID: "mis_test", RunID: "run_test", OperationID: "op_wave", Slot: "executor",
+		ProviderKind: "dsf", WorkspaceKey: "repo:test", Permission: "readonly", Prompt: "task",
+	})
+	waitForAdapter(t, 2*time.Second, "unsupported engine failure", func() bool {
+		hub.mu.Lock()
+		defer hub.mu.Unlock()
+		return len(hub.failed) == 1
+	})
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	if hub.failed[0].Code != "ENGINE_NOT_READY" ||
+		!strings.Contains(hub.failed[0].Message, "该引擎将在 Wave 4b-2 接入执行器") {
+		t.Fatalf("failure report = %+v", hub.failed[0])
+	}
+}
+
+func TestManagerRefusesBusyLeaseAndNeverStartsRunner(t *testing.T) {
+	workspace := t.TempDir()
+	hub := newFakeHub(protocol.WorkspaceBinding{
+		WorkspaceKey: "repo:test", PrimaryPath: workspace,
+	})
+	hub.acquireErr = protocol.E(protocol.CodeLeaseBusy, "workspace already has a live writer")
+	manager := NewManager(hub, ManagerOptions{})
+	called := false
+	manager.Register(&funcRunner{kind: "engine-a", run: func(context.Context, DispatchSpec, EventSink) (RunOutcome, error) {
+		called = true
+		return RunOutcome{}, nil
+	}})
+	manager.HandleDispatch(baseJob("workspace"))
+	waitForAdapter(t, 2*time.Second, "lease busy failure", func() bool {
+		hub.mu.Lock()
+		defer hub.mu.Unlock()
+		return len(hub.failed) == 1
+	})
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	if called {
+		t.Fatal("runner started despite busy lease")
+	}
+	if hub.failed[0].Code != protocol.CodeLeaseBusy ||
+		!strings.Contains(hub.failed[0].Message, "工作区已有执行中的写任务") {
+		t.Fatalf("lease failure = %+v", hub.failed[0])
+	}
+	if hub.releaseCalls != 0 {
+		t.Fatalf("release calls = %d, want 0 when acquisition failed", hub.releaseCalls)
+	}
+}
+
+func TestManagerLeasesRenewsReleasesAndWritesLongOutputArtifact(t *testing.T) {
+	workspace := t.TempDir()
+	hub := newFakeHub(protocol.WorkspaceBinding{
+		WorkspaceKey: "repo:test", PrimaryPath: workspace,
+	})
+	manager := NewManager(hub, ManagerOptions{LeaseTTL: 120 * time.Millisecond, ProgressEvery: time.Hour})
+	longSummary := strings.Repeat("完整执行答复", 900) // >4000 bytes
+	manager.Register(&funcRunner{kind: "engine-a", run: func(_ context.Context, _ DispatchSpec, sink EventSink) (RunOutcome, error) {
+		sink.OnSessionRef("native-a")
+		sink.OnProgress("first progress")
+		sink.OnProgress("throttled progress")
+		time.Sleep(90 * time.Millisecond)
+		sink.OnArtifact("report.txt", "text/plain", []byte("artifact body"))
+		sink.OnDone(longSummary)
+		return RunOutcome{SessionID: "native-a", Summary: longSummary}, nil
+	}})
+	manager.HandleDispatch(baseJob("workspace"))
+	waitForAdapter(t, 3*time.Second, "manager completion", func() bool {
+		hub.mu.Lock()
+		defer hub.mu.Unlock()
+		return len(hub.done) == 1 && len(hub.finished) == 1
+	})
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	if len(hub.done) != 1 {
+		t.Fatalf("done reports = %+v", hub.done)
+	}
+	report := hub.done[0]
+	if !strings.Contains(report.Summary, "全文见只读产物卡") || len([]byte(report.Summary)) > maxChatSummaryBytes+128 {
+		t.Fatalf("long summary was not bounded: %d bytes", len([]byte(report.Summary)))
+	}
+	if len(report.ArtifactIDs) != 2 {
+		t.Fatalf("artifact ids = %v, want explicit + long-output artifacts", report.ArtifactIDs)
+	}
+	if len(hub.artifacts) != 2 || string(hub.artifacts[1].Data) != longSummary {
+		t.Fatalf("stored artifacts = %+v", hub.artifacts)
+	}
+	if len(hub.progress) != 1 {
+		t.Fatalf("progress was not throttled: %+v", hub.progress)
+	}
+	if len(hub.nativeRefs) != 1 || hub.nativeRefs[0] != "native-a" {
+		t.Fatalf("native refs = %v", hub.nativeRefs)
+	}
+	if hub.acquireCalls < 2 {
+		t.Fatalf("lease was not renewed: acquire calls = %d", hub.acquireCalls)
+	}
+	if hub.releaseCalls != 1 {
+		t.Fatalf("release calls = %d, want 1", hub.releaseCalls)
+	}
+}
+
+func TestManagerCancelAllAndMissionCancelStopInFlightRuns(t *testing.T) {
+	workspace := t.TempDir()
+	hub := newFakeHub(protocol.WorkspaceBinding{
+		WorkspaceKey: "repo:test", PrimaryPath: workspace,
+	})
+	manager := NewManager(hub, ManagerOptions{})
+	if !manager.Attach() {
+		t.Fatal("Attach should register hooks into the fake Hub")
+	}
+	if hub.dispatchHook == nil || hub.stopHook == nil || hub.missionEndedHook == nil {
+		t.Fatal("Attach did not install all three hooks")
+	}
+	started := make(chan struct{}, 2)
+	cancelled := make(chan string, 2)
+	manager.Register(&funcRunner{kind: "engine-a", run: func(ctx context.Context, spec DispatchSpec, _ EventSink) (RunOutcome, error) {
+		started <- struct{}{}
+		<-ctx.Done()
+		cancelled <- spec.RunID
+		return RunOutcome{}, ctx.Err()
+	}})
+	job1 := baseJob("readonly")
+	job1.RunID, job1.OperationID = "run_1", "op_1"
+	job2 := baseJob("readonly")
+	job2.MissionID, job2.RunID, job2.OperationID = "mis_other", "run_2", "op_2"
+	manager.HandleDispatch(job1)
+	manager.HandleDispatch(job2)
+	<-started
+	<-started
+	manager.CancelMission("mis_test")
+	select {
+	case got := <-cancelled:
+		if got != "run_1" {
+			t.Fatalf("mission cancel stopped %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("mission cancel did not stop its run")
+	}
+	select {
+	case got := <-cancelled:
+		t.Fatalf("mission cancel unexpectedly stopped %q", got)
+	case <-time.After(80 * time.Millisecond):
+	}
+	manager.CancelAll()
+	select {
+	case got := <-cancelled:
+		if got != "run_2" {
+			t.Fatalf("CancelAll stopped %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("CancelAll did not stop remaining run")
+	}
+}
+
+func TestProgressThrottleUsesInjectedClock(t *testing.T) {
+	workspace := t.TempDir()
+	hub := newFakeHub(protocol.WorkspaceBinding{
+		WorkspaceKey: "repo:test", PrimaryPath: workspace,
+	})
+	now := time.Unix(100, 0)
+	manager := NewManager(hub, ManagerOptions{ProgressEvery: 1500 * time.Millisecond, Now: func() time.Time { return now }})
+	sink := &runSink{
+		manager: manager, hub: hub, job: baseJob("readonly"),
+		session: protocol.ExecutionSession{SessionID: "ses_fake", TurnID: "trn_fake"},
+		handle:  &runHandle{}, progressInterval: 1500 * time.Millisecond,
+	}
+	sink.OnProgress("first")
+	now = now.Add(500 * time.Millisecond)
+	sink.OnProgress("too soon")
+	now = now.Add(1200 * time.Millisecond)
+	sink.OnProgress("third")
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	if len(hub.progress) != 2 || hub.progress[0].Text != "first" || hub.progress[1].Text != "third" {
+		t.Fatalf("throttled progress = %+v", hub.progress)
+	}
+}

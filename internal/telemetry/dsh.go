@@ -61,6 +61,60 @@ func NewDSHProvider(opts DSHOptions) *DSHProvider {
 }
 
 func (p *DSHProvider) Snapshot(ctx context.Context) protocol.SessionTelemetry {
+	if ctx.Err() != nil {
+		return protocol.SessionTelemetry{
+			Provider: "dsh", Status: protocol.TelemetryStatusUnavailable,
+			HealthTier: protocol.HealthTierUnknown, Source: "dsh session.v4.jsonl.zstd",
+			SampledAt: nowRFC3339(), Note: "dsh session scan timed out",
+		}
+	}
+	if p.dir == "" {
+		return protocol.SessionTelemetry{
+			Provider: "dsh", Status: protocol.TelemetryStatusUnavailable,
+			HealthTier: protocol.HealthTierUnknown, Source: "dsh session.v4.jsonl.zstd",
+			SampledAt: nowRFC3339(), Note: "dsh sessions directory is unavailable",
+		}
+	}
+	if _, err := p.lookPath("zstd"); err != nil {
+		return protocol.SessionTelemetry{
+			Provider: "dsh", Status: protocol.TelemetryStatusUnavailable,
+			HealthTier: protocol.HealthTierUnknown, Source: "dsh session.v4.jsonl.zstd",
+			SampledAt: nowRFC3339(), Note: "zstd is not available for dsh telemetry",
+		}
+	}
+	candidates := limitCandidates(
+		walkCandidates(p.dir, func(name string) bool { return name == "session.v4.jsonl.zstd" }),
+		p.maxFiles,
+	)
+	return p.snapshotFromCandidates(ctx, candidates, "no readable dsh session log was found")
+}
+
+// SnapshotForSession evaluates only session files whose directory name carries
+// the requested session id (or short reference).
+func (p *DSHProvider) SnapshotForSession(ctx context.Context, sessionID string) protocol.SessionTelemetry {
+	base := protocol.SessionTelemetry{
+		Provider: "dsh", Status: protocol.TelemetryStatusUnavailable,
+		HealthTier: protocol.HealthTierUnknown, Source: "dsh session.v4.jsonl.zstd",
+		SampledAt: nowRFC3339(),
+	}
+	if _, err := p.lookPath("zstd"); err != nil {
+		base.Note = "zstd is not available for dsh telemetry"
+		return base
+	}
+	candidates := walkCandidates(p.dir, func(name string) bool {
+		return name == "session.v4.jsonl.zstd"
+	})
+	filtered := make([]candidateFile, 0, len(candidates))
+	for _, candidate := range candidates {
+		if candidateMatchesSession(filepath.Base(filepath.Dir(candidate.path)), sessionID) {
+			filtered = append(filtered, candidate)
+		}
+	}
+	return p.snapshotFromCandidates(ctx, limitCandidates(filtered, p.maxFiles),
+		"no readable dsh session log matched this session")
+}
+
+func (p *DSHProvider) snapshotFromCandidates(ctx context.Context, candidates []candidateFile, missingNote string) protocol.SessionTelemetry {
 	base := protocol.SessionTelemetry{
 		Provider: "dsh", Status: protocol.TelemetryStatusUnavailable,
 		HealthTier: protocol.HealthTierUnknown, Source: "dsh session.v4.jsonl.zstd",
@@ -74,14 +128,6 @@ func (p *DSHProvider) Snapshot(ctx context.Context) protocol.SessionTelemetry {
 		base.Note = "dsh sessions directory is unavailable"
 		return base
 	}
-	if _, err := p.lookPath("zstd"); err != nil {
-		base.Note = "zstd is not available for dsh telemetry"
-		return base
-	}
-	candidates := limitCandidates(
-		walkCandidates(p.dir, func(name string) bool { return name == "session.v4.jsonl.zstd" }),
-		p.maxFiles,
-	)
 	scanned := 0
 	for _, candidate := range candidates {
 		scanned++
@@ -117,7 +163,7 @@ func (p *DSHProvider) Snapshot(ctx context.Context) protocol.SessionTelemetry {
 		applyHealth(&out)
 		return out
 	}
-	base.Note = "no readable dsh session log was found"
+	base.Note = missingNote
 	return base
 }
 

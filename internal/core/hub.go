@@ -60,6 +60,12 @@ type Hub struct {
 	rolesChangedHook func()
 	pushHookMu       sync.Mutex
 	pushEventHook    func(protocol.EventView)
+	dispatchHookMu   sync.Mutex
+	dispatchHook     DispatchHook
+	stopHookMu       sync.Mutex
+	stopHook         StopHook
+	missionEndedMu   sync.Mutex
+	missionEndedHook MissionEndedHook
 	// pushGateSeen deduplicates the gate.created notification hint. It is
 	// process-local and never persisted; no domain state depends on it.
 	pushGateSeen sync.Map
@@ -153,6 +159,9 @@ func (h *Hub) SetPushEventHook(fn func(protocol.EventView)) {
 // firePushEvent invokes the push hook asynchronously so a slow observer can
 // never block a committed write transaction or its caller.
 func (h *Hub) firePushEvent(evt protocol.EventView) {
+	if evt.Kind == "control.stopped" {
+		h.fireStopHook()
+	}
 	h.pushHookMu.Lock()
 	fn := h.pushEventHook
 	h.pushHookMu.Unlock()

@@ -634,3 +634,85 @@ func TestRealLocalTelemetryReadOnlySmoke(t *testing.T) {
 		}
 	}
 }
+
+type scopedTelemetryFixture struct {
+	calls int
+}
+
+func (p *scopedTelemetryFixture) Snapshot(context.Context) protocol.SessionTelemetry {
+	return protocol.SessionTelemetry{
+		Provider: "dsh", Status: protocol.TelemetryStatusOK,
+		InputTokens: 11, TotalTokens: 11, Source: "global-fixture",
+	}
+}
+
+func (p *scopedTelemetryFixture) SnapshotForSession(_ context.Context, sessionID string) protocol.SessionTelemetry {
+	p.calls++
+	percent := 77.0
+	return protocol.SessionTelemetry{
+		Provider: "dsh", Status: protocol.TelemetryStatusOK, NativeRef: sessionID,
+		InputTokens: 777, TotalTokens: 777, Source: "scoped-fixture",
+		ContextUsedTokens: 77, ContextWindow: 100, ContextUsedPercent: &percent,
+	}
+}
+
+func TestAggregatorSnapshotForSessionAliasAndGlobalIsolation(t *testing.T) {
+	provider := &scopedTelemetryFixture{}
+	agg := NewAggregator([]Entry{{Slot: "executor", ProviderName: "dsh", Provider: provider}}, AggregatorOptions{
+		Timeout: time.Second, TTL: time.Minute, RefreshEvery: time.Hour,
+	})
+	snap, ok := agg.SnapshotForSession(context.Background(), "dsf", "session-1234")
+	if !ok {
+		t.Fatal("SnapshotForSession did not find the dsh entry through the dsf alias")
+	}
+	if snap.Slot != "executor" || snap.Provider != "dsh" || snap.InputTokens != 777 ||
+		snap.NativeRef != "session-1234" || snap.HealthTier != protocol.HealthTierAttention {
+		t.Fatalf("scoped snapshot = %+v", snap)
+	}
+	if provider.calls != 1 {
+		t.Fatalf("scoped provider calls = %d, want 1", provider.calls)
+	}
+	global := agg.Snapshot()
+	if len(global) != 1 || global[0].InputTokens == 777 || global[0].NativeRef == "session-1234" {
+		t.Fatalf("global cache was mutated by scoped read: %+v", global)
+	}
+	if _, ok := agg.SnapshotForSession(context.Background(), "unknown", "session-1234"); ok {
+		t.Fatal("unknown provider unexpectedly reported a scoped snapshot")
+	}
+}
+
+func TestCodexProviderScopedSnapshotSelectsKnownSession(t *testing.T) {
+	root := t.TempDir()
+	olderID := "aaaaaaaa-1111-4222-8333-444444444444"
+	newerID := "bbbbbbbb-1111-4222-8333-444444444444"
+	body := func(input int) string {
+		return fmt.Sprintf(`{"type":"event_msg","timestamp":"2026-12-27T08:11:10Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":%d,"output_tokens":10,"total_tokens":%d},"last_token_usage":{"input_tokens":%d,"output_tokens":2,"total_tokens":%d},"model_context_window":1000}}}`+"\n",
+			input, input+10, input, input+2)
+	}
+	older := filepath.Join(root, "2026", "12", "27", "rollout-2026-12-27T08-00-00-"+olderID+".jsonl")
+	newer := filepath.Join(root, "2026", "12", "27", "rollout-2026-12-27T08-01-00-"+newerID+".jsonl")
+	writeFixture(t, older, body(100))
+	writeFixture(t, newer, body(200))
+	oldTime := time.Date(2026, 12, 27, 8, 0, 0, 0, time.UTC)
+	newTime := oldTime.Add(time.Hour)
+	if err := os.Chtimes(older, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(newer, newTime, newTime); err != nil {
+		t.Fatal(err)
+	}
+	provider := NewCodexProvider(CodexOptions{Dir: root})
+	global := provider.Snapshot(context.Background())
+	if global.Status != protocol.TelemetryStatusOK || global.InputTokens != 200 {
+		t.Fatalf("global codex snapshot = %+v", global)
+	}
+	scoped := provider.SnapshotForSession(context.Background(), olderID)
+	if scoped.Status != protocol.TelemetryStatusOK || scoped.InputTokens != 100 ||
+		scoped.NativeRef != olderID[:8] {
+		t.Fatalf("scoped codex snapshot = %+v", scoped)
+	}
+	missing := provider.SnapshotForSession(context.Background(), "cccccccc-1111-4222-8333-444444444444")
+	if missing.Status != protocol.TelemetryStatusUnavailable {
+		t.Fatalf("missing scoped codex snapshot = %+v", missing)
+	}
+}

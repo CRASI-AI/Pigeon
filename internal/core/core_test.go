@@ -387,3 +387,382 @@ func TestCausedByCannotCrossSessionsOrUseAdminDecisionAsParent(t *testing.T) {
 		t.Fatalf("admin-decision caused_by receipt = %+v, want DENIED", r)
 	}
 }
+
+func TestWorkspaceBindingCommandsAreOptimisticValidatedAndSnapshotVisible(t *testing.T) {
+	e := newTestEnv(t, nil, nil)
+	ctx := context.Background()
+	dev, _ := pairTestDevice(t, e, "mac", "macos")
+	primary := t.TempDir()
+	extra := t.TempDir()
+	upsert := protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "cmd_ws_1", Action: protocol.CommandUpsertWorkspace,
+		ExpectedRev: 0, WorkspaceKey: "repo:neutral",
+		WorkspacePrimaryPath: primary, WorkspaceExtraPaths: []string{extra, extra},
+		WorkspaceProviderHints:     map[string]string{"project-hint": "anchor-1"},
+		WorkspaceDefaultPermission: protocol.WorkspacePermissionWorkspace,
+	}
+	resp, err := e.h.HandleDeviceCommand(ctx, dev.ID, upsert)
+	if err != nil {
+		t.Fatalf("upsert workspace: %v", err)
+	}
+	var binding protocol.WorkspaceBinding
+	if err := json.Unmarshal(resp.Result, &binding); err != nil {
+		t.Fatal(err)
+	}
+	if binding.WorkspaceKey != "repo:neutral" || binding.PrimaryPath != primary ||
+		len(binding.ExtraPaths) != 1 || binding.ExtraPaths[0] != extra ||
+		binding.ProviderHints["project-hint"] != "anchor-1" ||
+		binding.DefaultPermission != protocol.WorkspacePermissionWorkspace || binding.Rev != 1 {
+		t.Fatalf("upsert result = %+v", binding)
+	}
+	replay, err := e.h.HandleDeviceCommand(ctx, dev.ID, upsert)
+	if err != nil || !replay.Replay || string(replay.Result) != string(resp.Result) {
+		t.Fatalf("workspace replay = %+v err=%v", replay, err)
+	}
+	snap, err := e.h.Snapshot(ctx)
+	if err != nil || len(snap.WorkspaceBindings) != 1 ||
+		snap.WorkspaceBindings[0].PrimaryPath != primary {
+		t.Fatalf("snapshot bindings = %+v err=%v", snap.WorkspaceBindings, err)
+	}
+	if _, err := e.h.HandleDeviceCommand(ctx, dev.ID, protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "cmd_ws_bad_relative", Action: protocol.CommandUpsertWorkspace,
+		ExpectedRev: 0, WorkspaceKey: "repo:bad-relative", WorkspacePrimaryPath: "relative/path",
+	}); err == nil {
+		t.Fatal("relative workspace path was accepted")
+	} else {
+		requireProtocolCode(t, err, protocol.CodeInvalidArgument)
+	}
+	if _, err := e.h.HandleDeviceCommand(ctx, dev.ID, protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "cmd_ws_bad_file", Action: protocol.CommandUpsertWorkspace,
+		ExpectedRev: 0, WorkspaceKey: "repo:bad-file", WorkspacePrimaryPath: filepath.Join(primary, "file"),
+	}); err == nil {
+		t.Fatal("non-directory primary path was accepted")
+	} else {
+		requireProtocolCode(t, err, protocol.CodeInvalidArgument)
+	}
+	stale := upsert
+	stale.MsgID = "cmd_ws_stale"
+	if _, err := e.h.HandleDeviceCommand(ctx, dev.ID, stale); err == nil {
+		t.Fatal("stale workspace update was accepted")
+	} else {
+		requireProtocolCode(t, err, protocol.CodeStaleRev)
+	}
+	update := upsert
+	update.MsgID = "cmd_ws_2"
+	update.ExpectedRev = 1
+	update.WorkspaceDefaultPermission = protocol.WorkspacePermissionReadOnly
+	update.WorkspaceExtraPaths = nil
+	update.WorkspaceProviderHints = map[string]string{}
+	resp, err = e.h.HandleDeviceCommand(ctx, dev.ID, update)
+	if err != nil {
+		t.Fatalf("update workspace: %v", err)
+	}
+	if err := json.Unmarshal(resp.Result, &binding); err != nil || binding.Rev != 2 || len(binding.ExtraPaths) != 0 {
+		t.Fatalf("updated binding = %+v err=%v", binding, err)
+	}
+	del := protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "cmd_ws_del", Action: protocol.CommandDeleteWorkspace,
+		ExpectedRev: 2, WorkspaceKey: "repo:neutral",
+	}
+	if _, err := e.h.HandleDeviceCommand(ctx, dev.ID, del); err != nil {
+		t.Fatalf("delete workspace: %v", err)
+	}
+	snap, err = e.h.Snapshot(ctx)
+	if err != nil || len(snap.WorkspaceBindings) != 0 {
+		t.Fatalf("snapshot after delete = %+v err=%v", snap.WorkspaceBindings, err)
+	}
+	events, err := e.h.EventsAfter(ctx, 0, 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seenUpsert, seenDelete := false, false
+	for _, evt := range events.Events {
+		if evt.Kind == "workspace.upserted" {
+			seenUpsert = true
+		}
+		if evt.Kind == "workspace.deleted" {
+			seenDelete = true
+		}
+	}
+	if !seenUpsert || !seenDelete {
+		t.Fatalf("workspace events missing: upsert=%v delete=%v", seenUpsert, seenDelete)
+	}
+}
+
+func TestDispatchHooksAndElevatedOnceGateApprovalConsumesExactlyOnce(t *testing.T) {
+	e := newTestEnv(t, nil, nil)
+	ctx := context.Background()
+	dev, _ := pairTestDevice(t, e, "mac", "macos")
+	primary := t.TempDir()
+	upsert := protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "cmd_dispatch_ws", Action: protocol.CommandUpsertWorkspace,
+		ExpectedRev: 0, WorkspaceKey: e.mission.WorkspaceKey, WorkspacePrimaryPath: primary,
+		WorkspaceDefaultPermission: protocol.WorkspacePermissionReadOnly,
+	}
+	if _, err := e.h.HandleDeviceCommand(ctx, dev.ID, upsert); err != nil {
+		t.Fatalf("bind workspace: %v", err)
+	}
+	jobs := make(chan protocol.DispatchJob, 4)
+	e.h.SetDispatchHook(func(job protocol.DispatchJob) { jobs <- job })
+
+	readonly := protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "cmd_dispatch_read", Action: protocol.CommandDispatch,
+		ExpectedRev: e.mission.Rev, MissionID: e.mission.ID, Slot: "executor",
+		ProviderKind: "engine-a", Text: "inspect only", PermissionTier: "readonly",
+		ObjectiveRef: "objective:read",
+	}
+	resp, err := e.h.HandleDeviceCommand(ctx, dev.ID, readonly)
+	if err != nil {
+		t.Fatalf("dispatch readonly: %v", err)
+	}
+	var result map[string]any
+	if err := json.Unmarshal(resp.Result, &result); err != nil || result["state"] != "dispatched" {
+		t.Fatalf("readonly dispatch result = %s", resp.Result)
+	}
+	select {
+	case job := <-jobs:
+		if job.Prompt != "inspect only" || job.Permission != "readonly" ||
+			job.ProviderKind != "engine-a" || job.WorkspaceKey != e.mission.WorkspaceKey {
+			t.Fatalf("readonly job = %+v", job)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("readonly dispatch hook was not called")
+	}
+
+	elevated := protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "cmd_dispatch_elevated", Action: protocol.CommandDispatch,
+		ExpectedRev: e.mission.Rev + 1, MissionID: e.mission.ID, Slot: "executor",
+		ProviderKind: "engine-a", Text: "write with one-shot elevation",
+		PermissionTier: "elevated_once", ObjectiveRef: "objective:elevated",
+		NativeRef: "session-12345678",
+	}
+	resp, err = e.h.HandleDeviceCommand(ctx, dev.ID, elevated)
+	if err != nil {
+		t.Fatalf("dispatch elevated: %v", err)
+	}
+	result = nil
+	if err := json.Unmarshal(resp.Result, &result); err != nil || result["state"] != "pending_approval" {
+		t.Fatalf("elevated dispatch result = %s", resp.Result)
+	}
+	gateID, _ := result["gate_id"].(string)
+	if gateID == "" {
+		t.Fatal("elevated dispatch did not return gate_id")
+	}
+	var gate store.Gate
+	if err := e.st.Read(ctx, func(q *store.Queries) error {
+		var ge error
+		gate, ge = q.GetGate(ctx, gateID)
+		return ge
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if gate.Kind != "risk" || gate.State != "pending_human" {
+		t.Fatalf("elevated gate = %+v", gate)
+	}
+	var payload struct {
+		TargetSlot     string `json:"target_slot"`
+		PermissionTier string `json:"permission_tier"`
+		TaskSummary    string `json:"task_summary"`
+		SessionRef     string `json:"session_ref"`
+	}
+	if err := json.Unmarshal([]byte(gate.PayloadJSON), &payload); err != nil ||
+		payload.TargetSlot != "executor" || payload.PermissionTier != "elevated_once" ||
+		!strings.Contains(payload.TaskSummary, "one-shot") || payload.SessionRef == "" ||
+		strings.Contains(payload.SessionRef, "session-") {
+		t.Fatalf("elevated gate payload = %+v err=%v", payload, err)
+	}
+	select {
+	case job := <-jobs:
+		t.Fatalf("elevated job ran before approval: %+v", job)
+	case <-time.After(120 * time.Millisecond):
+	}
+	// The approval creates a red risk gate card in chat and emits gate.created.
+	messages := e.messages()
+	sawRiskCard := false
+	for _, msg := range messages {
+		if msg.Kind == "gate.card" && msg.EntityRef == gateID {
+			sawRiskCard = true
+		}
+	}
+	if !sawRiskCard {
+		t.Fatal("elevated gate.card was not inserted")
+	}
+	decide := protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "cmd_decide_elevated", Action: protocol.CommandDecide,
+		GateID: gate.ID, ExpectedRev: gate.Rev, Subject: gate.SubjectHash, Decision: "approve",
+	}
+	decResp, err := e.h.HandleDeviceCommand(ctx, dev.ID, decide)
+	if err != nil {
+		t.Fatalf("approve elevated gate: %v", err)
+	}
+	var gateView protocol.GateSnapshot
+	if err := json.Unmarshal(decResp.Result, &gateView); err != nil || gateView.State != "consumed" {
+		t.Fatalf("approve result = %s err=%v", decResp.Result, err)
+	}
+	select {
+	case job := <-jobs:
+		if job.Prompt != "write with one-shot elevation" || job.Permission != "elevated_once" ||
+			job.GateID != gateID {
+			t.Fatalf("approved elevated job = %+v", job)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("approved elevated job did not fire")
+	}
+	if got := e.gate(gateID); got.State != "consumed" || got.ConsumedOp == "" {
+		t.Fatalf("gate after approval = %+v", got)
+	}
+	// Replaying the same approval must not run the one-shot job twice.
+	replay, err := e.h.HandleDeviceCommand(ctx, dev.ID, decide)
+	if err != nil || !replay.Replay {
+		t.Fatalf("approval replay = %+v err=%v", replay, err)
+	}
+	select {
+	case job := <-jobs:
+		t.Fatalf("approval replay fired duplicate job: %+v", job)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	// Rejecting a separate elevated request never fires a hook.
+	second := elevated
+	second.MsgID = "cmd_dispatch_elevated_2"
+	second.ExpectedRev = e.mission.Rev + 2
+	second.Text = "would be rejected"
+	resp, err = e.h.HandleDeviceCommand(ctx, dev.ID, second)
+	if err != nil {
+		t.Fatalf("second elevated dispatch: %v", err)
+	}
+	result = nil
+	_ = json.Unmarshal(resp.Result, &result)
+	secondGateID, _ := result["gate_id"].(string)
+	secondGate := e.gate(secondGateID)
+	reject := protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "cmd_decide_reject", Action: protocol.CommandDecide,
+		GateID: secondGate.ID, ExpectedRev: secondGate.Rev, Subject: secondGate.SubjectHash,
+		Decision: "reject",
+	}
+	if _, err := e.h.HandleDeviceCommand(ctx, dev.ID, reject); err != nil {
+		t.Fatalf("reject elevated gate: %v", err)
+	}
+	if got := e.gate(secondGateID); got.State != "rejected" {
+		t.Fatalf("rejected gate = %+v", got)
+	}
+	select {
+	case job := <-jobs:
+		t.Fatalf("rejected elevated job ran: %+v", job)
+	case <-time.After(150 * time.Millisecond):
+	}
+}
+
+func TestStopAndMissionArchiveNotifyNeutralHooks(t *testing.T) {
+	e := newTestEnv(t, nil, nil)
+	ctx := context.Background()
+	dev, _ := pairTestDevice(t, e, "mac", "macos")
+	stops := make(chan struct{}, 1)
+	ended := make(chan string, 1)
+	e.h.SetStopHook(func() { stops <- struct{}{} })
+	e.h.SetMissionEndedHook(func(missionID string) { ended <- missionID })
+	ctrl, err := e.h.Stop(ctx, "hook test")
+	if err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	select {
+	case <-stops:
+	case <-time.After(2 * time.Second):
+		t.Fatal("StopHook was not notified")
+	}
+	if _, err := e.h.HandleDeviceCommand(ctx, dev.ID, protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "cmd_rearm_hook", Action: protocol.CommandRearm,
+		ExpectedRev: ctrl.Rev, ExpectedEpoch: ctrl.Epoch,
+	}); err != nil {
+		t.Fatalf("rearm: %v", err)
+	}
+	archive := protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "cmd_archive_hook", Action: protocol.CommandArchiveMission,
+		MissionID: e.mission.ID, ExpectedRev: e.mission.Rev,
+	}
+	if _, err := e.h.HandleDeviceCommand(ctx, dev.ID, archive); err != nil {
+		t.Fatalf("archive mission: %v", err)
+	}
+	select {
+	case missionID := <-ended:
+		if missionID != e.mission.ID {
+			t.Fatalf("MissionEndedHook got %q, want %q", missionID, e.mission.ID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("MissionEndedHook was not notified")
+	}
+}
+
+func (e *testEnv) messages() []store.Message {
+	e.t.Helper()
+	var out []store.Message
+	if err := e.st.Read(context.Background(), func(q *store.Queries) error {
+		var err error
+		out, err = q.ListMessagesByMission(context.Background(), e.mission.ID)
+		return err
+	}); err != nil {
+		e.t.Fatalf("list messages: %v", err)
+	}
+	return out
+}
+
+func TestExecutionReportingPersistsProgressIdleSessionAndReadOnlyArtifact(t *testing.T) {
+	e := newTestEnv(t, nil, nil)
+	ctx := context.Background()
+	primary := t.TempDir()
+	dev, _ := pairTestDevice(t, e, "mac", "macos")
+	if _, err := e.h.HandleDeviceCommand(ctx, dev.ID, protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "cmd_report_ws", Action: protocol.CommandUpsertWorkspace,
+		ExpectedRev: 0, WorkspaceKey: e.mission.WorkspaceKey, WorkspacePrimaryPath: primary,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	jobs := make(chan protocol.DispatchJob, 1)
+	e.h.SetDispatchHook(func(job protocol.DispatchJob) { jobs <- job })
+	if _, err := e.h.HandleDeviceCommand(ctx, dev.ID, protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "cmd_report_dispatch", Action: protocol.CommandDispatch,
+		ExpectedRev: e.mission.Rev, MissionID: e.mission.ID, Slot: "executor",
+		ProviderKind: "engine-a", Text: "run with reporting", PermissionTier: "readonly",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	job := <-jobs
+	session, err := e.h.BeginExecution(ctx, job)
+	if err != nil {
+		t.Fatalf("BeginExecution: %v", err)
+	}
+	if err := e.h.ReportExecutionProgress(ctx, protocol.RunProgressReport{
+		MissionID: job.MissionID, RunID: job.RunID, SessionID: session.SessionID,
+		AuthorID: job.Slot, Text: "working",
+	}); err != nil {
+		t.Fatalf("progress: %v", err)
+	}
+	full := []byte(strings.Repeat("完整答复", 1200))
+	artID, err := e.h.StoreExecutionArtifact(ctx, protocol.RunArtifactInput{
+		MissionID: job.MissionID, RunID: job.RunID, SessionID: session.SessionID,
+		AuthorID: job.Slot, MediaType: "text/plain", Data: full,
+	})
+	if err != nil || artID == "" {
+		t.Fatalf("StoreExecutionArtifact: id=%q err=%v", artID, err)
+	}
+	preview, err := e.h.ArtifactPreview(ctx, artID, 1024)
+	if err != nil || preview.Bytes != int64(len(full)) {
+		t.Fatalf("ArtifactPreview: %+v err=%v", preview, err)
+	}
+	if err := e.h.ReportExecutionDone(ctx, protocol.RunDoneReport{
+		MissionID: job.MissionID, RunID: job.RunID, OperationID: job.OperationID,
+		SessionID: session.SessionID, AuthorID: job.Slot, Summary: "完成了", ArtifactIDs: []string{artID},
+	}); err != nil {
+		t.Fatalf("done: %v", err)
+	}
+	if sess := getSession(t, e, session.SessionID); sess.State != "idle" || sess.ActiveTurnID != "" {
+		t.Fatalf("finished execution session = %+v", sess)
+	}
+	kinds := map[string]int{}
+	for _, message := range e.messages() {
+		kinds[message.Kind]++
+	}
+	if kinds["report.progress"] != 1 || kinds["report.artifact"] != 1 || kinds["report.done"] != 1 {
+		t.Fatalf("message kinds = %v", kinds)
+	}
+}

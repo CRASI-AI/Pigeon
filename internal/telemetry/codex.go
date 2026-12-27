@@ -43,6 +43,35 @@ func NewCodexProvider(opts CodexOptions) *CodexProvider {
 }
 
 func (p *CodexProvider) Snapshot(ctx context.Context) protocol.SessionTelemetry {
+	if ctx.Err() != nil {
+		return protocol.SessionTelemetry{
+			Provider: "codex", Status: protocol.TelemetryStatusUnavailable,
+			HealthTier: protocol.HealthTierUnknown, Source: "codex rollout token_count scan",
+			SampledAt: nowRFC3339(), Note: "codex rollout scan timed out",
+		}
+	}
+	candidates := limitCandidates(
+		walkCandidates(p.dir, func(name string) bool {
+			return strings.HasPrefix(name, "rollout-") && strings.HasSuffix(name, ".jsonl")
+		}),
+		p.maxFiles,
+	)
+	return p.snapshotFromCandidates(ctx, candidates, "no readable codex rollout was found")
+}
+
+// SnapshotForSession evaluates only rollout files whose name carries the
+// requested session id (or its short reference). This is an optional read-only
+// helper for workspace-scoped telemetry; Snapshot(ctx) stays unchanged.
+func (p *CodexProvider) SnapshotForSession(ctx context.Context, sessionID string) protocol.SessionTelemetry {
+	candidates := walkCandidates(p.dir, func(name string) bool {
+		return strings.HasPrefix(name, "rollout-") && strings.HasSuffix(name, ".jsonl") &&
+			candidateMatchesSession(name, sessionID)
+	})
+	return p.snapshotFromCandidates(ctx, limitCandidates(candidates, p.maxFiles),
+		"no readable codex rollout matched this session")
+}
+
+func (p *CodexProvider) snapshotFromCandidates(ctx context.Context, candidates []candidateFile, missingNote string) protocol.SessionTelemetry {
 	base := protocol.SessionTelemetry{
 		Provider: "codex", Status: protocol.TelemetryStatusUnavailable,
 		HealthTier: protocol.HealthTierUnknown, Source: "codex rollout token_count scan",
@@ -56,12 +85,6 @@ func (p *CodexProvider) Snapshot(ctx context.Context) protocol.SessionTelemetry 
 		base.Note = "codex sessions directory is unavailable"
 		return base
 	}
-	candidates := limitCandidates(
-		walkCandidates(p.dir, func(name string) bool {
-			return strings.HasPrefix(name, "rollout-") && strings.HasSuffix(name, ".jsonl")
-		}),
-		p.maxFiles,
-	)
 	scanned := 0
 	for _, candidate := range candidates {
 		scanned++
@@ -104,7 +127,7 @@ func (p *CodexProvider) Snapshot(ctx context.Context) protocol.SessionTelemetry 
 		applyHealth(&out)
 		return out
 	}
-	base.Note = "no readable codex rollout was found"
+	base.Note = missingNote
 	return base
 }
 

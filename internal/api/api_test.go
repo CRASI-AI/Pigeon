@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +15,7 @@ import (
 	"github.com/coder/websocket"
 
 	"pigeon/internal/core"
+	"pigeon/internal/discovery"
 	"pigeon/internal/protocol"
 	"pigeon/internal/quota"
 	"pigeon/internal/store"
@@ -1594,5 +1597,339 @@ func TestPushEventHookReceivesOnlyCommittedNeutralSummaries(t *testing.T) {
 	case extra := <-hooks:
 		t.Fatalf("unexpected extra push hook event: %+v", extra)
 	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+type scopedAPIProvider struct{}
+
+func (scopedAPIProvider) Snapshot(context.Context) protocol.SessionTelemetry {
+	return protocol.SessionTelemetry{
+		Provider: "codex", Status: protocol.TelemetryStatusOK,
+		InputTokens: 10, TotalTokens: 10, Source: "api-global",
+	}
+}
+
+func (scopedAPIProvider) SnapshotForSession(_ context.Context, sessionID string) protocol.SessionTelemetry {
+	percent := 42.0
+	return protocol.SessionTelemetry{
+		Provider: "codex", Status: protocol.TelemetryStatusOK, NativeRef: sessionID,
+		InputTokens: 4242, TotalTokens: 4242, ContextUsedTokens: 42, ContextWindow: 100,
+		ContextUsedPercent: &percent, Source: "api-scoped",
+	}
+}
+
+// missionTelemetryAPIProvider has a deliberately loud global snapshot so a
+// regression to the global cache is immediately visible in the response.
+type missionTelemetryAPIProvider struct {
+	snapshots map[string]protocol.SessionTelemetry
+}
+
+func (missionTelemetryAPIProvider) Snapshot(context.Context) protocol.SessionTelemetry {
+	return protocol.SessionTelemetry{
+		Provider: "codex", Status: protocol.TelemetryStatusOK,
+		InputTokens: 999999, TotalTokens: 999999, CompactionCount: 9,
+		Source: "global-must-not-leak",
+	}
+}
+
+func (p missionTelemetryAPIProvider) SnapshotForSession(_ context.Context, sessionID string) protocol.SessionTelemetry {
+	if snapshot, ok := p.snapshots[sessionID]; ok {
+		return snapshot
+	}
+	return protocol.SessionTelemetry{
+		Provider: "codex", Status: protocol.TelemetryStatusUnavailable,
+		HealthTier: protocol.HealthTierUnknown, Source: "fixture-codex",
+		Note: "no fixture log for this session",
+	}
+}
+
+func missionTelemetryBySlot(t *testing.T, list protocol.MissionTelemetryList) map[string]protocol.SessionTelemetry {
+	t.Helper()
+	out := make(map[string]protocol.SessionTelemetry, len(list.Telemetry))
+	for _, item := range list.Telemetry {
+		if _, exists := out[item.Slot]; exists {
+			t.Fatalf("duplicate telemetry slot %q in %+v", item.Slot, list)
+		}
+		out[item.Slot] = item
+	}
+	return out
+}
+
+func TestMissionTelemetryIsScopedToActiveSessionsAndNeverFallsBack(t *testing.T) {
+	ctx := context.Background()
+	reviewerNative := "session-1234567890abcdef"
+	orchestratorNative := "session-missing-000000"
+	mapperNative := "session-mapper-abcdef"
+	otherNative := "session-bbbbbbbbbbbbbbbb"
+	reviewerPercent := 85.0
+	otherPercent := 10.0
+	provider := missionTelemetryAPIProvider{snapshots: map[string]protocol.SessionTelemetry{
+		reviewerNative: {
+			Slot: "provider-side-slot", Provider: "codex", Status: protocol.TelemetryStatusOK,
+			NativeRef: "provider-side-ref", InputTokens: 4242, OutputTokens: 100, TotalTokens: 4342,
+			ContextUsedTokens: 85, ContextWindow: 100, ContextUsedPercent: &reviewerPercent,
+			CompactionCount: 2, LastCompactedAt: "2026-12-26T10:05:00Z", Source: "fixture-codex",
+		},
+		otherNative: {
+			Provider: "codex", Status: protocol.TelemetryStatusOK,
+			InputTokens: 777, TotalTokens: 777, ContextUsedTokens: 10, ContextWindow: 100,
+			ContextUsedPercent: &otherPercent, CompactionCount: 1, Source: "fixture-codex",
+		},
+	}}
+	agg := telemetry.NewAggregator([]telemetry.Entry{
+		{Slot: "executor", ProviderName: "codex", Provider: provider},
+	}, telemetry.AggregatorOptions{Timeout: time.Second, TTL: time.Minute, RefreshEvery: time.Hour})
+	e := newAPIEnv(t, func(o *Options) { o.Telemetry = agg })
+	if err := e.hub.EnsureDefaultRoles(ctx, []protocol.RoleProfile{
+		{Slot: "orchestrator", DisplayName: "大脑", ColorToken: "indigo", ProviderKind: "codex", SortOrder: 0, Enabled: true},
+		{Slot: "reviewer", DisplayName: "评审", ColorToken: "purple", ProviderKind: "codex", SortOrder: 1, Enabled: true},
+		{Slot: "executor", DisplayName: "执行官", ColorToken: "orange", ProviderKind: "codex", SortOrder: 2, Enabled: true},
+		{Slot: "mapper", DisplayName: "测绘", ColorToken: "teal", ProviderKind: "unlisted-engine", SortOrder: 3, Enabled: true},
+	}); err != nil {
+		t.Fatalf("seed roles: %v", err)
+	}
+	attach := func(missionID, runID, slot, actorID, nativeRef string) core.AttachObserveResult {
+		t.Helper()
+		result, err := e.hub.AttachObserve(ctx, core.AttachObserveInput{
+			MissionID: missionID, RunID: runID, Slot: slot,
+			ActorID: actorID, NativeRef: nativeRef,
+		})
+		if err != nil {
+			t.Fatalf("attach %s: %v", slot, err)
+		}
+		return result
+	}
+	reviewer := attach(e.mission.ID, e.run.ID, "reviewer", "api-reviewer", reviewerNative)
+	orchestrator := attach(e.mission.ID, e.run.ID, "orchestrator", "api-orchestrator", orchestratorNative)
+	mapper := attach(e.mission.ID, e.run.ID, "mapper", "api-mapper", mapperNative)
+
+	otherMission, err := e.hub.CreateMission(ctx, core.CreateMissionInput{
+		Title: "Other API mission", WorkspaceKey: "repo:api-other", TemplateRef: "core/0.1",
+	})
+	if err != nil {
+		t.Fatalf("create other mission: %v", err)
+	}
+	otherRun, err := e.hub.CreateRun(ctx, core.CreateRunInput{MissionID: otherMission.ID})
+	if err != nil {
+		t.Fatalf("create other run: %v", err)
+	}
+	other := attach(otherMission.ID, otherRun.ID, "executor", "api-other-actor", otherNative)
+
+	emptyMission, err := e.hub.CreateMission(ctx, core.CreateMissionInput{
+		Title: "Empty API mission", WorkspaceKey: "repo:api-empty", TemplateRef: "core/0.1",
+	})
+	if err != nil {
+		t.Fatalf("create empty mission: %v", err)
+	}
+
+	path := "/v0/missions/" + e.mission.ID + "/telemetry"
+	if status, _ := e.do("GET", path, "", nil); status != http.StatusUnauthorized {
+		t.Fatalf("mission telemetry without token status=%d, want 401", status)
+	}
+	if status, _ := e.do("GET", path, "not-a-real-token", nil); status != http.StatusUnauthorized {
+		t.Fatalf("mission telemetry with wrong token status=%d, want 401", status)
+	}
+	status, body := e.do("GET", "/v0/missions/mis_missing/telemetry", e.macToken, nil)
+	if status != http.StatusNotFound || !strings.Contains(string(body), "NOT_FOUND") {
+		t.Fatalf("missing mission telemetry status=%d body=%s", status, body)
+	}
+	status, body = e.do("GET", path, e.macToken, nil)
+	if status != http.StatusOK {
+		t.Fatalf("mission telemetry status=%d body=%s", status, body)
+	}
+	var list protocol.MissionTelemetryList
+	if err := json.Unmarshal(body, &list); err != nil {
+		t.Fatalf("decode mission telemetry: %v", err)
+	}
+	if list.V != protocol.Version || list.MissionID != e.mission.ID ||
+		list.GeneratedAt == "" || len(list.Telemetry) != 4 {
+		t.Fatalf("mission telemetry envelope = %+v", list)
+	}
+	bySlot := missionTelemetryBySlot(t, list)
+
+	gotReviewer := bySlot["reviewer"]
+	if gotReviewer.SessionID != reviewer.SessionID || gotReviewer.Slot != "reviewer" ||
+		gotReviewer.NativeRef != "1234567890ab" ||
+		gotReviewer.Status != protocol.TelemetryStatusOK ||
+		gotReviewer.HealthTier != protocol.HealthTierRecommended ||
+		gotReviewer.CompactionCount != 2 ||
+		gotReviewer.LastCompactedAt != "2026-12-26T10:05:00Z" ||
+		gotReviewer.InputTokens != 4242 || gotReviewer.OutputTokens != 100 ||
+		gotReviewer.ContextUsedPercent == nil || *gotReviewer.ContextUsedPercent != 85 {
+		t.Fatalf("reviewer telemetry = %+v", gotReviewer)
+	}
+
+	gotExecutor := bySlot["executor"]
+	if gotExecutor.SessionID != e.attach.SessionID || gotExecutor.NativeRef != "" ||
+		gotExecutor.Status != protocol.TelemetryStatusUnavailable ||
+		gotExecutor.HealthTier != protocol.HealthTierUnknown ||
+		gotExecutor.InputTokens != 0 || gotExecutor.CompactionCount != 0 ||
+		gotExecutor.Note == "" {
+		t.Fatalf("executor (no native_ref) telemetry = %+v", gotExecutor)
+	}
+
+	gotOrchestrator := bySlot["orchestrator"]
+	if gotOrchestrator.SessionID != orchestrator.SessionID ||
+		gotOrchestrator.NativeRef != "missing-0000" ||
+		gotOrchestrator.Status != protocol.TelemetryStatusUnavailable ||
+		gotOrchestrator.HealthTier != protocol.HealthTierUnknown ||
+		gotOrchestrator.InputTokens != 0 || gotOrchestrator.CompactionCount != 0 ||
+		gotOrchestrator.Note == "" {
+		t.Fatalf("orchestrator (missing log) telemetry = %+v", gotOrchestrator)
+	}
+
+	gotMapper := bySlot["mapper"]
+	if gotMapper.SessionID != mapper.SessionID || gotMapper.NativeRef != "mapper-abcde" ||
+		gotMapper.Provider != "unlisted-engine" ||
+		gotMapper.Status != protocol.TelemetryStatusUnavailable ||
+		gotMapper.HealthTier != protocol.HealthTierUnknown ||
+		gotMapper.InputTokens != 0 || gotMapper.Note == "" {
+		t.Fatalf("mapper (unsupported provider) telemetry = %+v", gotMapper)
+	}
+	for _, forbidden := range []string{
+		"global-must-not-leak", "999999", reviewerNative, orchestratorNative,
+		mapperNative, "provider-side-ref", "provider-side-slot",
+	} {
+		if strings.Contains(string(body), forbidden) {
+			t.Fatalf("mission telemetry leaked forbidden value %q: %s", forbidden, body)
+		}
+	}
+
+	status, body = e.do("GET", "/v0/missions/"+otherMission.ID+"/telemetry", e.macToken, nil)
+	if status != http.StatusOK {
+		t.Fatalf("other mission telemetry status=%d body=%s", status, body)
+	}
+	var otherList protocol.MissionTelemetryList
+	if err := json.Unmarshal(body, &otherList); err != nil {
+		t.Fatalf("decode other mission telemetry: %v", err)
+	}
+	if len(otherList.Telemetry) != 1 {
+		t.Fatalf("other mission telemetry = %+v", otherList)
+	}
+	gotOther := otherList.Telemetry[0]
+	if gotOther.SessionID != other.SessionID || gotOther.Slot != "executor" ||
+		gotOther.NativeRef != "bbbbbbbbbbbb" || gotOther.InputTokens != 777 ||
+		gotOther.CompactionCount != 1 || gotOther.Status != protocol.TelemetryStatusOK {
+		t.Fatalf("other mission telemetry item = %+v", gotOther)
+	}
+	if strings.Contains(string(body), "1234567890ab") || strings.Contains(string(body), "4242") {
+		t.Fatalf("other mission telemetry leaked mission A data: %s", body)
+	}
+
+	status, body = e.do("GET", "/v0/missions/"+emptyMission.ID+"/telemetry", e.macToken, nil)
+	if status != http.StatusOK || !strings.Contains(string(body), `"telemetry":[]`) {
+		t.Fatalf("empty mission telemetry status=%d body=%s", status, body)
+	}
+}
+
+func apiWorkspaceDiscoveryFixture(t *testing.T) (string, *discovery.Scanner, string) {
+	t.Helper()
+	workspace := t.TempDir()
+	codexRoot := filepath.Join(t.TempDir(), "codex")
+	if err := os.MkdirAll(filepath.Join(codexRoot, "2026", "12", "27"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sessionID := "12121212-1212-4212-8212-121212121212"
+	payload, _ := json.Marshal(map[string]any{"id": sessionID, "cwd": workspace})
+	line, _ := json.Marshal(map[string]any{"type": "session_meta", "payload": json.RawMessage(payload)})
+	if err := os.WriteFile(
+		filepath.Join(codexRoot, "2026", "12", "27", "rollout-"+sessionID+".jsonl"),
+		append(line, '\n'), 0o600,
+	); err != nil {
+		t.Fatal(err)
+	}
+	scanner := discovery.NewScanner(discovery.Options{
+		CodexSessionsDir: codexRoot,
+		DSHSessionsDir:   filepath.Join(t.TempDir(), "missing-dsh"),
+		MCodeSQLitePath:  filepath.Join(t.TempDir(), "missing-mcode.sqlite"),
+		AgySQLitePath:    filepath.Join(t.TempDir(), "missing-agy.sqlite"),
+	})
+	return workspace, scanner, sessionID
+}
+
+func bindAPIWorkspace(t *testing.T, e *apiTestEnv, workspace string) {
+	t.Helper()
+	cmd := protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "cmd_api_workspace_bind", Action: protocol.CommandUpsertWorkspace,
+		ExpectedRev: 0, WorkspaceKey: e.mission.WorkspaceKey, WorkspacePrimaryPath: workspace,
+		WorkspaceDefaultPermission: protocol.WorkspacePermissionReadOnly,
+	}
+	if _, err := e.hub.HandleDeviceCommand(context.Background(), e.macDevice.ID, cmd); err != nil {
+		t.Fatalf("bind workspace: %v", err)
+	}
+}
+
+func TestWorkspaceSessionsRouteIsAuthenticatedBoundedAndNotFound(t *testing.T) {
+	workspace, scanner, _ := apiWorkspaceDiscoveryFixture(t)
+	e := newAPIEnv(t, func(o *Options) { o.Discovery = scanner })
+	bindAPIWorkspace(t, e, workspace)
+	path := "/v0/workspaces/" + e.mission.WorkspaceKey + "/sessions"
+	if status, _ := e.do("GET", path, "", nil); status != http.StatusUnauthorized {
+		t.Fatalf("workspace sessions without token status=%d, want 401", status)
+	}
+	if status, _ := e.do("GET", path, "not-a-real-token", nil); status != http.StatusUnauthorized {
+		t.Fatalf("workspace sessions with wrong token status=%d, want 401", status)
+	}
+	status, body := e.do("GET", path, e.macToken, nil)
+	if status != http.StatusOK {
+		t.Fatalf("workspace sessions status=%d body=%s", status, body)
+	}
+	var list protocol.WorkspaceSessionList
+	if err := json.Unmarshal(body, &list); err != nil {
+		t.Fatal(err)
+	}
+	if list.V != protocol.Version || list.WorkspaceKey != e.mission.WorkspaceKey ||
+		list.GeneratedAt == "" || len(list.Sessions) != 1 || list.Sessions[0].Provider != "codex" {
+		t.Fatalf("workspace session list = %+v", list)
+	}
+	if strings.Contains(string(body), workspace) || strings.Contains(string(body), "rollout-") {
+		t.Fatalf("workspace session list leaked a host path: %s", body)
+	}
+	status, body = e.do("GET", "/v0/workspaces/repo:missing/sessions", e.macToken, nil)
+	if status != http.StatusNotFound || !strings.Contains(string(body), "NOT_FOUND") {
+		t.Fatalf("missing workspace binding status=%d body=%s", status, body)
+	}
+}
+
+func TestTelemetryWorkspaceScopeFallsBackAndUsesLatestDiscoveredSession(t *testing.T) {
+	workspace, scanner, sessionID := apiWorkspaceDiscoveryFixture(t)
+	agg := telemetry.NewAggregator([]telemetry.Entry{
+		{Slot: "executor", ProviderName: "codex", Provider: scopedAPIProvider{}},
+	}, telemetry.AggregatorOptions{Timeout: time.Second, TTL: time.Minute, RefreshEvery: time.Hour})
+	e := newAPIEnv(t, func(o *Options) {
+		o.Discovery = scanner
+		o.Telemetry = agg
+	})
+	status, body := e.do("GET", "/v0/telemetry?workspace_key=repo:unbound", e.macToken, nil)
+	if status != http.StatusOK {
+		t.Fatalf("unbound workspace telemetry status=%d body=%s", status, body)
+	}
+	var fallback protocol.ScopedTelemetryList
+	if err := json.Unmarshal(body, &fallback); err != nil {
+		t.Fatal(err)
+	}
+	if fallback.Scope != protocol.TelemetryScopeGlobal || fallback.WorkspaceKey != "repo:unbound" ||
+		fallback.FallbackReason != "workspace_not_found" {
+		t.Fatalf("unbound workspace telemetry = %+v", fallback)
+	}
+	bindAPIWorkspace(t, e, workspace)
+	status, body = e.do("GET", "/v0/telemetry?workspace_key="+e.mission.WorkspaceKey, e.macToken, nil)
+	if status != http.StatusOK {
+		t.Fatalf("scoped workspace telemetry status=%d body=%s", status, body)
+	}
+	var scoped protocol.ScopedTelemetryList
+	if err := json.Unmarshal(body, &scoped); err != nil {
+		t.Fatal(err)
+	}
+	if scoped.Scope != protocol.TelemetryScopeWorkspace || scoped.FallbackReason != "" ||
+		len(scoped.Telemetry) != 1 || scoped.Telemetry[0].NativeRef != sessionID ||
+		scoped.Telemetry[0].InputTokens != 4242 {
+		t.Fatalf("scoped workspace telemetry = %+v", scoped)
+	}
+	if status, _ := e.do("GET", "/v0/telemetry?workspace_key=bad/key", "", nil); status != http.StatusUnauthorized {
+		t.Fatalf("workspace telemetry without token status=%d, want 401", status)
+	}
+	if status, _ := e.do("GET", "/v0/telemetry?workspace_key=bad/key", e.macToken, nil); status != http.StatusBadRequest {
+		t.Fatalf("invalid workspace key telemetry status=%d, want 400", status)
 	}
 }

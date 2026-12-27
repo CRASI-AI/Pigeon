@@ -1,0 +1,146 @@
+package protocol
+
+// WorkspaceBinding is the authenticated control-plane view of one local
+// project binding. Paths and provider hints are persisted only in the local
+// Hub SQLite database and are never part of a push notification payload.
+type WorkspaceBinding struct {
+	WorkspaceKey      string            `json:"workspace_key"`
+	PrimaryPath       string            `json:"primary_path"`
+	ExtraPaths        []string          `json:"extra_paths"`
+	ProviderHints     map[string]string `json:"provider_hints"`
+	DefaultPermission string            `json:"default_permission"`
+	Rev               int64             `json:"rev"`
+	CreatedAt         string            `json:"created_at"`
+	UpdatedAt         string            `json:"updated_at"`
+}
+
+const (
+	WorkspacePermissionReadOnly  = "readonly"
+	WorkspacePermissionWorkspace = "workspace"
+)
+
+// WorkspaceSessionRef is one redacted local session reference discovered for
+// a bound workspace. Title never contains a host path or transcript content.
+type WorkspaceSessionRef struct {
+	Provider  string `json:"provider"`
+	SessionID string `json:"session_id"`
+	ShortRef  string `json:"short_ref"`
+	Title     string `json:"title"`
+	UpdatedAt string `json:"updated_at"`
+	Source    string `json:"source"`
+}
+
+// WorkspaceSessionList is the authenticated read response for
+// GET /v0/workspaces/{key}/sessions.
+type WorkspaceSessionList struct {
+	V            string                `json:"v"`
+	WorkspaceKey string                `json:"workspace_key"`
+	GeneratedAt  string                `json:"generated_at"`
+	Sessions     []WorkspaceSessionRef `json:"sessions"`
+}
+
+const (
+	TelemetryScopeWorkspace = "workspace"
+	TelemetryScopeGlobal    = "global"
+)
+
+// ScopedTelemetryList is returned only when GET /v0/telemetry includes
+// workspace_key. A workspace with no usable local sample falls back to the
+// global telemetry cache and says so explicitly through Scope/FallbackReason.
+type ScopedTelemetryList struct {
+	V              string             `json:"v"`
+	GeneratedAt    string             `json:"generated_at"`
+	Scope          string             `json:"scope"`
+	WorkspaceKey   string             `json:"workspace_key,omitempty"`
+	FallbackReason string             `json:"fallback_reason,omitempty"`
+	Telemetry      []SessionTelemetry `json:"telemetry"`
+}
+
+// DispatchJob is the neutral composition boundary between the Hub and an
+// external execution manager. It deliberately carries no host paths; the
+// manager resolves the current workspace binding through the Hub.
+type DispatchJob struct {
+	MissionID       string `json:"mission_id"`
+	RunID           string `json:"run_id"`
+	OperationID     string `json:"operation_id"`
+	SessionID       string `json:"session_id,omitempty"`
+	Slot            string `json:"slot"`
+	ProviderKind    string `json:"provider_kind"`
+	WorkspaceKey    string `json:"workspace_key"`
+	Permission      string `json:"permission_tier"`
+	Prompt          string `json:"prompt"`
+	NativeSessionID string `json:"native_ref,omitempty"`
+	GateID          string `json:"gate_id,omitempty"`
+	ObjectiveRef    string `json:"objective_ref,omitempty"`
+}
+
+// ExecutionSession is the Hub-owned session generation prepared for one
+// background execution.
+type ExecutionSession struct {
+	SessionID  string `json:"session_id"`
+	TurnID     string `json:"turn_id"`
+	Generation int64  `json:"generation"`
+	ActorID    string `json:"actor_id"`
+	RunID      string `json:"run_id"`
+}
+
+// ExecutionFinish closes the active logical turn of an execution session.
+type ExecutionFinish struct {
+	SessionID string `json:"session_id"`
+	State     string `json:"state,omitempty"`
+}
+
+// WorkspaceLease is the neutral lease receipt used by the execution manager.
+type WorkspaceLease struct {
+	WorkspaceKey string `json:"workspace_key"`
+	Fence        int64  `json:"fence"`
+	OwnerSession string `json:"owner_session"`
+	TurnID       string `json:"turn_id"`
+	ExpiresAt    string `json:"expires_at"`
+	State        string `json:"state"`
+	Rev          int64  `json:"rev"`
+}
+
+// RunProgressReport appends one bounded progress message for an execution.
+type RunProgressReport struct {
+	MissionID string `json:"mission_id"`
+	RunID     string `json:"run_id"`
+	SessionID string `json:"session_id,omitempty"`
+	AuthorID  string `json:"author_id"`
+	Phase     string `json:"phase,omitempty"`
+	Text      string `json:"text"`
+}
+
+// RunArtifactInput stores adapter-produced bytes as an immutable object. Data
+// is in-memory only and is never serialized into a command or event.
+type RunArtifactInput struct {
+	MissionID string `json:"mission_id"`
+	RunID     string `json:"run_id"`
+	SessionID string `json:"session_id,omitempty"`
+	AuthorID  string `json:"author_id"`
+	Name      string `json:"name,omitempty"`
+	MediaType string `json:"media_type"`
+	Data      []byte `json:"-"`
+}
+
+// RunDoneReport commits the final execution summary and optional artifact IDs.
+type RunDoneReport struct {
+	MissionID   string   `json:"mission_id"`
+	RunID       string   `json:"run_id"`
+	OperationID string   `json:"operation_id,omitempty"`
+	SessionID   string   `json:"session_id,omitempty"`
+	AuthorID    string   `json:"author_id"`
+	Summary     string   `json:"summary"`
+	ArtifactIDs []string `json:"artifact_ids,omitempty"`
+}
+
+// RunFailedReport commits a clear failure notice into the group chat.
+type RunFailedReport struct {
+	MissionID   string `json:"mission_id"`
+	RunID       string `json:"run_id"`
+	OperationID string `json:"operation_id,omitempty"`
+	SessionID   string `json:"session_id,omitempty"`
+	AuthorID    string `json:"author_id"`
+	Code        string `json:"code"`
+	Message     string `json:"message"`
+}

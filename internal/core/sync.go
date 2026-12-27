@@ -42,10 +42,11 @@ func (h *Hub) Snapshot(ctx context.Context) (protocol.Snapshot, error) {
 				StreamID: data.Control.StreamID, Epoch: data.Control.Epoch,
 				Stopped: data.Control.Stopped, Rev: data.Control.Rev,
 			},
-			Missions: make([]protocol.MissionSnapshot, 0, len(data.Missions)),
-			Sessions: make([]protocol.SessionSnapshot, 0, len(data.Sessions)),
-			Gates:    make([]protocol.GateSnapshot, 0, len(data.Gates)),
-			Roles:    make([]protocol.RoleProfile, 0, len(data.Roles)),
+			Missions:          make([]protocol.MissionSnapshot, 0, len(data.Missions)),
+			Sessions:          make([]protocol.SessionSnapshot, 0, len(data.Sessions)),
+			Gates:             make([]protocol.GateSnapshot, 0, len(data.Gates)),
+			Roles:             make([]protocol.RoleProfile, 0, len(data.Roles)),
+			WorkspaceBindings: make([]protocol.WorkspaceBinding, 0),
 		}
 		for _, m := range data.Missions {
 			out.Missions = append(out.Missions, protocol.MissionSnapshot{
@@ -66,6 +67,17 @@ func (h *Hub) Snapshot(ctx context.Context) (protocol.Snapshot, error) {
 		}
 		for _, role := range data.Roles {
 			out.Roles = append(out.Roles, roleProfileView(role))
+		}
+		bindings, err := q.ListWorkspaceBindings(ctx)
+		if err != nil {
+			return err
+		}
+		for _, binding := range bindings {
+			view, pe := workspaceBindingView(binding)
+			if pe != nil {
+				return pe
+			}
+			out.WorkspaceBindings = append(out.WorkspaceBindings, view)
 		}
 		return nil
 	})
@@ -358,6 +370,68 @@ func (h *Hub) ListMissionMessages(ctx context.Context, missionID string, limit i
 			return protocol.MessageList{}, pe
 		}
 		return protocol.MessageList{}, protocol.E(protocol.CodeUnavailable, "message history unavailable")
+	}
+	return out, nil
+}
+
+// MissionActiveSession is one active session generation of a mission. It is a
+// neutral read-only join over sessions and the role table: ProviderKind is the
+// operator-configured engine string and core never interprets its value.
+type MissionActiveSession struct {
+	SessionID    string
+	Slot         string
+	NativeRef    string
+	State        string
+	ProviderKind string
+}
+
+// ListMissionActiveSessions returns every active session of one mission with
+// the provider_kind bound to its slot. A missing mission is NOT_FOUND. The
+// caller (the API composition layer) decides how to sample telemetry; core
+// never imports telemetry and never falls back to global session data.
+func (h *Hub) ListMissionActiveSessions(ctx context.Context, missionID string) ([]MissionActiveSession, error) {
+	if !protocol.IsSafeRef(missionID, 128) {
+		return nil, protocol.E(protocol.CodeInvalidArgument, "mission_id is invalid")
+	}
+	out := make([]MissionActiveSession, 0)
+	err := h.st.Read(ctx, func(q *store.Queries) error {
+		if _, err := q.GetMission(ctx, missionID); err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return protocol.E(protocol.CodeNotFound, "mission not found")
+			}
+			return err
+		}
+		sessions, err := q.ListSessionsByMission(ctx, missionID)
+		if err != nil {
+			return err
+		}
+		for _, sess := range sessions {
+			if !sess.Active {
+				continue
+			}
+			providerKind := ""
+			role, roleErr := q.GetRole(ctx, sess.Slot)
+			if roleErr == nil {
+				providerKind = role.ProviderKind
+			} else if !errors.Is(roleErr, store.ErrNotFound) {
+				return roleErr
+			}
+			out = append(out, MissionActiveSession{
+				SessionID:    sess.ID,
+				Slot:         sess.Slot,
+				NativeRef:    sess.NativeRef,
+				State:        sess.State,
+				ProviderKind: providerKind,
+			})
+		}
+		return nil
+	})
+	if err != nil {
+		var pe *protocol.Error
+		if errors.As(err, &pe) {
+			return nil, pe
+		}
+		return nil, protocol.E(protocol.CodeUnavailable, "mission sessions unavailable")
 	}
 	return out, nil
 }

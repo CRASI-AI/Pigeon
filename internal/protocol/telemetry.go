@@ -40,6 +40,7 @@ func EvaluateTelemetryHealth(status string, compactionCount int, contextUsedPerc
 // recorded; a synthetic percentage is never invented.
 type SessionTelemetry struct {
 	Slot                  string   `json:"slot"`
+	SessionID             string   `json:"session_id,omitempty"`
 	Provider              string   `json:"provider"`
 	Status                string   `json:"status"`
 	NativeRef             string   `json:"native_ref,omitempty"`
@@ -64,6 +65,16 @@ type SessionTelemetry struct {
 // TelemetryList is the frozen envelope returned by GET /v0/telemetry.
 type TelemetryList struct {
 	V           string             `json:"v"`
+	GeneratedAt string             `json:"generated_at"`
+	Telemetry   []SessionTelemetry `json:"telemetry"`
+}
+
+// MissionTelemetryList is the read-only per-mission envelope returned by
+// GET /v0/missions/{id}/telemetry. Every item belongs to one currently active
+// session of that exact mission; there is no global or cross-mission fallback.
+type MissionTelemetryList struct {
+	V           string             `json:"v"`
+	MissionID   string             `json:"mission_id"`
 	GeneratedAt string             `json:"generated_at"`
 	Telemetry   []SessionTelemetry `json:"telemetry"`
 }

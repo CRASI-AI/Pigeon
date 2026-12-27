@@ -12,6 +12,7 @@ public struct PigeonSnapshot: Codable, Equatable, Sendable {
     public let sessions: [SessionSnapshot]
     public let gates: [GateSnapshot]
     public var roles: [RoleProfile] = []
+    public var workspaceBindings: [WorkspaceBinding] = []
 
     enum CodingKeys: String, CodingKey {
         case v
@@ -19,6 +20,7 @@ public struct PigeonSnapshot: Codable, Equatable, Sendable {
         case highWater = "high_water"
         case generatedAt = "generated_at"
         case control, missions, sessions, gates, roles
+        case workspaceBindings = "workspace_bindings"
     }
 }
 
@@ -36,6 +38,7 @@ public extension PigeonSnapshot {
         sessions = try container.decode([SessionSnapshot].self, forKey: .sessions)
         gates = try container.decode([GateSnapshot].self, forKey: .gates)
         roles = try container.decodeIfPresent([RoleProfile].self, forKey: .roles) ?? []
+        workspaceBindings = try container.decodeIfPresent([WorkspaceBinding].self, forKey: .workspaceBindings) ?? []
     }
 }
 
@@ -99,6 +102,168 @@ public struct RoleProfile: Codable, Equatable, Sendable, Identifiable {
         case enabled, rev
         case createdAt = "created_at"
         case updatedAt = "updated_at"
+    }
+}
+
+/// One locally stored project workspace binding. Paths are shown only in the
+/// authenticated management UI and never included in push payloads.
+public struct WorkspaceBinding: Codable, Equatable, Sendable, Identifiable {
+    public let workspaceKey: String
+    public let primaryPath: String
+    public let extraPaths: [String]
+    public let providerHints: [String: String]
+    public let defaultPermission: String
+    public let rev: Int64
+    public let createdAt: String
+    public let updatedAt: String
+
+    public var id: String { workspaceKey }
+
+    public init(
+        workspaceKey: String,
+        primaryPath: String,
+        extraPaths: [String] = [],
+        providerHints: [String: String] = [:],
+        defaultPermission: String = "readonly",
+        rev: Int64 = 1,
+        createdAt: String = "",
+        updatedAt: String = ""
+    ) {
+        self.workspaceKey = workspaceKey
+        self.primaryPath = primaryPath
+        self.extraPaths = extraPaths
+        self.providerHints = providerHints
+        self.defaultPermission = defaultPermission
+        self.rev = rev
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case workspaceKey = "workspace_key"
+        case primaryPath = "primary_path"
+        case extraPaths = "extra_paths"
+        case providerHints = "provider_hints"
+        case defaultPermission = "default_permission"
+        case rev
+        case createdAt = "created_at"
+        case updatedAt = "updated_at"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        workspaceKey = try c.decode(String.self, forKey: .workspaceKey)
+        primaryPath = try c.decode(String.self, forKey: .primaryPath)
+        extraPaths = try c.decodeIfPresent([String].self, forKey: .extraPaths) ?? []
+        providerHints = try c.decodeIfPresent([String: String].self, forKey: .providerHints) ?? [:]
+        defaultPermission = try c.decodeIfPresent(String.self, forKey: .defaultPermission) ?? "readonly"
+        rev = try c.decodeIfPresent(Int64.self, forKey: .rev) ?? 1
+        createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt) ?? ""
+        updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt) ?? ""
+    }
+}
+
+public enum WorkspacePermissionTier: String, Codable, CaseIterable, Sendable {
+    case readonly
+    case workspace
+    case elevatedOnce = "elevated_once"
+
+    public var displayName: String {
+        switch self {
+        case .readonly: return "只读调研"
+        case .workspace: return "工作区读写"
+        case .elevatedOnce: return "单次提权（需审批）"
+        }
+    }
+
+    public var explanation: String {
+        switch self {
+        case .readonly: return "只读调研，不会修改项目目录，支持并行执行。"
+        case .workspace: return "可修改工作区，执行前会占用该工作区的单写租约。"
+        case .elevatedOnce: return "提交后先出现红色审批卡；只有批准后才会执行这一次提权任务。"
+        }
+    }
+}
+
+public struct WorkspaceSessionRef: Codable, Equatable, Sendable, Identifiable {
+    public let provider: String
+    public let sessionID: String
+    public let shortRef: String
+    public let title: String
+    public let updatedAt: String
+    public let source: String
+
+    public var id: String { provider + ":" + sessionID }
+
+    public init(
+        provider: String, sessionID: String, shortRef: String,
+        title: String, updatedAt: String, source: String
+    ) {
+        self.provider = provider
+        self.sessionID = sessionID
+        self.shortRef = shortRef
+        self.title = title
+        self.updatedAt = updatedAt
+        self.source = source
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case provider
+        case sessionID = "session_id"
+        case shortRef = "short_ref"
+        case title
+        case updatedAt = "updated_at"
+        case source
+    }
+}
+
+public struct WorkspaceSessionList: Codable, Equatable, Sendable {
+    public let v: String
+    public let workspaceKey: String
+    public let generatedAt: String
+    public let sessions: [WorkspaceSessionRef]
+
+    public init(v: String = "0.1", workspaceKey: String, generatedAt: String = "", sessions: [WorkspaceSessionRef] = []) {
+        self.v = v
+        self.workspaceKey = workspaceKey
+        self.generatedAt = generatedAt
+        self.sessions = sessions
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case v
+        case workspaceKey = "workspace_key"
+        case generatedAt = "generated_at"
+        case sessions
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        v = try c.decodeIfPresent(String.self, forKey: .v) ?? "0.1"
+        workspaceKey = try c.decodeIfPresent(String.self, forKey: .workspaceKey) ?? ""
+        generatedAt = try c.decodeIfPresent(String.self, forKey: .generatedAt) ?? ""
+        sessions = try c.decodeIfPresent([WorkspaceSessionRef].self, forKey: .sessions) ?? []
+    }
+}
+
+public struct DispatchReceipt: Codable, Equatable, Sendable {
+    public let runID: String
+    public let state: String
+    public let slot: String
+    public let objectiveRef: String?
+    public let permissionTier: String?
+    public let providerKind: String?
+    public let workspaceKey: String?
+    public let gateID: String?
+
+    enum CodingKeys: String, CodingKey {
+        case runID = "run_id"
+        case state, slot
+        case objectiveRef = "objective_ref"
+        case permissionTier = "permission_tier"
+        case providerKind = "provider_kind"
+        case workspaceKey = "workspace_key"
+        case gateID = "gate_id"
     }
 }
 
@@ -392,6 +557,12 @@ public struct DeviceCommand: Codable, Equatable, Sendable {
     public var providerKind: String?
     public var sortOrder: Int?
     public var enabled: Bool?
+    public var permissionTier: String?
+    public var nativeRef: String?
+    public var workspacePrimaryPath: String?
+    public var workspaceExtraPaths: [String]?
+    public var workspaceProviderHints: [String: String]?
+    public var workspaceDefaultPermission: String?
 
     public init(
         v: String? = "0.1", msgID: String, action: String, expectedRev: Int64,
@@ -402,7 +573,12 @@ public struct DeviceCommand: Codable, Equatable, Sendable {
         objectiveRef: String? = nil, expectedEpoch: Int64? = nil,
         displayName: String? = nil, description: String? = nil,
         colorToken: String? = nil, providerKind: String? = nil,
-        sortOrder: Int? = nil, enabled: Bool? = nil
+        sortOrder: Int? = nil, enabled: Bool? = nil,
+        permissionTier: String? = nil, nativeRef: String? = nil,
+        workspacePrimaryPath: String? = nil,
+        workspaceExtraPaths: [String]? = nil,
+        workspaceProviderHints: [String: String]? = nil,
+        workspaceDefaultPermission: String? = nil
     ) {
         self.v = v
         self.msgID = msgID
@@ -427,6 +603,12 @@ public struct DeviceCommand: Codable, Equatable, Sendable {
         self.providerKind = providerKind
         self.sortOrder = sortOrder
         self.enabled = enabled
+        self.permissionTier = permissionTier
+        self.nativeRef = nativeRef
+        self.workspacePrimaryPath = workspacePrimaryPath
+        self.workspaceExtraPaths = workspaceExtraPaths
+        self.workspaceProviderHints = workspaceProviderHints
+        self.workspaceDefaultPermission = workspaceDefaultPermission
     }
 
     enum CodingKeys: String, CodingKey {
@@ -450,6 +632,12 @@ public struct DeviceCommand: Codable, Equatable, Sendable {
         case providerKind = "provider_kind"
         case sortOrder = "sort_order"
         case enabled
+        case permissionTier = "permission_tier"
+        case nativeRef = "native_ref"
+        case workspacePrimaryPath = "workspace_primary_path"
+        case workspaceExtraPaths = "workspace_extra_paths"
+        case workspaceProviderHints = "workspace_provider_hints"
+        case workspaceDefaultPermission = "workspace_default_permission"
     }
 }
 
@@ -463,6 +651,8 @@ public enum CommandAction {
     public static let deleteMission = "delete_mission"
     public static let upsertRole = "upsert_role"
     public static let deleteRole = "delete_role"
+    public static let upsertWorkspace = "upsert_workspace"
+    public static let deleteWorkspace = "delete_workspace"
 }
 
 /// Receipt result and `mission.deleted` event projection for a permanently
@@ -576,6 +766,7 @@ public enum TelemetryHealthTier: String, Codable, Equatable, Sendable {
 /// automatically and never invents a context window percentage.
 public struct SessionTelemetry: Codable, Equatable, Sendable {
     public let slot: String
+    public let sessionID: String?
     public let provider: String
     public let status: String
     public let nativeRef: String?
@@ -604,9 +795,10 @@ public struct SessionTelemetry: Codable, Equatable, Sendable {
         lastCompactedAt: String? = nil, healthTier: String = TelemetryHealthTier.unknown.rawValue,
         healthReason: String? = nil, activeSessionsScanned: Int = 0,
         sampledAt: String? = nil, expiresAt: String? = nil, source: String = "",
-        note: String? = nil
+        note: String? = nil, sessionID: String? = nil
     ) {
         self.slot = slot
+        self.sessionID = sessionID
         self.provider = provider
         self.status = status
         self.nativeRef = nativeRef
@@ -630,6 +822,7 @@ public struct SessionTelemetry: Codable, Equatable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case slot, provider, status
+        case sessionID = "session_id"
         case nativeRef = "native_ref"
         case inputTokens = "input_tokens"
         case outputTokens = "output_tokens"
@@ -651,6 +844,7 @@ public struct SessionTelemetry: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         slot = try c.decodeIfPresent(String.self, forKey: .slot) ?? ""
+        sessionID = try c.decodeIfPresent(String.self, forKey: .sessionID)
         provider = try c.decodeIfPresent(String.self, forKey: .provider) ?? ""
         status = try c.decodeIfPresent(String.self, forKey: .status) ?? "unavailable"
         nativeRef = try c.decodeIfPresent(String.self, forKey: .nativeRef)
@@ -690,11 +884,20 @@ public struct TelemetryList: Codable, Equatable, Sendable {
     public let v: String
     public let generatedAt: String
     public let telemetry: [SessionTelemetry]
+    public let scope: String?
+    public let workspaceKey: String?
+    public let fallbackReason: String?
 
-    public init(v: String, generatedAt: String, telemetry: [SessionTelemetry]) {
+    public init(
+        v: String, generatedAt: String, telemetry: [SessionTelemetry],
+        scope: String? = nil, workspaceKey: String? = nil, fallbackReason: String? = nil
+    ) {
         self.v = v
         self.generatedAt = generatedAt
         self.telemetry = telemetry
+        self.scope = scope
+        self.workspaceKey = workspaceKey
+        self.fallbackReason = fallbackReason
     }
 
     public static let empty = TelemetryList(v: "0.1", generatedAt: "", telemetry: [])
@@ -703,11 +906,53 @@ public struct TelemetryList: Codable, Equatable, Sendable {
         case v
         case generatedAt = "generated_at"
         case telemetry
+        case scope
+        case workspaceKey = "workspace_key"
+        case fallbackReason = "fallback_reason"
     }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         v = try c.decodeIfPresent(String.self, forKey: .v) ?? "0.1"
+        generatedAt = try c.decodeIfPresent(String.self, forKey: .generatedAt) ?? ""
+        telemetry = try c.decodeIfPresent([SessionTelemetry].self, forKey: .telemetry) ?? []
+        scope = try c.decodeIfPresent(String.self, forKey: .scope)
+        workspaceKey = try c.decodeIfPresent(String.self, forKey: .workspaceKey)
+        fallbackReason = try c.decodeIfPresent(String.self, forKey: .fallbackReason)
+    }
+}
+
+/// Read-only per-mission envelope served by `GET /v0/missions/{id}/telemetry`.
+/// Every item maps to one currently active session of this exact mission; no
+/// global or cross-mission data is ever merged into this list.
+public struct MissionTelemetryList: Codable, Equatable, Sendable {
+    public let v: String
+    public let missionID: String
+    public let generatedAt: String
+    public let telemetry: [SessionTelemetry]
+
+    public init(v: String, missionID: String, generatedAt: String, telemetry: [SessionTelemetry]) {
+        self.v = v
+        self.missionID = missionID
+        self.generatedAt = generatedAt
+        self.telemetry = telemetry
+    }
+
+    public static func empty(missionID: String = "") -> MissionTelemetryList {
+        MissionTelemetryList(v: "0.1", missionID: missionID, generatedAt: "", telemetry: [])
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case v
+        case missionID = "mission_id"
+        case generatedAt = "generated_at"
+        case telemetry
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        v = try c.decodeIfPresent(String.self, forKey: .v) ?? "0.1"
+        missionID = try c.decodeIfPresent(String.self, forKey: .missionID) ?? ""
         generatedAt = try c.decodeIfPresent(String.self, forKey: .generatedAt) ?? ""
         telemetry = try c.decodeIfPresent([SessionTelemetry].self, forKey: .telemetry) ?? []
     }

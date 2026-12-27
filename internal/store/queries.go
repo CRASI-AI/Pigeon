@@ -265,6 +265,21 @@ func (q *Queries) SaveSession(ctx context.Context, s Session) error {
 	return err
 }
 
+// GetSessionByActorNative resolves the single historical session row that owns
+// a native reference for an execution actor. The partial unique index permits
+// any number of rows with an empty native_ref, but at most one non-empty row.
+func (q *Queries) GetSessionByActorNative(ctx context.Context, actorID, nativeRef string) (Session, error) {
+	if nativeRef == "" {
+		return Session{}, ErrNotFound
+	}
+	s, err := scanSession(q.tx.QueryRowContext(ctx,
+		`SELECT `+sessionCols+` FROM sessions WHERE actor_id=? AND native_ref=?`, actorID, nativeRef))
+	if err != nil {
+		return Session{}, wrapNotFound(err)
+	}
+	return s, nil
+}
+
 // --- messages --------------------------------------------------------------
 
 const messageCols = `id, mission_id, run_id, session_id, turn_id, author_id, kind, body_json, entity_ref, reply_to, op_id, created_at`
@@ -646,6 +661,103 @@ func (q *Queries) listLeases(ctx context.Context, query string, args ...any) ([]
 		out = append(out, l)
 	}
 	return out, rows.Err()
+}
+
+// --- workspace_bindings ----------------------------------------------------
+
+// WorkspaceBinding mirrors one workspace_bindings row. The two JSON fields
+// stay raw at the storage boundary; core owns their validated interpretation.
+type WorkspaceBinding struct {
+	WorkspaceKey      string
+	PrimaryPath       string
+	ExtraPathsJSON    string
+	ProviderHintsJSON string
+	DefaultPermission string
+	Rev               int64
+	CreatedAt         int64
+	UpdatedAt         int64
+}
+
+const workspaceBindingCols = `workspace_key, primary_path, extra_paths_json, provider_hints_json, default_permission, rev, created_at, updated_at`
+
+func scanWorkspaceBinding(s scanner) (WorkspaceBinding, error) {
+	var b WorkspaceBinding
+	err := s.Scan(&b.WorkspaceKey, &b.PrimaryPath, &b.ExtraPathsJSON, &b.ProviderHintsJSON,
+		&b.DefaultPermission, &b.Rev, &b.CreatedAt, &b.UpdatedAt)
+	return b, err
+}
+
+func (q *Queries) InsertWorkspaceBinding(ctx context.Context, b WorkspaceBinding) error {
+	_, err := q.tx.ExecContext(ctx,
+		`INSERT INTO workspace_bindings(workspace_key,primary_path,extra_paths_json,provider_hints_json,default_permission,rev,created_at,updated_at)
+		 VALUES (?,?,?,?,?,?,?,?)`,
+		b.WorkspaceKey, b.PrimaryPath, b.ExtraPathsJSON, b.ProviderHintsJSON, b.DefaultPermission,
+		b.Rev, b.CreatedAt, b.UpdatedAt)
+	return err
+}
+
+func (q *Queries) GetWorkspaceBinding(ctx context.Context, key string) (WorkspaceBinding, error) {
+	b, err := scanWorkspaceBinding(q.tx.QueryRowContext(ctx,
+		`SELECT `+workspaceBindingCols+` FROM workspace_bindings WHERE workspace_key=?`, key))
+	if err != nil {
+		return WorkspaceBinding{}, wrapNotFound(err)
+	}
+	return b, nil
+}
+
+// GetWorkspace is a short alias kept for callers that name the binding after
+// its table. Both accessors return the exact same row.
+func (q *Queries) GetWorkspace(ctx context.Context, key string) (WorkspaceBinding, error) {
+	return q.GetWorkspaceBinding(ctx, key)
+}
+
+func (q *Queries) SaveWorkspaceBinding(ctx context.Context, b WorkspaceBinding) error {
+	res, err := q.tx.ExecContext(ctx,
+		`UPDATE workspace_bindings SET primary_path=?, extra_paths_json=?, provider_hints_json=?, default_permission=?, rev=?, updated_at=? WHERE workspace_key=?`,
+		b.PrimaryPath, b.ExtraPathsJSON, b.ProviderHintsJSON, b.DefaultPermission, b.Rev, b.UpdatedAt, b.WorkspaceKey)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n != 1 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (q *Queries) DeleteWorkspaceBinding(ctx context.Context, key string) error {
+	res, err := q.tx.ExecContext(ctx, `DELETE FROM workspace_bindings WHERE workspace_key=?`, key)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n != 1 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (q *Queries) ListWorkspaceBindings(ctx context.Context) ([]WorkspaceBinding, error) {
+	rows, err := q.tx.QueryContext(ctx,
+		`SELECT `+workspaceBindingCols+` FROM workspace_bindings ORDER BY workspace_key`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []WorkspaceBinding
+	for rows.Next() {
+		b, err := scanWorkspaceBinding(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
+// ListWorkspaces is the table-shaped alias for ListWorkspaceBindings.
+func (q *Queries) ListWorkspaces(ctx context.Context) ([]WorkspaceBinding, error) {
+	return q.ListWorkspaceBindings(ctx)
 }
 
 // --- mission lifecycle -----------------------------------------------------

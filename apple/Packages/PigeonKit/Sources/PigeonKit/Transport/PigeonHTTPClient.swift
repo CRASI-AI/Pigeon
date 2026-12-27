@@ -47,6 +47,9 @@ public protocol PigeonHTTPTransport: AnyObject {
     func artifactPreview(artifactID: String, maxBytes: Int?) async throws -> ArtifactPreview
     func quotas() async throws -> QuotaList
     func telemetry() async throws -> TelemetryList
+    func telemetry(workspaceKey: String?) async throws -> TelemetryList
+    func missionTelemetry(missionID: String) async throws -> MissionTelemetryList
+    func workspaceSessions(workspaceKey: String) async throws -> WorkspaceSessionList
     func command(_ command: DeviceCommand) async throws -> CommandResponse
     func stop(reason: String, msgID: String) async throws -> StopResponse
     func pairComplete(code: String, name: String, platform: String) async throws -> PairCompleteResponse
@@ -59,6 +62,33 @@ public extension PigeonHTTPTransport {
     /// authenticated `GET /v0/telemetry` request.
     func telemetry() async throws -> TelemetryList {
         TelemetryList.empty
+    }
+
+    /// Test transports that only model the global endpoint inherit a scoped
+    /// read by falling back to their global implementation. Production
+    /// PigeonHTTPClient overrides this with `?workspace_key=...`.
+    func telemetry(workspaceKey: String?) async throws -> TelemetryList {
+        if let workspaceKey, !workspaceKey.isEmpty {
+            let list = try await telemetry()
+            return TelemetryList(
+                v: list.v, generatedAt: list.generatedAt, telemetry: list.telemetry,
+                scope: list.scope ?? "global", workspaceKey: workspaceKey,
+                fallbackReason: list.fallbackReason ?? "transport_fallback"
+            )
+        }
+        return try await telemetry()
+    }
+
+    /// Test transports that do not model per-mission session telemetry inherit
+    /// an honest empty list instead of failing unrelated UI flows.
+    func missionTelemetry(missionID: String) async throws -> MissionTelemetryList {
+        MissionTelemetryList.empty(missionID: missionID)
+    }
+
+    /// Test transports without a discovery fixture inherit an empty session
+    /// list instead of failing unrelated UI flows.
+    func workspaceSessions(workspaceKey: String) async throws -> WorkspaceSessionList {
+        WorkspaceSessionList(workspaceKey: workspaceKey)
     }
 
     /// Test transports that do not model APNs uploads inherit this default.
@@ -134,6 +164,23 @@ public final class PigeonHTTPClient: PigeonHTTPTransport {
         try await get("/v0/telemetry")
     }
 
+    public func telemetry(workspaceKey: String?) async throws -> TelemetryList {
+        guard let workspaceKey, !workspaceKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return try await telemetry()
+        }
+        return try await get("/v0/telemetry", query: [
+            URLQueryItem(name: "workspace_key", value: workspaceKey),
+        ])
+    }
+
+    public func missionTelemetry(missionID: String) async throws -> MissionTelemetryList {
+        try await get("/v0/missions/\(escape(missionID))/telemetry")
+    }
+
+    public func workspaceSessions(workspaceKey: String) async throws -> WorkspaceSessionList {
+        try await get("/v0/workspaces/\(escape(workspaceKey))/sessions")
+    }
+
     public func command(_ command: DeviceCommand) async throws -> CommandResponse {
         let body = try JSONEncoder().encode(command)
         let response: CommandResponse = try await send(
@@ -193,7 +240,9 @@ public final class PigeonHTTPClient: PigeonHTTPTransport {
     // MARK: Request plumbing
 
     private func escape(_ component: String) -> String {
-        component.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? component
+        var allowed = CharacterSet.alphanumerics
+        allowed.insert(charactersIn: "-._~")
+        return component.addingPercentEncoding(withAllowedCharacters: allowed) ?? component
     }
 
     private func get<T: Decodable>(_ path: String, query: [URLQueryItem] = []) async throws -> T {

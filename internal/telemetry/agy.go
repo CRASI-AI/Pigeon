@@ -52,6 +52,80 @@ func NewAgyProvider(opts AgyOptions) *AgyProvider {
 }
 
 func (p *AgyProvider) Snapshot(ctx context.Context) protocol.SessionTelemetry {
+	if ctx.Err() != nil {
+		return protocol.SessionTelemetry{
+			Provider: "agy", Status: protocol.TelemetryStatusUnavailable,
+			HealthTier: protocol.HealthTierUnknown, Source: "agy transcript scan",
+			SampledAt: nowRFC3339(), Note: "agy transcript scan timed out",
+		}
+	}
+	if len(p.dirs) == 0 {
+		return protocol.SessionTelemetry{
+			Provider: "agy", Status: protocol.TelemetryStatusUnavailable,
+			HealthTier: protocol.HealthTierUnknown, Source: "agy transcript scan",
+			SampledAt: nowRFC3339(), Note: "agy brain directory is unavailable",
+		}
+	}
+	candidates := limitCandidates(agyCandidates(p.dirs), p.maxFiles)
+	return p.snapshotFromCandidates(ctx, candidates, "no readable agy session transcript was found")
+}
+
+// SnapshotForSession evaluates only the brain directory whose session id (or
+// short reference) matches. It never writes to the brain directory.
+func (p *AgyProvider) SnapshotForSession(ctx context.Context, sessionID string) protocol.SessionTelemetry {
+	all := agyCandidatesForSession(p.dirs, sessionID)
+	return p.snapshotFromCandidates(ctx, limitCandidates(all, p.maxFiles),
+		"no readable agy session transcript matched this session")
+}
+
+func agyCandidatesForSession(dirs []string, sessionID string) []candidateFile {
+	var out []candidateFile
+	for _, root := range dirs {
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			if !entry.IsDir() || !candidateMatchesSession(entry.Name(), sessionID) {
+				continue
+			}
+			logs := filepath.Join(root, entry.Name(), ".system_generated", "logs")
+			preferred := filepath.Join(logs, "transcript.jsonl")
+			if info, err := os.Stat(preferred); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
+				out = append(out, candidateFile{path: preferred, mod: info.ModTime(), size: info.Size()})
+				continue
+			}
+			files, err := os.ReadDir(logs)
+			if err != nil {
+				continue
+			}
+			var newest *candidateFile
+			for _, file := range files {
+				if file.IsDir() || !strings.HasSuffix(file.Name(), ".jsonl") {
+					continue
+				}
+				info, err := file.Info()
+				if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+					continue
+				}
+				candidate := candidateFile{
+					path: filepath.Join(logs, file.Name()), mod: info.ModTime(), size: info.Size(),
+				}
+				if newest == nil || candidate.mod.After(newest.mod) {
+					copyCandidate := candidate
+					newest = &copyCandidate
+				}
+			}
+			if newest != nil {
+				out = append(out, *newest)
+			}
+		}
+	}
+	sortCandidates(out)
+	return out
+}
+
+func (p *AgyProvider) snapshotFromCandidates(ctx context.Context, candidates []candidateFile, missingNote string) protocol.SessionTelemetry {
 	base := protocol.SessionTelemetry{
 		Provider: "agy", Status: protocol.TelemetryStatusUnavailable,
 		HealthTier: protocol.HealthTierUnknown, Source: "agy transcript scan",
@@ -65,7 +139,6 @@ func (p *AgyProvider) Snapshot(ctx context.Context) protocol.SessionTelemetry {
 		base.Note = "agy brain directory is unavailable"
 		return base
 	}
-	candidates := limitCandidates(agyCandidates(p.dirs), p.maxFiles)
 	scanned := 0
 	for _, candidate := range candidates {
 		scanned++
@@ -108,7 +181,7 @@ func (p *AgyProvider) Snapshot(ctx context.Context) protocol.SessionTelemetry {
 		applyHealth(&out)
 		return out
 	}
-	base.Note = "no readable agy session transcript was found"
+	base.Note = missingNote
 	return base
 }
 

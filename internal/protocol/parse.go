@@ -10,7 +10,20 @@ var (
 	digestRE    = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	mediaTypeRE = regexp.MustCompile(`^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}$`)
 	slotRE      = regexp.MustCompile(`^[a-z][a-z0-9._-]{0,63}$`)
+	// Workspace keys travel in an authenticated URL path segment. Restricting
+	// the grammar keeps route parsing unambiguous and also accepts the legacy
+	// "repo:name" style used by existing missions.
+	workspaceKeyRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
 )
+
+// ValidWorkspaceKey reports whether s is a safe workspace binding key.
+func ValidWorkspaceKey(s string) bool { return workspaceKeyRE.MatchString(s) }
+
+// ValidWorkspacePermission reports whether permission is one of the two
+// persisted default tiers. elevated_once is deliberately never a default.
+func ValidWorkspacePermission(permission string) bool {
+	return permission == WorkspacePermissionReadOnly || permission == WorkspacePermissionWorkspace
+}
 
 func validText(s string, maxBytes int) bool {
 	return strings.TrimSpace(s) != "" && len(s) <= maxBytes

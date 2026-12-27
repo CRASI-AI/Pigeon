@@ -51,6 +51,42 @@ func NewMCodeProvider(opts MCodeOptions) *MCodeProvider {
 }
 
 func (p *MCodeProvider) Snapshot(ctx context.Context) protocol.SessionTelemetry {
+	if ctx.Err() != nil {
+		return protocol.SessionTelemetry{
+			Provider: "mcode", Status: protocol.TelemetryStatusUnavailable,
+			HealthTier: protocol.HealthTierUnknown, Source: "mcode messages usage scan",
+			SampledAt: nowRFC3339(), Note: "mcode messages scan timed out",
+		}
+	}
+	if p.dir == "" {
+		return protocol.SessionTelemetry{
+			Provider: "mcode", Status: protocol.TelemetryStatusUnavailable,
+			HealthTier: protocol.HealthTierUnknown, Source: "mcode messages usage scan",
+			SampledAt: nowRFC3339(), Note: "mcode sessions directory is unavailable",
+		}
+	}
+	candidates := limitCandidates(
+		walkCandidates(p.dir, func(name string) bool { return name == "messages.jsonl" }),
+		p.maxFiles,
+	)
+	return p.snapshotFromCandidates(ctx, candidates, "no readable mcode messages log was found")
+}
+
+// SnapshotForSession evaluates only messages.jsonl files whose parent session
+// directory carries the requested native reference.
+func (p *MCodeProvider) SnapshotForSession(ctx context.Context, sessionID string) protocol.SessionTelemetry {
+	candidates := walkCandidates(p.dir, func(name string) bool { return name == "messages.jsonl" })
+	filtered := make([]candidateFile, 0, len(candidates))
+	for _, candidate := range candidates {
+		if candidateMatchesSession(filepath.Base(filepath.Dir(candidate.path)), sessionID) {
+			filtered = append(filtered, candidate)
+		}
+	}
+	return p.snapshotFromCandidates(ctx, limitCandidates(filtered, p.maxFiles),
+		"no readable mcode messages log matched this session")
+}
+
+func (p *MCodeProvider) snapshotFromCandidates(ctx context.Context, candidates []candidateFile, missingNote string) protocol.SessionTelemetry {
 	base := protocol.SessionTelemetry{
 		Provider: "mcode", Status: protocol.TelemetryStatusUnavailable,
 		HealthTier: protocol.HealthTierUnknown, Source: "mcode messages usage scan",
@@ -64,10 +100,6 @@ func (p *MCodeProvider) Snapshot(ctx context.Context) protocol.SessionTelemetry 
 		base.Note = "mcode sessions directory is unavailable"
 		return base
 	}
-	candidates := limitCandidates(
-		walkCandidates(p.dir, func(name string) bool { return name == "messages.jsonl" }),
-		p.maxFiles,
-	)
 	scanned := 0
 	for _, candidate := range candidates {
 		scanned++
@@ -110,7 +142,7 @@ func (p *MCodeProvider) Snapshot(ctx context.Context) protocol.SessionTelemetry 
 		applyHealth(&out)
 		return out
 	}
-	base.Note = "no readable mcode messages log was found"
+	base.Note = missingNote
 	return base
 }
 

@@ -15,9 +15,11 @@ import (
 	"syscall"
 	"time"
 
+	"pigeon/internal/adapter"
 	"pigeon/internal/api"
 	"pigeon/internal/apns"
 	"pigeon/internal/core"
+	"pigeon/internal/discovery"
 	pigeonmcp "pigeon/internal/mcp"
 	"pigeon/internal/protocol"
 	"pigeon/internal/quota"
@@ -55,8 +57,9 @@ Commands:
 
 Environment:
   PIGEON_TOKEN   Capability token read by "pigeond mcp" (never logged or persisted).
-  NO_PROXY is pinned per-process to localhost,127.0.0.1,::1,*.local; all local
-  traffic uses the Unix socket and never an HTTP proxy.
+  Every spawned child gets NO_PROXY pinned to localhost,127.0.0.1,::1,*.local;
+  all local traffic uses the Unix socket and never an HTTP proxy. The optional
+  agy proxy is injected only into that child's environment slice.
 `
 
 const adminUsage = `pigeond admin — local-only operations over the private UDS / Hub database
@@ -87,11 +90,11 @@ Hub stores only SHA-256 digests. Device commands are authenticated over HTTP.
 var errReported = errors.New("error already reported")
 
 func main() {
-	// Keep loopback safety explicit even though the only transport is UDS and
-	// the UDS client leaves Transport.Proxy nil.
+	// Process-level loopback fallback. Child processes and individual
+	// transports still receive their own env slice / Proxy function and never
+	// rely on this mutation.
 	_ = os.Setenv("NO_PROXY", noProxyValue)
 	_ = os.Setenv("no_proxy", noProxyValue)
-
 	if err := run(os.Args[1:]); err != nil {
 		if !errors.Is(err, errReported) {
 			fmt.Fprintln(os.Stderr, "pigeond:", err)
@@ -146,7 +149,7 @@ overrides: --agy-brain-dir, --dsh-sessions-dir, --mcode-sessions-dir and
 `)
 	dataDir := fs.String("data-dir", "", "private Hub data directory (required)")
 	httpAddr := fs.String("http-addr", "", "optional loopback/private unicast HTTP+WS address; empty disables HTTP")
-	agyProxy := fs.String("agy-proxy", "", "optional proxy URL injected only into the agy usage child process")
+	agyProxy := fs.String("agy-proxy", "", "optional proxy URL injected only into agy quota and execution child processes")
 	codexSessionsDir := fs.String("codex-sessions-dir", "", "optional Codex rollout sessions root for read-only quota scan (default ~/.codex/sessions)")
 	agyBrainDir := fs.String("agy-brain-dir", "", "optional Antigravity brain root for read-only local telemetry (default ~/.gemini/antigravity[/-cli]/brain)")
 	dshSessionsDir := fs.String("dsh-sessions-dir", "", "optional DSF session root for read-only local telemetry (default ~/.dsh/sessions)")
@@ -158,6 +161,8 @@ overrides: --agy-brain-dir, --dsh-sessions-dir, --mcode-sessions-dir and
 	apnsTopic := fs.String("apns-topic", "", "APNs topic (the app bundle id) paired with --apns-key-file")
 	apnsEnv := fs.String("apns-env", "sandbox", "APNs environment: sandbox or production")
 	apnsProxy := fs.String("apns-proxy", "", "optional proxy URL set only on the APNs http.Transport.Proxy")
+	codexBin := fs.String("codex-bin", "", "optional Codex CLI executable override for external execution (default: codex on PATH)")
+	agyBin := fs.String("agy-bin", "", "optional Antigravity CLI executable override for external execution (default: agy on PATH)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -253,6 +258,21 @@ overrides: --agy-brain-dir, --dsh-sessions-dir, --mcode-sessions-dir and
 			logger.Printf("running marker cleanup: %v", err)
 		}
 	}()
+	scanner := discovery.NewScanner(discovery.Options{
+		CodexSessionsDir: *codexSessionsDir,
+		DSHSessionsDir:   *dshSessionsDir,
+	})
+	runnerManager := adapter.NewManager(hub, adapter.ManagerOptions{
+		AgyProxyURL: strings.TrimSpace(*agyProxy),
+	})
+	runnerManager.Register(adapter.NewCodexRunner(*codexBin))
+	runnerManager.Register(adapter.NewAgyRunner(*agyBin))
+	if !runnerManager.Attach() {
+		_ = st.Close()
+		_ = lock.Close()
+		return errors.New("compose runner manager: Hub did not accept execution hooks")
+	}
+	defer runnerManager.CancelAll()
 	srv, err := uds.ListenWithLock(abs, lock, hub, logger)
 	if err != nil {
 		_ = st.Close()
@@ -295,7 +315,9 @@ overrides: --agy-brain-dir, --dsh-sessions-dir, --mcode-sessions-dir and
 			agg.Reconfigure(buildQuotaEntriesFromRoles(current, *agyProxy, *codexSessionsDir))
 			telAgg.Reconfigure(buildTelemetryEntriesFromRoles(current, *agyBrainDir, *codexSessionsDir, *dshSessionsDir, *mcodeSessionsDir, *mcodeConfigFile))
 		})
-		apiSrv, err = api.Listen(*httpAddr, hub, api.Options{Quota: agg, Telemetry: telAgg, Logger: logger})
+		apiSrv, err = api.Listen(*httpAddr, hub, api.Options{
+			Quota: agg, Telemetry: telAgg, Discovery: scanner, Logger: logger,
+		})
 		if err != nil {
 			qcancel()
 			_ = srv.Close()

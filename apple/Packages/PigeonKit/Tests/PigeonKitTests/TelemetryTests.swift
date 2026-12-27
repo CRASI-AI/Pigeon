@@ -8,6 +8,7 @@ private let telemetryJSON = """
   "telemetry": [
     {
       "slot": "executor",
+      "session_id": "ses_fixture",
       "provider": "dsh",
       "status": "ok",
       "native_ref": "61b845d6",
@@ -39,7 +40,8 @@ private func makeTelemetry(
     compaction: Int = 1,
     window: Int64 = 100,
     contextUsed: Int64 = 64,
-    healthTier: String = "attention"
+    healthTier: String = "attention",
+    sessionID: String? = "ses_fixture"
 ) -> SessionTelemetry {
     SessionTelemetry(
         slot: "executor", provider: "dsh", status: status, nativeRef: "fixture",
@@ -49,7 +51,7 @@ private func makeTelemetry(
         lastCompactedAt: "2026-12-26T10:05:00Z", healthTier: healthTier,
         healthReason: "fixture explanation", activeSessionsScanned: 1,
         sampledAt: "2026-12-27T07:59:00Z", expiresAt: "2026-12-27T08:01:00Z",
-        source: "fixture source", note: nil
+        source: "fixture source", note: nil, sessionID: sessionID
     )
 }
 
@@ -61,6 +63,7 @@ final class TelemetryModelTests: XCTestCase {
         XCTAssertEqual(list.telemetry.count, 1)
         let item = try XCTUnwrap(list.telemetry.first)
         XCTAssertEqual(item.slot, "executor")
+        XCTAssertEqual(item.sessionID, "ses_fixture")
         XCTAssertEqual(item.provider, "dsh")
         XCTAssertEqual(item.status, "ok")
         XCTAssertEqual(item.nativeRef, "61b845d6")
@@ -110,6 +113,40 @@ final class TelemetryModelTests: XCTestCase {
         XCTAssertTrue(TelemetryList.empty.telemetry.isEmpty)
         XCTAssertEqual(TelemetryHealthTier(wire: "future-tier"), .unknown)
         XCTAssertEqual(TelemetryHealthTier(wire: "healthy"), .healthy)
+    }
+
+    func testMissionTelemetryListDecodesOnlyTheRequestedMissionSessions() throws {
+        let json = """
+        {"v":"0.1","mission_id":"mis_alpha","generated_at":"2026-12-27T08:00:00Z",
+         "telemetry":[
+           {"slot":"orchestrator","session_id":"ses_brain","provider":"agy","status":"ok",
+            "context_used_tokens":139000,"compaction_count":1,"health_tier":"attention",
+            "native_ref":"12345678"},
+           {"slot":"executor","session_id":"ses_exec","provider":"dsh","status":"unavailable",
+            "health_tier":"unknown","note":"该会话尚未产出本地会话引用"},
+           {"slot":"reviewer","provider":"codex","status":"ok","compaction_count":0,
+            "context_used_percent":31,"context_window":100}
+         ],"future_field":true}
+        """
+        let list = try JSONDecoder().decode(MissionTelemetryList.self, from: Data(json.utf8))
+        XCTAssertEqual(list.v, "0.1")
+        XCTAssertEqual(list.missionID, "mis_alpha")
+        XCTAssertEqual(list.generatedAt, "2026-12-27T08:00:00Z")
+        XCTAssertEqual(list.telemetry.count, 3)
+        XCTAssertEqual(list.telemetry[0].sessionID, "ses_brain")
+        XCTAssertEqual(list.telemetry[0].nativeRef, "12345678")
+        XCTAssertEqual(list.telemetry[0].compactionCount, 1)
+        XCTAssertEqual(list.telemetry[0].health, .attention)
+        XCTAssertEqual(list.telemetry[1].sessionID, "ses_exec")
+        XCTAssertFalse(list.telemetry[1].isUsable)
+        XCTAssertEqual(list.telemetry[1].health, .unknown)
+        XCTAssertEqual(list.telemetry[1].note, "该会话尚未产出本地会话引用")
+        XCTAssertNil(list.telemetry[2].sessionID)
+        XCTAssertEqual(list.telemetry[2].slot, "reviewer")
+        XCTAssertEqual(list.telemetry[2].compactionCount, 0)
+        XCTAssertEqual(list.telemetry[2].contextUsedPercent ?? -1, 31, accuracy: 0.0001)
+        XCTAssertTrue(MissionTelemetryList.empty(missionID: "mis_empty").telemetry.isEmpty)
+        XCTAssertEqual(MissionTelemetryList.empty(missionID: "mis_empty").missionID, "mis_empty")
     }
 }
 
@@ -336,6 +373,128 @@ final class TelemetryStoreTests: XCTestCase {
         XCTAssertTrue(removed)
         let afterDelete = await waitFor { http.telemetryCalls > afterUpsertCalls }
         XCTAssertTrue(afterDelete)
+        store.unpairLocal()
+    }
+
+    func testMissionTelemetryCachesByMissionAndMatchesTheActiveSession() async {
+        let http = prepareHTTP()
+        var responseSessionID = "ses_1"
+        http.missionTelemetryHandler = { missionID in
+            MissionTelemetryList(
+                v: "0.1", missionID: missionID, generatedAt: "2026-12-27T08:00:00Z",
+                telemetry: [
+                    makeTelemetry(
+                        percent: 31, compaction: 0, window: 100, contextUsed: 31,
+                        sessionID: responseSessionID
+                    ),
+                ]
+            )
+        }
+        let (store, _, _, continuation) = makeStore(http: http)
+        defer { continuation.finish() }
+        await store.restore()
+        let online = await waitFor { store.connectionState == .online }
+        XCTAssertTrue(online)
+
+        await store.refreshMissionTelemetry(missionID: "mis_alpha")
+        XCTAssertEqual(http.missionTelemetryCalls.last, "mis_alpha")
+        let loaded = store.missionTelemetry(missionID: "mis_alpha", slot: "executor")
+        XCTAssertEqual(loaded?.sessionID, "ses_1")
+        XCTAssertEqual(loaded?.contextUsedPercent ?? -1, 31, accuracy: 0.0001)
+        XCTAssertEqual(loaded?.compactionCount, 0)
+        XCTAssertNil(store.missionTelemetry(missionID: "mis_alpha", slot: "reviewer"))
+        XCTAssertNil(store.missionTelemetry(missionID: "mis_beta", slot: "executor"))
+
+        // A stale generation for the same slot must not be shown as current.
+        responseSessionID = "ses_old_generation"
+        await store.refreshMissionTelemetry(missionID: "mis_alpha")
+        XCTAssertFalse(store.missionTelemetryByMission["mis_alpha"]?.isEmpty ?? true)
+        XCTAssertNil(store.missionTelemetry(missionID: "mis_alpha", slot: "executor"))
+
+        responseSessionID = "ses_1"
+        await store.refreshMissionTelemetry(missionID: "mis_alpha")
+        XCTAssertEqual(
+            store.missionTelemetry(missionID: "mis_alpha", slot: "executor")?.compactionCount, 0
+        )
+        store.unpairLocal()
+    }
+
+    func testRefreshMissionTelemetryUnauthorizedClearsCacheAndRevokes() async {
+        let http = prepareHTTP()
+        http.missionTelemetryHandler = { missionID in
+            MissionTelemetryList(
+                v: "0.1", missionID: missionID, generatedAt: "x",
+                telemetry: [makeTelemetry(sessionID: "ses_1")]
+            )
+        }
+        let (store, _, tokens, continuation) = makeStore(http: http)
+        defer { continuation.finish() }
+        await store.restore()
+        let online = await waitFor { store.connectionState == .online }
+        XCTAssertTrue(online)
+        await store.refreshMissionTelemetry(missionID: "mis_alpha")
+        XCTAssertNotNil(store.missionTelemetryByMission["mis_alpha"])
+
+        http.missionTelemetryHandler = { _ in
+            throw PigeonClientError.unauthorized(code: "UNAUTHENTICATED", message: "revoked")
+        }
+        await store.refreshMissionTelemetry(missionID: "mis_alpha")
+        XCTAssertEqual(store.connectionState, .revoked)
+        XCTAssertTrue(store.missionTelemetryByMission.isEmpty)
+        XCTAssertNil(tokens.load())
+        XCTAssertNil(http.bearerToken)
+    }
+
+    func testUnpairLocalClearsMissionTelemetryCache() async {
+        let http = prepareHTTP()
+        http.missionTelemetryHandler = { missionID in
+            MissionTelemetryList(
+                v: "0.1", missionID: missionID, generatedAt: "x",
+                telemetry: [makeTelemetry(sessionID: "ses_1")]
+            )
+        }
+        let (store, _, _, continuation) = makeStore(http: http)
+        defer { continuation.finish() }
+        await store.restore()
+        let online = await waitFor { store.connectionState == .online }
+        XCTAssertTrue(online)
+        await store.refreshMissionTelemetry(missionID: "mis_alpha")
+        XCTAssertNotNil(store.missionTelemetryByMission["mis_alpha"])
+        store.unpairLocal()
+        XCTAssertTrue(store.missionTelemetryByMission.isEmpty)
+    }
+
+    func testDeleteMissionClearsMissionTelemetryCache() async {
+        let http = prepareHTTP()
+        http.missionTelemetryHandler = { missionID in
+            MissionTelemetryList(
+                v: "0.1", missionID: missionID, generatedAt: "x",
+                telemetry: [makeTelemetry(sessionID: "ses_1")]
+            )
+        }
+        http.commandHandler = { command in
+            XCTAssertEqual(command.action, CommandAction.deleteMission)
+            return CommandResponse(
+                v: "0.1", msgID: command.msgID, status: "ok",
+                result: .object([
+                    "mission_id": .string("mis_alpha"), "rev": .number(6),
+                    "deleted": .bool(true),
+                ]),
+                error: nil, eventSeq: 47, replay: false
+            )
+        }
+        let (store, _, _, continuation) = makeStore(http: http)
+        defer { continuation.finish() }
+        await store.restore()
+        let online = await waitFor { store.connectionState == .online }
+        XCTAssertTrue(online)
+        await store.refreshMissionTelemetry(missionID: "mis_alpha")
+        XCTAssertNotNil(store.missionTelemetryByMission["mis_alpha"])
+
+        let deleted = await store.deleteMission(missionID: "mis_alpha")
+        XCTAssertTrue(deleted, store.lastCommandErrorMessage ?? "")
+        XCTAssertNil(store.missionTelemetryByMission["mis_alpha"])
+        XCTAssertTrue(store.missions.isEmpty)
         store.unpairLocal()
     }
 }

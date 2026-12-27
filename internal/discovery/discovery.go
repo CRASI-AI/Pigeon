@@ -1,0 +1,941 @@
+// Package discovery performs read-only, bounded local session discovery for
+// bound workspaces. It never writes Harness configuration, never opens an
+// external SQLite database writable, and never returns transcript content or
+// host paths in protocol responses.
+package discovery
+
+import (
+	"bufio"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf16"
+	"unicode/utf8"
+
+	_ "modernc.org/sqlite"
+
+	"pigeon/internal/protocol"
+)
+
+const (
+	discoveryTimeout = 5 * time.Second
+	maxPerProvider   = 10
+	maxTitleRunes    = 80
+	maxSessionIDLen  = 256
+	maxFirstLine     = 1 << 20
+	maxSQLiteRows    = 5000
+
+	readOnlySQLiteSuffix = "mode=ro&immutable=1"
+	sqliteDriverName     = "sqlite"
+)
+
+// Options overrides the default local Harness session locations. Tests supply
+// private temporary directories so no real local path enters a fixture.
+type Options struct {
+	CodexSessionsDir string
+	DSHSessionsDir   string
+	MCodeSQLitePath  string
+	AgySQLitePath    string
+	Now              func() time.Time
+}
+
+// Scanner is safe for concurrent Discover calls; it holds only immutable
+// configuration and never caches mutable session content.
+type Scanner struct {
+	options Options
+	now     func() time.Time
+}
+
+func NewScanner(opts Options) *Scanner {
+	now := opts.Now
+	if now == nil {
+		now = time.Now
+	}
+	return &Scanner{options: opts, now: now}
+}
+
+func homePath(parts ...string) string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	return filepath.Join(append([]string{home}, parts...)...)
+}
+
+func orDefault(value string, fallback func() string) string {
+	if strings.TrimSpace(value) != "" {
+		return value
+	}
+	return fallback()
+}
+
+// Discover scans the four supported local session stores in parallel. Missing
+// directories, damaged lines and unreadable SQLite files degrade to an empty
+// contribution from that provider; the remaining providers still return data.
+func (s *Scanner) Discover(ctx context.Context, binding protocol.WorkspaceBinding) (protocol.WorkspaceSessionList, error) {
+	out := protocol.WorkspaceSessionList{
+		V: protocol.Version, WorkspaceKey: binding.WorkspaceKey,
+		GeneratedAt: s.now().UTC().Format(time.RFC3339),
+		Sessions:    make([]protocol.WorkspaceSessionRef, 0),
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !protocol.ValidWorkspaceKey(binding.WorkspaceKey) {
+		return out, protocol.E(protocol.CodeInvalidArgument, "workspace_key is invalid")
+	}
+	if strings.TrimSpace(binding.PrimaryPath) == "" || !filepath.IsAbs(binding.PrimaryPath) {
+		return out, protocol.E(protocol.CodeInvalidArgument, "workspace primary_path must be absolute")
+	}
+	scanCtx, cancel := context.WithTimeout(ctx, discoveryTimeout)
+	defer cancel()
+	match := newWorkspaceMatcher(binding)
+
+	type providerResult struct {
+		refs []protocol.WorkspaceSessionRef
+	}
+	providers := []func(context.Context, workspaceMatcher) []protocol.WorkspaceSessionRef{
+		s.discoverCodex,
+		func(c context.Context, m workspaceMatcher) []protocol.WorkspaceSessionRef {
+			return s.discoverDSH(c, m, binding)
+		},
+		s.discoverMCode,
+		s.discoverAgy,
+	}
+	results := make(chan providerResult, len(providers))
+	var wg sync.WaitGroup
+	for _, provider := range providers {
+		fn := provider
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results <- providerResult{refs: fn(scanCtx, match)}
+		}()
+	}
+	finished := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(finished)
+	}()
+	select {
+	case <-finished:
+	case <-scanCtx.Done():
+	}
+	for collected := 0; collected < len(providers); {
+		select {
+		case result := <-results:
+			out.Sessions = append(out.Sessions, result.refs...)
+			collected++
+		default:
+			// The total discovery deadline elapsed. Return the partial list
+			// now; buffered provider goroutines finish independently.
+			collected = len(providers)
+		}
+	}
+	sort.SliceStable(out.Sessions, func(i, j int) bool {
+		left, right := parseTimestamp(out.Sessions[i].UpdatedAt), parseTimestamp(out.Sessions[j].UpdatedAt)
+		if !left.Equal(right) {
+			return left.After(right)
+		}
+		if out.Sessions[i].Provider != out.Sessions[j].Provider {
+			return out.Sessions[i].Provider < out.Sessions[j].Provider
+		}
+		return out.Sessions[i].SessionID < out.Sessions[j].SessionID
+	})
+	return out, nil
+}
+
+// --- Workspace matching ----------------------------------------------------
+
+type workspaceMatcher struct {
+	roots []string
+	hints map[string]string
+}
+
+func newWorkspaceMatcher(binding protocol.WorkspaceBinding) workspaceMatcher {
+	raw := make([]string, 0, 1+len(binding.ExtraPaths))
+	raw = append(raw, binding.PrimaryPath)
+	raw = append(raw, binding.ExtraPaths...)
+	roots := make([]string, 0, len(raw))
+	seen := make(map[string]struct{}, len(raw))
+	for _, candidate := range raw {
+		canonical := canonicalPath(candidate)
+		if canonical == "" {
+			continue
+		}
+		if _, ok := seen[canonical]; ok {
+			continue
+		}
+		seen[canonical] = struct{}{}
+		roots = append(roots, canonical)
+	}
+	hints := make(map[string]string, len(binding.ProviderHints))
+	for k, v := range binding.ProviderHints {
+		hints[strings.ToLower(strings.TrimSpace(k))] = strings.TrimSpace(v)
+	}
+	return workspaceMatcher{roots: roots, hints: hints}
+}
+
+func (m workspaceMatcher) hint(keys ...string) string {
+	for _, key := range keys {
+		if value := strings.TrimSpace(m.hints[strings.ToLower(key)]); value != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+func canonicalPath(raw string) string {
+	value := strings.TrimSpace(raw)
+	if value == "" || !filepath.IsAbs(value) {
+		return ""
+	}
+	clean := filepath.Clean(value)
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil && resolved != "" {
+		clean = filepath.Clean(resolved)
+	}
+	return clean
+}
+
+func (m workspaceMatcher) matchesPath(raw string) bool {
+	candidate := canonicalPath(raw)
+	if candidate == "" {
+		return false
+	}
+	for _, root := range m.roots {
+		rel, err := filepath.Rel(root, candidate)
+		if err != nil || filepath.IsAbs(rel) {
+			continue
+		}
+		if rel == "." {
+			return true
+		}
+		if rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
+// --- Shared redaction and formatting --------------------------------------
+
+func validSessionID(raw string) (string, bool) {
+	value := strings.TrimSpace(raw)
+	if value == "" || len(value) > maxSessionIDLen {
+		return "", false
+	}
+	for _, r := range value {
+		if r < 0x20 || r == 0x7f || r == '/' || r == '\\' {
+			return "", false
+		}
+	}
+	if !utf8.ValidString(value) {
+		return "", false
+	}
+	return value, true
+}
+
+func isUUID(value string) bool {
+	if len(value) != 36 {
+		return false
+	}
+	for i, r := range value {
+		switch i {
+		case 8, 13, 18, 23:
+			if r != '-' {
+				return false
+			}
+		default:
+			if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func shortSessionRef(sessionID string) string {
+	value := strings.TrimSpace(sessionID)
+	value = strings.TrimPrefix(value, "session-")
+	parts := strings.Split(value, "-")
+	for i := len(parts) - 5; i >= 0; i-- {
+		candidate := strings.Join(parts[i:i+5], "-")
+		if isUUID(candidate) {
+			return strings.ToLower(candidate[:8])
+		}
+	}
+	clean := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+			return r
+		}
+		return -1
+	}, value)
+	if clean == "" {
+		return "session"
+	}
+	if len(clean) > 12 {
+		clean = clean[len(clean)-12:]
+	}
+	return strings.ToLower(clean)
+}
+
+func safeTitle(raw, fallback string) string {
+	value := strings.TrimSpace(strings.Join(strings.Fields(raw), " "))
+	if value == "" {
+		return fallback
+	}
+	tokens := strings.Fields(value)
+	kept := make([]string, 0, len(tokens))
+	for _, token := range tokens {
+		lower := strings.ToLower(token)
+		if strings.ContainsAny(token, `/\`) || strings.HasPrefix(lower, "file:") ||
+			strings.HasPrefix(lower, "~") || strings.Contains(lower, "://") ||
+			strings.Contains(token, "@") {
+			continue
+		}
+		kept = append(kept, token)
+	}
+	value = strings.TrimSpace(strings.Join(kept, " "))
+	if value == "" {
+		return fallback
+	}
+	if utf8.RuneCountInString(value) > maxTitleRunes {
+		runes := []rune(value)
+		value = string(runes[:maxTitleRunes-1]) + "…"
+	}
+	return value
+}
+
+func formatTimestamp(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339)
+}
+
+func parseTimestamp(raw string) time.Time {
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		return time.Time{}
+	}
+	if t, err := time.Parse(time.RFC3339Nano, value); err == nil {
+		return t
+	}
+	return time.Time{}
+}
+
+type candidateFile struct {
+	path string
+	mod  time.Time
+	size int64
+}
+
+func walkCandidates(root string, match func(name string) bool) []candidateFile {
+	if strings.TrimSpace(root) == "" {
+		return nil
+	}
+	var out []candidateFile
+	_ = filepath.WalkDir(root, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() || !match(d.Name()) {
+			return nil
+		}
+		info, infoErr := d.Info()
+		if infoErr != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+			return nil
+		}
+		out = append(out, candidateFile{path: path, mod: info.ModTime(), size: info.Size()})
+		return nil
+	})
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].mod.Equal(out[j].mod) {
+			return out[i].path > out[j].path
+		}
+		return out[i].mod.After(out[j].mod)
+	})
+	return out
+}
+
+// --- Codex rollout discovery ----------------------------------------------
+
+func (s *Scanner) discoverCodex(ctx context.Context, match workspaceMatcher) []protocol.WorkspaceSessionRef {
+	root := orDefault(s.options.CodexSessionsDir, func() string { return homePath(".codex", "sessions") })
+	if root == "" {
+		return nil
+	}
+	candidates := walkCandidates(root, func(name string) bool {
+		return strings.HasPrefix(name, "rollout-") && strings.HasSuffix(name, ".jsonl")
+	})
+	out := make([]protocol.WorkspaceSessionRef, 0, maxPerProvider)
+	for _, candidate := range candidates {
+		if ctx.Err() != nil {
+			break
+		}
+		if len(out) >= maxPerProvider {
+			break
+		}
+		cwd, id, ok := readCodexFirstLine(candidate.path)
+		if !ok {
+			continue
+		}
+		sessionID, valid := validSessionID(id)
+		if !valid || !match.matchesPath(cwd) {
+			continue
+		}
+		out = append(out, protocol.WorkspaceSessionRef{
+			Provider: "codex", SessionID: sessionID, ShortRef: shortSessionRef(sessionID),
+			Title: "Codex 会话", UpdatedAt: formatTimestamp(candidate.mod),
+			Source: "codex rollout first line",
+		})
+	}
+	return out
+}
+
+func readCodexFirstLine(path string) (cwd, id string, ok bool) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", "", false
+	}
+	defer f.Close()
+	reader := bufio.NewReaderSize(io.LimitReader(f, maxFirstLine), 64*1024)
+	line, err := reader.ReadBytes('\n')
+	if err != nil && len(line) == 0 {
+		return "", "", false
+	}
+	var record map[string]json.RawMessage
+	if json.Unmarshal(line, &record) != nil {
+		return "", "", false
+	}
+	var payload map[string]json.RawMessage
+	if raw, exists := record["payload"]; exists {
+		if json.Unmarshal(raw, &payload) != nil {
+			return "", "", false
+		}
+	}
+	if payload == nil {
+		payload = record
+	}
+	if raw, exists := payload["cwd"]; exists {
+		_ = json.Unmarshal(raw, &cwd)
+	}
+	if raw, exists := payload["id"]; exists {
+		_ = json.Unmarshal(raw, &id)
+	}
+	if strings.TrimSpace(id) == "" {
+		if raw, exists := payload["session_id"]; exists {
+			_ = json.Unmarshal(raw, &id)
+		}
+	}
+	return strings.TrimSpace(cwd), strings.TrimSpace(id), strings.TrimSpace(cwd) != "" && strings.TrimSpace(id) != ""
+}
+
+// --- DSH session directory discovery --------------------------------------
+
+func encodeDSHPath(path string) string {
+	value := filepath.ToSlash(filepath.Clean(path))
+	value = strings.Trim(value, "/")
+	var b strings.Builder
+	for _, r := range value {
+		switch {
+		case r == '/':
+			b.WriteByte('-')
+		case r > 127:
+			for _, unit := range utf16.Encode([]rune{r}) {
+				fmt.Fprintf(&b, "~%04X~", unit)
+			}
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+func dshBucketNames(binding protocol.WorkspaceBinding) map[string]struct{} {
+	names := make(map[string]struct{})
+	rawInputs := make([]string, 0, 1+len(binding.ExtraPaths))
+	rawInputs = append(rawInputs, binding.PrimaryPath)
+	rawInputs = append(rawInputs, binding.ExtraPaths...)
+	raws := make([]string, 0, 2*len(rawInputs))
+	for _, raw := range rawInputs {
+		if raw != "" {
+			raws = append(raws, raw)
+		}
+	}
+	for i := range raws {
+		raws[i] = canonicalPath(raws[i])
+	}
+	raws = append(raws, binding.PrimaryPath)
+	raws = append(raws, binding.ExtraPaths...)
+	for _, raw := range raws {
+		if raw == "" {
+			continue
+		}
+		encoded := encodeDSHPath(raw)
+		if encoded == "" {
+			continue
+		}
+		names["--"+encoded+"--"] = struct{}{}
+		names["-"+encoded] = struct{}{}
+		slashEncoded := strings.ReplaceAll(filepath.ToSlash(filepath.Clean(raw)), "/", "-")
+		names["--"+strings.TrimLeft(slashEncoded, "-")+"--"] = struct{}{}
+	}
+	return names
+}
+
+func (s *Scanner) discoverDSH(ctx context.Context, match workspaceMatcher, binding protocol.WorkspaceBinding) []protocol.WorkspaceSessionRef {
+	root := orDefault(s.options.DSHSessionsDir, func() string { return homePath(".dsh", "sessions") })
+	if root == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return nil
+	}
+	buckets := dshBucketNames(binding)
+	out := make([]protocol.WorkspaceSessionRef, 0, maxPerProvider)
+	type found struct {
+		ref protocol.WorkspaceSessionRef
+		mod time.Time
+	}
+	matches := make([]found, 0)
+	for _, bucket := range entries {
+		if ctx.Err() != nil {
+			break
+		}
+		if !bucket.IsDir() {
+			continue
+		}
+		if _, ok := buckets[bucket.Name()]; !ok {
+			continue
+		}
+		bucketPath := filepath.Join(root, bucket.Name())
+		sessionDirs, err := os.ReadDir(bucketPath)
+		if err != nil {
+			continue
+		}
+		for _, sessionDir := range sessionDirs {
+			if !sessionDir.IsDir() {
+				continue
+			}
+			sessionID, valid := validSessionID(sessionDir.Name())
+			if !valid {
+				continue
+			}
+			sessionFile := filepath.Join(bucketPath, sessionDir.Name(), "session.v4.jsonl.zstd")
+			info, err := os.Stat(sessionFile)
+			if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+				continue
+			}
+			matches = append(matches, found{
+				ref: protocol.WorkspaceSessionRef{
+					Provider: "dsh", SessionID: sessionID, ShortRef: shortSessionRef(sessionID),
+					Title: "DSF 会话", UpdatedAt: formatTimestamp(info.ModTime()),
+					Source: "dsh session.v4 directory",
+				},
+				mod: info.ModTime(),
+			})
+		}
+	}
+	sort.SliceStable(matches, func(i, j int) bool {
+		if matches[i].mod.Equal(matches[j].mod) {
+			return matches[i].ref.SessionID > matches[j].ref.SessionID
+		}
+		return matches[i].mod.After(matches[j].mod)
+	})
+	for _, item := range matches {
+		if len(out) >= maxPerProvider {
+			break
+		}
+		out = append(out, item.ref)
+	}
+	_ = match
+	return out
+}
+
+// --- Immutable SQLite helpers ---------------------------------------------
+
+func openImmutableSQLite(path string) (*sql.DB, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	dsn := (&url.URL{
+		Scheme:   "file",
+		Path:     filepath.ToSlash(abs),
+		RawQuery: readOnlySQLiteSuffix,
+	}).String()
+	db, err := sql.Open(sqliteDriverName, dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	return db, nil
+}
+
+func tableColumns(ctx context.Context, db *sql.DB, table string) (map[string]bool, error) {
+	rows, err := db.QueryContext(ctx, "PRAGMA table_info("+table+")")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, typ string
+		var dflt any
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
+			return nil, err
+		}
+		cols[strings.ToLower(name)] = true
+	}
+	return cols, rows.Err()
+}
+
+func selectColumn(cols map[string]bool, name, fallback string) string {
+	if cols[name] {
+		return name
+	}
+	return fallback + " AS " + name
+}
+
+func parseEpochMilliseconds(raw any) int64 {
+	switch v := raw.(type) {
+	case int64:
+		return v
+	case int32:
+		return int64(v)
+	case float64:
+		return int64(v)
+	case string:
+		var n int64
+		if _, err := fmt.Sscan(strings.TrimSpace(v), &n); err == nil {
+			return n
+		}
+	case []byte:
+		var n int64
+		if _, err := fmt.Sscan(strings.TrimSpace(string(v)), &n); err == nil {
+			return n
+		}
+	}
+	return 0
+}
+
+func parseSQLiteTime(raw any) time.Time {
+	switch v := raw.(type) {
+	case time.Time:
+		return v
+	case int64:
+		return epochTime(v)
+	case float64:
+		return epochTime(int64(v))
+	case []byte:
+		return parseSQLiteTime(string(v))
+	case string:
+		s := strings.TrimSpace(v)
+		if s == "" {
+			return time.Time{}
+		}
+		for _, layout := range []string{
+			time.RFC3339Nano, "2006-01-02 15:04:05.999999999-07:00",
+			"2006-01-02 15:04:05.999999999Z07:00",
+			"2006-01-02 15:04:05.999999999", "2006-01-02T15:04:05.999999999",
+			"2006-01-02 15:04:05", "2006-01-02",
+		} {
+			if t, err := time.Parse(layout, s); err == nil {
+				return t
+			}
+		}
+		var n int64
+		if _, err := fmt.Sscan(s, &n); err == nil {
+			return epochTime(n)
+		}
+	}
+	return time.Time{}
+}
+
+func epochTime(v int64) time.Time {
+	switch {
+	case v <= 0:
+		return time.Time{}
+	case v >= 1e15:
+		return time.Unix(0, v).UTC()
+	case v >= 1e12:
+		return time.UnixMilli(v).UTC()
+	default:
+		return time.Unix(v, 0).UTC()
+	}
+}
+
+func fileURIToPath(raw string) (string, bool) {
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		return "", false
+	}
+	if strings.HasPrefix(strings.ToLower(value), "file:") {
+		u, err := url.Parse(value)
+		if err == nil && strings.EqualFold(u.Scheme, "file") {
+			path := u.Path
+			if u.Host != "" && !strings.EqualFold(u.Host, "localhost") {
+				path = "//" + u.Host + path
+			}
+			if path == "" {
+				path = u.Opaque
+			}
+			if decoded, err := url.PathUnescape(path); err == nil {
+				path = decoded
+			}
+			path = strings.TrimPrefix(path, "localhost")
+			if path != "" {
+				return path, true
+			}
+		}
+	}
+	if filepath.IsAbs(value) {
+		return value, true
+	}
+	return "", false
+}
+
+func parseWorkspaceURIs(raw string) []string {
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		return nil
+	}
+	var items []any
+	if err := json.Unmarshal([]byte(value), &items); err != nil {
+		var single string
+		if json.Unmarshal([]byte(value), &single) == nil {
+			items = []any{single}
+		} else {
+			return nil
+		}
+	}
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		switch item := item.(type) {
+		case string:
+			if path, ok := fileURIToPath(item); ok {
+				out = append(out, path)
+			}
+		case map[string]any:
+			for _, key := range []string{"uri", "url", "path"} {
+				if candidate, ok := item[key].(string); ok {
+					if path, ok := fileURIToPath(candidate); ok {
+						out = append(out, path)
+					}
+					break
+				}
+			}
+		}
+	}
+	return out
+}
+
+// --- MiniMax runtime-state discovery --------------------------------------
+
+func (s *Scanner) discoverMCode(ctx context.Context, match workspaceMatcher) []protocol.WorkspaceSessionRef {
+	path := orDefault(s.options.MCodeSQLitePath, func() string {
+		return homePath(".minimax", "v2", "sqlite", "runtime-state.sqlite")
+	})
+	if path == "" {
+		return nil
+	}
+	if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
+		return nil
+	}
+	db, err := openImmutableSQLite(path)
+	if err != nil {
+		return nil
+	}
+	defer db.Close()
+	cols, err := tableColumns(ctx, db, "local_runtime_sessions")
+	if err != nil || len(cols) == 0 {
+		return nil
+	}
+	query := `SELECT ` + strings.Join([]string{
+		selectColumn(cols, "session_id", "''"),
+		selectColumn(cols, "title", "''"),
+		selectColumn(cols, "workspace_dir", "''"),
+		selectColumn(cols, "project_workspace_dir", "''"),
+		selectColumn(cols, "updated_at_ms", "0"),
+		selectColumn(cols, "created_at_ms", "0"),
+		selectColumn(cols, "archived", "0"),
+		selectColumn(cols, "project_id", "''"),
+	}, ", ") + ` FROM local_runtime_sessions`
+	if cols["archived"] {
+		query += ` WHERE COALESCE(archived,0)=0`
+	}
+	if cols["updated_at_ms"] {
+		query += ` ORDER BY updated_at_ms DESC`
+	}
+	query += fmt.Sprintf(" LIMIT %d", maxSQLiteRows)
+	rows, err := db.QueryContext(ctx, query)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	type item struct {
+		ref protocol.WorkspaceSessionRef
+		mod time.Time
+	}
+	items := make([]item, 0)
+	hint := match.hint("mcode", "m4")
+	for rows.Next() {
+		if ctx.Err() != nil {
+			break
+		}
+		var sessionID, title, workspaceDir, projectWorkspaceDir, projectID sql.NullString
+		var updatedMS, createdMS, archived sql.NullInt64
+		if err := rows.Scan(&sessionID, &title, &workspaceDir, &projectWorkspaceDir, &updatedMS, &createdMS, &archived, &projectID); err != nil {
+			continue
+		}
+		if archived.Valid && archived.Int64 != 0 {
+			continue
+		}
+		matched := match.matchesPath(workspaceDir.String) || match.matchesPath(projectWorkspaceDir.String)
+		if !matched && hint != "" && strings.TrimSpace(projectID.String) == hint {
+			matched = true
+		}
+		if !matched {
+			continue
+		}
+		id, ok := validSessionID(sessionID.String)
+		if !ok {
+			continue
+		}
+		modMS := updatedMS.Int64
+		if modMS == 0 {
+			modMS = createdMS.Int64
+		}
+		mod := epochTime(modMS)
+		items = append(items, item{
+			ref: protocol.WorkspaceSessionRef{
+				Provider: "mcode", SessionID: id, ShortRef: shortSessionRef(id),
+				Title: safeTitle(title.String, "MiniMax 会话"), UpdatedAt: formatTimestamp(mod),
+				Source: "mcode immutable sqlite",
+			},
+			mod: mod,
+		})
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		if items[i].mod.Equal(items[j].mod) {
+			return items[i].ref.SessionID > items[j].ref.SessionID
+		}
+		return items[i].mod.After(items[j].mod)
+	})
+	out := make([]protocol.WorkspaceSessionRef, 0, maxPerProvider)
+	for _, item := range items {
+		if len(out) >= maxPerProvider {
+			break
+		}
+		out = append(out, item.ref)
+	}
+	return out
+}
+
+// --- Antigravity summaries discovery --------------------------------------
+
+func (s *Scanner) discoverAgy(ctx context.Context, match workspaceMatcher) []protocol.WorkspaceSessionRef {
+	path := orDefault(s.options.AgySQLitePath, func() string {
+		return homePath(".gemini", "antigravity", "conversation_summaries.db")
+	})
+	if path == "" {
+		return nil
+	}
+	if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
+		return nil
+	}
+	db, err := openImmutableSQLite(path)
+	if err != nil {
+		return nil
+	}
+	defer db.Close()
+	cols, err := tableColumns(ctx, db, "conversation_summaries")
+	if err != nil || len(cols) == 0 {
+		return nil
+	}
+	query := `SELECT ` + strings.Join([]string{
+		selectColumn(cols, "conversation_id", "''"),
+		selectColumn(cols, "title", "''"),
+		selectColumn(cols, "last_modified_time", "NULL"),
+		selectColumn(cols, "workspace_uris", "''"),
+		selectColumn(cols, "project_id", "''"),
+	}, ", ") + ` FROM conversation_summaries`
+	if cols["last_modified_time"] {
+		query += ` ORDER BY last_modified_time DESC`
+	}
+	query += fmt.Sprintf(" LIMIT %d", maxSQLiteRows)
+	rows, err := db.QueryContext(ctx, query)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	type item struct {
+		ref protocol.WorkspaceSessionRef
+		mod time.Time
+	}
+	items := make([]item, 0)
+	hint := match.hint("agy")
+	for rows.Next() {
+		if ctx.Err() != nil {
+			break
+		}
+		var id, title, workspaceURIs, projectID sql.NullString
+		var rawTime any
+		if err := rows.Scan(&id, &title, &rawTime, &workspaceURIs, &projectID); err != nil {
+			continue
+		}
+		matched := false
+		for _, candidate := range parseWorkspaceURIs(workspaceURIs.String) {
+			if match.matchesPath(candidate) {
+				matched = true
+				break
+			}
+		}
+		if !matched && hint != "" && strings.TrimSpace(projectID.String) == hint {
+			matched = true
+		}
+		if !matched {
+			continue
+		}
+		sessionID, ok := validSessionID(id.String)
+		if !ok {
+			continue
+		}
+		mod := parseSQLiteTime(rawTime)
+		items = append(items, item{
+			ref: protocol.WorkspaceSessionRef{
+				Provider: "agy", SessionID: sessionID, ShortRef: shortSessionRef(sessionID),
+				Title: safeTitle(title.String, "Antigravity 会话"), UpdatedAt: formatTimestamp(mod),
+				Source: "agy immutable sqlite",
+			},
+			mod: mod,
+		})
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		if items[i].mod.Equal(items[j].mod) {
+			return items[i].ref.SessionID > items[j].ref.SessionID
+		}
+		return items[i].mod.After(items[j].mod)
+	})
+	out := make([]protocol.WorkspaceSessionRef, 0, maxPerProvider)
+	for _, item := range items {
+		if len(out) >= maxPerProvider {
+			break
+		}
+		out = append(out, item.ref)
+	}
+	return out
+}

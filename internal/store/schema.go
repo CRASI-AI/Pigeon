@@ -3,7 +3,7 @@ package store
 // currentSchemaVersion is stored in SQLite's PRAGMA user_version. Wave 1 ships
 // one additive baseline schema; future waves bump this constant and append
 // migrations rather than editing historical DDL in place.
-const currentSchemaVersion = 3
+const currentSchemaVersion = 4
 
 const schemaV1 = `
 CREATE TABLE IF NOT EXISTS control_state (
@@ -236,4 +236,20 @@ CREATE TABLE IF NOT EXISTS role_profiles (
 );
 
 CREATE INDEX IF NOT EXISTS ix_role_profiles_order ON role_profiles(sort_order, slot);
+`
+
+// schemaV4 adds structured local workspace bindings. Provider-specific project
+// anchors live behind the engine-neutral provider_hints_json object; only the
+// composition layer or an execution adapter interprets its keys.
+const schemaV4 = `
+CREATE TABLE IF NOT EXISTS workspace_bindings (
+  workspace_key TEXT PRIMARY KEY CHECK (length(workspace_key) > 0),
+  primary_path TEXT NOT NULL CHECK (length(primary_path) > 0),
+  extra_paths_json TEXT NOT NULL DEFAULT '[]',
+  provider_hints_json TEXT NOT NULL DEFAULT '{}',
+  default_permission TEXT NOT NULL DEFAULT 'readonly' CHECK (default_permission IN ('readonly', 'workspace')),
+  rev INTEGER NOT NULL DEFAULT 1 CHECK (rev >= 1),
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
 `
