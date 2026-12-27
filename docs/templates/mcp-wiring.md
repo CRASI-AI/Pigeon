@@ -21,6 +21,8 @@ pigeond admin attach-observe \
 ```
 
 将输出 JSON 的 `result.token` 存进会话环境的 `PIGEON_TOKEN`；不要回填到仓库。
+`--slot` 取角色管理里的 slot（默认预置 `orchestrator`、`reviewer`、`executor`、`mapper`），
+不是展示名称；角色改名不影响 slot，改的是群聊、额度卡上的显示。
 如需取消某个设备的访问，使用
 `pigeond admin revoke-device --socket ~/.pigeon/pigeond.sock --device-id <device-id>`。
 Capability Token 与设备 Bearer Token 是两套不同的凭据：前者给 Harness 的 MCP，
@@ -35,7 +37,24 @@ pigeond serve --data-dir ~/.pigeon --http-addr 127.0.0.1:8787
 pigeond serve --data-dir ~/.pigeon --http-addr 127.0.0.1:8787 \
   --agy-proxy http://127.0.0.1:7890 \
   --codex-sessions-dir ~/.codex/sessions
+
+# 可选：Wave 3b 锁屏脱敏推送（--apns-key-file 为空时静默关闭；
+# 非空时必须同时给 key id / team id / topic；--apns-env 默认 sandbox）。
+pigeond serve --data-dir ~/.pigeon --http-addr 127.0.0.1:8787 \
+  --apns-key-file ~/.pigeon/apns-auth.p8 \
+  --apns-key-id <APNS_KEY_ID> \
+  --apns-team-id <YOUR_TEAM_ID> \
+  --apns-topic <YOUR_BUNDLE_ID> \
+  --apns-env sandbox \
+  --apns-proxy <OPTIONAL_APNS_PROXY_URL>
 ```
+
+动态角色与额度：首次空库启动会写入 4 个默认角色（`orchestrator` 大脑→`agy`、`reviewer`
+评审→`codex`、`executor` 执行官→`dsf`、`mapper` 测绘→`m4`）。之后在双端「角色管理」
+（或 `POST /v0/commands` 的 `upsert_role` / `delete_role`）里可以改名、换色、排序、启停、
+绑定 `provider_kind`；改动通过 `role.upserted` / `role.deleted` 实时同步并触发热重建额度。
+`provider_kind` 为空或 `none` 不出额度卡，`dsf` / `m4` / 未接引擎显示 `unconfigured`。
+快照的 `roles[]` 是角色列表的权威读取入口；`attach-observe --slot` 仍按 slot 绑定能力令牌。
 
 ## 1. DSF / DeepSeek Harness（`~/.dsh/profiles/desktop/cordis.patch.yml`）
 
@@ -155,8 +174,9 @@ pigeond admin revoke-device --socket ~/.pigeon/pigeond.sock --device-id <device-
   区内的聚合摘要校验文件，`ask_human` 的阻塞等待不占 SQLite 事务。
 - `pigeond mcp` 无状态：不打开 SQLite、不监听网络、不读取 quota 或设备令牌库；
   进程只通过 UDS 转发，stdout 只写 MCP 协议。
-- Quota 页只读缓存快照：Antigravity 走 `agy usage --json`（可选子进程代理），
-  Codex 走本地 rollout `event_msg/token_count.rate_limits`（零网络、零凭据）。
-  DSF / M4 在 Wave 2 诚实显示 `unconfigured`，**不拿不匹配的账号余额替你填数**。
+- Quota 页只读缓存快照，卡片由启用的角色派生：Antigravity 走 `agy usage --json`
+  （可选子进程代理），Codex 走本地 rollout `event_msg/token_count.rate_limits`
+  （零网络、零凭据）。DSF / MiniMax 及其它未接引擎忠实显示 `unconfigured`，
+  **不拿不匹配的账号额度替你填数**；角色增删改会热刷新额度，不改角色不动缓存。
 - 本模板不含任何个人绝对路径、真实账号名、具体余额或设备硬件型号；也不要
   把实际令牌粘贴进 issue、聊天或提交历史。
