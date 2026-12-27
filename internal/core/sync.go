@@ -56,11 +56,7 @@ func (h *Hub) Snapshot(ctx context.Context) (protocol.Snapshot, error) {
 			})
 		}
 		for _, s := range data.Sessions {
-			out.Sessions = append(out.Sessions, protocol.SessionSnapshot{
-				ID: s.ID, MissionID: s.MissionID, Slot: s.Slot, Generation: s.Generation,
-				Active: s.Active, ActorID: s.ActorID, State: s.State, RunID: s.RunID,
-				ActiveTurnID: s.ActiveTurnID, Rev: s.Rev, UpdatedAt: nowRFC(s.UpdatedAt),
-			})
+			out.Sessions = append(out.Sessions, sessionSnapshotView(s))
 		}
 		for _, g := range data.Gates {
 			out.Gates = append(out.Gates, gateSnapshot(g))
@@ -85,6 +81,23 @@ func (h *Hub) Snapshot(ctx context.Context) (protocol.Snapshot, error) {
 		return protocol.Snapshot{}, protocol.E(protocol.CodeUnavailable, "snapshot unavailable")
 	}
 	return out, nil
+}
+
+// sessionSnapshotView is the single client-visible projection of a session.
+// NativeRef is a redacted, path-free provider session reference; the command
+// boundary rejects any value containing a path separator before it is stored.
+// Legacy rows written by other paths are omitted if they are not safe refs.
+func sessionSnapshotView(s store.Session) protocol.SessionSnapshot {
+	nativeRef := ""
+	if protocol.ValidNativeSessionRef(s.NativeRef) {
+		nativeRef = s.NativeRef
+	}
+	return protocol.SessionSnapshot{
+		ID: s.ID, MissionID: s.MissionID, Slot: s.Slot, Generation: s.Generation,
+		Active: s.Active, ActorID: s.ActorID, State: s.State, RunID: s.RunID,
+		ActiveTurnID: s.ActiveTurnID, NativeRef: nativeRef, Rev: s.Rev,
+		UpdatedAt: nowRFC(s.UpdatedAt),
+	}
 }
 
 func gateSnapshot(g store.Gate) protocol.GateSnapshot {

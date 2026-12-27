@@ -125,6 +125,8 @@ func (h *Hub) HandleDeviceCommand(ctx context.Context, deviceID string, cmd prot
 		resp, cerr = h.commandUpsertWorkspace(ctx, deviceID, cmd)
 	case protocol.CommandDeleteWorkspace:
 		resp, cerr = h.commandDeleteWorkspace(ctx, deviceID, cmd)
+	case protocol.CommandBindSession:
+		resp, cerr = h.commandBindSession(ctx, deviceID, cmd)
 	default:
 		return protocol.CommandResponse{}, protocol.E(protocol.CodeUnsupported, "unsupported command action")
 	}
@@ -191,6 +193,121 @@ func (h *Hub) commandCreateMission(ctx context.Context, deviceID string, cmd pro
 			return err
 		}
 		resp := commandOK(cmd, missionView(m), evt.Seq, false)
+		if err := h.insertCommandOpTx(ctx, q, principal, cmd, hash, ctrl.Epoch, resp, now); err != nil {
+			return err
+		}
+		out = resp
+		return nil
+	})
+	if err != nil {
+		return protocol.CommandResponse{}, err
+	}
+	h.notify.Broadcast()
+	return out, nil
+}
+
+// commandBindSession is a pure control-plane mount: it makes one discovered
+// native session the active observation target of a mission seat. It never
+// fires a dispatch hook, starts a process, or sends anything to an engine.
+func (h *Hub) commandBindSession(ctx context.Context, deviceID string, cmd protocol.DeviceCommand) (protocol.CommandResponse, error) {
+	if !protocol.IsSafeRef(cmd.MissionID, 128) {
+		return protocol.CommandResponse{}, protocol.E(protocol.CodeInvalidArgument, "mission_id is required")
+	}
+	if !localSlotRE.MatchString(cmd.Slot) {
+		return protocol.CommandResponse{}, protocol.E(protocol.CodeInvalidArgument, "slot is invalid")
+	}
+	if !protocol.ValidNativeSessionRef(cmd.NativeRef) {
+		return protocol.CommandResponse{}, protocol.E(protocol.CodeInvalidArgument, "native_ref is required and must not contain a path separator")
+	}
+	hash, pe := commandRequestHash(cmd)
+	if pe != nil {
+		return protocol.CommandResponse{}, pe
+	}
+	principal := "device:" + deviceID
+	var out protocol.CommandResponse
+	err := h.st.Write(ctx, func(q *store.Queries) error {
+		ctrl, err := q.GetControl(ctx)
+		if err != nil {
+			return protocol.E(protocol.CodeUnavailable, "control state unavailable")
+		}
+		if ctrl.Stopped {
+			return protocol.E(protocol.CodeStopped, "hub is stopped")
+		}
+		if r, ok, pe := h.commandReplayTx(ctx, q, principal, cmd, hash); pe != nil {
+			return pe
+		} else if ok {
+			out = r
+			return nil
+		}
+		m, err := q.GetMission(ctx, cmd.MissionID)
+		if errors.Is(err, store.ErrNotFound) {
+			return protocol.E(protocol.CodeNotFound, "mission not found")
+		}
+		if err != nil {
+			return err
+		}
+		if m.State == "archived" {
+			return protocol.E(protocol.CodeDenied, "mission is archived")
+		}
+		if m.Rev != cmd.ExpectedRev {
+			return protocol.E(protocol.CodeStaleRev, "mission revision is stale")
+		}
+		now := h.nowMS()
+		if err := q.DeactivateSlotSessions(ctx, m.ID, cmd.Slot, now); err != nil {
+			return err
+		}
+		actor := executionActorID(m.ID, cmd.Slot)
+		var sess store.Session
+		existing, existingErr := q.GetSessionByActorNative(ctx, actor, cmd.NativeRef)
+		switch {
+		case existingErr == nil:
+			sess = existing
+			sess.Active = true
+			sess.ActorID = actor
+			sess.BindingRef = m.WorkspaceKey
+			sess.NativeRef = cmd.NativeRef
+			sess.State = "idle"
+			sess.RunID = ""
+			sess.ActiveTurnID = ""
+			sess.Rev++
+			sess.UpdatedAt = now
+			if err := q.SaveSession(ctx, sess); err != nil {
+				return err
+			}
+		case errors.Is(existingErr, store.ErrNotFound):
+			generation, err := q.NextSessionGeneration(ctx, m.ID, cmd.Slot)
+			if err != nil {
+				return err
+			}
+			sessionID, err := idOrError("ses")
+			if err != nil {
+				return protocol.E(protocol.CodeInternal, "session id could not be generated")
+			}
+			sess = store.Session{
+				ID: sessionID, MissionID: m.ID, Slot: cmd.Slot, Generation: generation,
+				Active: true, ActorID: actor, BindingRef: m.WorkspaceKey,
+				NativeRef: cmd.NativeRef, State: "idle", Rev: 1, UpdatedAt: now,
+			}
+			if err := q.InsertSession(ctx, sess); err != nil {
+				return err
+			}
+		default:
+			return existingErr
+		}
+		m.Rev++
+		m.UpdatedAt = now
+		if err := q.SaveMission(ctx, m); err != nil {
+			return err
+		}
+		view := sessionSnapshotView(sess)
+		evt := &store.Event{
+			MissionID: m.ID, Kind: "session.attached", EntityRef: sess.ID, EntityRev: sess.Rev,
+			ProjectionJSON: string(marshalRaw(view)), At: now,
+		}
+		if err := q.AppendEvent(ctx, evt); err != nil {
+			return err
+		}
+		resp := commandOK(cmd, view, evt.Seq, false)
 		if err := h.insertCommandOpTx(ctx, q, principal, cmd, hash, ctrl.Epoch, resp, now); err != nil {
 			return err
 		}

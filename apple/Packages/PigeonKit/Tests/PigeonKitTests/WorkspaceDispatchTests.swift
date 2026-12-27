@@ -39,6 +39,58 @@ final class WorkspaceDispatchTests: XCTestCase {
         )
     }
 
+    private func makeRole(
+        slot: String,
+        name: String,
+        providerKind: String?,
+        sortOrder: Int = 0,
+        enabled: Bool = true
+    ) -> RoleProfile {
+        RoleProfile(
+            slot: slot,
+            displayName: name,
+            providerKind: providerKind,
+            sortOrder: sortOrder,
+            enabled: enabled
+        )
+    }
+
+    private func makeSession(
+        slot: String,
+        missionID: String = "mis_alpha",
+        active: Bool = true,
+        nativeRef: String? = nil
+    ) -> SessionSnapshot {
+        SessionSnapshot(
+            id: "ses_\(missionID)_\(slot)_\(active)",
+            missionID: missionID,
+            slot: slot,
+            generation: 1,
+            active: active,
+            actorID: "actor-\(slot)",
+            state: "idle",
+            runID: nil,
+            activeTurnID: nil,
+            rev: 1,
+            updatedAt: "2026-12-27T08:00:00Z",
+            nativeRef: nativeRef
+        )
+    }
+
+    private func reportDoneMessage(outcome: String) -> MessageView {
+        MessageView(
+            id: "msg_done", missionID: "mis_alpha", runID: nil, sessionID: nil,
+            turnID: nil, authorID: "reviewer", kind: PigeonMessageKind.reportDone,
+            body: .object([
+                "kind": .string("done"),
+                "outcome": .string(outcome),
+                "artifact_ids": .array([]),
+            ]),
+            entityRef: nil, replyTo: nil, opID: nil,
+            createdAt: "2026-12-27T08:00:06Z"
+        )
+    }
+
     func testSnapshotAndEventsMaintainWorkspaceBindings() throws {
         let bindingJSON = Fixtures.jsonValue(binding(rev: 2))
         let encoded = try String(data: JSONEncoder().encode(bindingJSON), encoding: .utf8) ?? "{}"
@@ -125,6 +177,33 @@ final class WorkspaceDispatchTests: XCTestCase {
         XCTAssertEqual(dispatchObject["permission_tier"] as? String, "elevated_once")
         XCTAssertEqual(dispatchObject["native_ref"] as? String, "session-alpha")
         XCTAssertEqual(CommandAction.deleteWorkspace, "delete_workspace")
+        XCTAssertEqual(CommandAction.bindSession, "bind_session")
+
+        let sessionJSON = """
+        {"id":"ses_1","mission_id":"mis_alpha","slot":"reviewer","generation":1,
+         "active":true,"actor_id":"runner:reviewer:mis_alpha","state":"idle",
+         "rev":2,"updated_at":"2026-12-27T08:00:00Z","native_ref":"session-alpha"}
+        """
+        let session = try JSONDecoder().decode(SessionSnapshot.self, from: Data(sessionJSON.utf8))
+        XCTAssertEqual(session.nativeRef, "session-alpha")
+        XCTAssertEqual(session.slot, "reviewer")
+        let legacySession = try JSONDecoder().decode(SessionSnapshot.self, from: Data("""
+        {"id":"ses_1","mission_id":"mis_alpha","slot":"reviewer","generation":1,
+         "active":true,"actor_id":"actor","state":"idle",
+         "rev":1,"updated_at":"2026-12-27T08:00:00Z"}
+        """.utf8))
+        XCTAssertNil(legacySession.nativeRef)
+
+        let bind = DeviceCommand(
+            msgID: "cmd_bind", action: CommandAction.bindSession, expectedRev: 5,
+            missionID: "mis_alpha", slot: "reviewer", nativeRef: "session-alpha"
+        )
+        let bindObject = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(bind)) as? [String: Any]
+        )
+        XCTAssertEqual(bindObject["action"] as? String, "bind_session")
+        XCTAssertEqual(bindObject["slot"] as? String, "reviewer")
+        XCTAssertEqual(bindObject["native_ref"] as? String, "session-alpha")
     }
 
     func testWorkspaceCommandsDiscoveryAndScopedTelemetryInStore() async throws {
@@ -251,6 +330,104 @@ final class WorkspaceDispatchTests: XCTestCase {
         store.unpairLocal()
     }
 
+    func testBindSessionReplacesSeatSessionAndRefreshesTelemetry() async throws {
+        let http = FakeHTTPTransport()
+        http.snapshotHandler = { Fixtures.snapshot() }
+        http.messagesHandler = { _, _ in Fixtures.emptyMessageList() }
+        http.eventsHandler = { after, _ in Fixtures.emptyEvents(after: after) }
+        http.quotasHandler = { Fixtures.emptyQuotaList() }
+        let mounted = SessionSnapshot(
+            id: "ses_reviewer", missionID: "mis_alpha", slot: "reviewer",
+            generation: 1, active: true, actorID: "runner:reviewer:mis_alpha",
+            state: "idle", runID: nil, activeTurnID: nil, rev: 1,
+            updatedAt: "2026-12-27T08:00:00Z", nativeRef: "session-alpha"
+        )
+        var bound: DeviceCommand?
+        http.commandHandler = { command in
+            guard command.action == CommandAction.bindSession else {
+                throw PigeonClientError.commandFailed(
+                    code: "UNEXPECTED", message: command.action, retryable: false
+                )
+            }
+            bound = command
+            return CommandResponse(
+                v: "0.1", msgID: command.msgID, status: "ok",
+                result: Fixtures.jsonValue(mounted), error: nil, eventSeq: 120, replay: false
+            )
+        }
+        http.missionTelemetryHandler = { missionID in
+            MissionTelemetryList(
+                v: "0.1", missionID: missionID, generatedAt: "2026-12-27T08:00:00Z",
+                telemetry: [SessionTelemetry(
+                    slot: "reviewer", provider: "codex", status: "ok",
+                    nativeRef: "session-alpha", inputTokens: 42, contextUsedTokens: 85,
+                    contextWindow: 100, contextUsedPercent: 85, compactionCount: 2,
+                    healthTier: TelemetryHealthTier.recommended.rawValue,
+                    source: "fixture", sessionID: mounted.id
+                )]
+            )
+        }
+
+        let ws = FakeWSStreaming()
+        let (stream, continuation) = AsyncThrowingStream<PigeonWSFrame, Error>.makeStream()
+        continuation.yield(helloFrame())
+        ws.queued = [stream]
+        let store = PigeonStore(
+            http: http, ws: ws, tokenStore: InMemoryTokenStore(initial: "token-bind"),
+            profileStore: InMemoryProfileStore(baseURL: baseURL, device: device())
+        )
+        await store.restore()
+        let online = await waitFor { store.connectionState == .online }
+        XCTAssertTrue(online)
+
+        let ok = await store.bindSession(
+            missionID: "mis_alpha", slot: "reviewer", nativeRef: "  session-alpha  "
+        )
+        XCTAssertTrue(ok, store.lastCommandErrorMessage ?? "")
+        let command = try XCTUnwrap(bound)
+        XCTAssertEqual(command.action, CommandAction.bindSession)
+        XCTAssertEqual(command.expectedRev, 5)
+        XCTAssertEqual(command.missionID, "mis_alpha")
+        XCTAssertEqual(command.slot, "reviewer")
+        XCTAssertEqual(command.nativeRef, "session-alpha")
+        XCTAssertEqual(http.missionTelemetryCalls, ["mis_alpha"])
+
+        let reviewerSessions = store.sessions(for: "mis_alpha").filter { session in
+            session.slot == "reviewer"
+        }
+        XCTAssertEqual(reviewerSessions.map(\.id), ["ses_reviewer"])
+        XCTAssertEqual(reviewerSessions.first?.nativeRef, "session-alpha")
+        XCTAssertTrue(store.sessions(for: "mis_alpha").contains { session in
+            session.slot == "executor"
+        })
+        let telemetry = try XCTUnwrap(store.missionTelemetry(missionID: "mis_alpha", slot: "reviewer"))
+        XCTAssertEqual(telemetry.compactionCount, 2)
+        XCTAssertEqual(telemetry.contextUsedPercent, 85)
+        XCTAssertEqual(telemetry.sessionID, "ses_reviewer")
+
+        // A second mount for the same seat replaces the previous local
+        // generation instead of leaving two active capsules behind.
+        var state = PigeonState()
+        _ = PigeonReducer.apply(snapshot: Fixtures.snapshot(), to: &state)
+        let previous = SessionSnapshot(
+            id: "ses_old", missionID: "mis_alpha", slot: "reviewer",
+            generation: 1, active: true, actorID: "actor", state: "idle",
+            runID: nil, activeTurnID: nil, rev: 1,
+            updatedAt: "2026-12-27T07:00:00Z", nativeRef: "session-old"
+        )
+        PigeonReducer.apply(attachedSession: previous, to: &state)
+        PigeonReducer.apply(attachedSession: mounted, to: &state)
+        let reviewer = state.sessions.filter { session in
+            session.missionID == "mis_alpha" && session.slot == "reviewer"
+        }
+        XCTAssertEqual(reviewer.map(\.id), ["ses_reviewer"])
+        XCTAssertEqual(reviewer.first?.nativeRef, "session-alpha")
+        XCTAssertTrue(state.sessions.contains { session in session.slot == "executor" })
+
+        continuation.finish()
+        store.unpairLocal()
+    }
+
     func testPresentationHelpersForWorkspaceAndDispatch() {
         XCTAssertEqual(HumanPresentation.workspacePermissionDisplayName("readonly"), "只读调研")
         XCTAssertEqual(HumanPresentation.workspacePermissionDisplayName("workspace"), "工作区读写")
@@ -271,5 +448,275 @@ final class WorkspaceDispatchTests: XCTestCase {
         let author = HumanPresentation.authorDisplay(for: message, sessions: [], roles: roles)
         XCTAssertEqual(author.name, "评审")
         XCTAssertEqual(author.slot, "reviewer")
+    }
+
+    func testComposerRoutingEngineReadiness() {
+        for provider in ["codex", "agy", "antigravity", " Codex ", "ANTIGRAVITY"] {
+            XCTAssertTrue(
+                isExecutionEngineReady(provider),
+                "expected ready engine for \(provider)"
+            )
+            XCTAssertTrue(ComposerRouting.isExecutionEngineReady(provider))
+        }
+        let unavailable: [String?] = [
+            "dsf", "dsh", "m4", "mcode", "minimax", "", "unknown", nil,
+        ]
+        for provider in unavailable {
+            XCTAssertFalse(
+                isExecutionEngineReady(provider),
+                "expected unavailable engine for \(provider ?? "nil")"
+            )
+        }
+        XCTAssertEqual(
+            ComposerRouting.engineNotReadyCapsuleHint,
+            "Wave 4b-2 即将支持直接派发，可先点顶栏「+ 关联会话」观察压缩次数"
+        )
+    }
+
+    func testComposerRoutingResolvesMentionsAndBlocksNotReadyRoles() throws {
+        let roles = [
+            makeRole(slot: "orchestrator", name: "大脑", providerKind: "codex", sortOrder: 0),
+            makeRole(slot: "reviewer", name: "评审", providerKind: "agy", sortOrder: 1),
+            makeRole(slot: "executor", name: "执行官", providerKind: "dsf", sortOrder: 2),
+            makeRole(slot: "mapper", name: "测绘", providerKind: "mcode", sortOrder: 3),
+        ]
+
+        let displayMention = try resolveSubmission(
+            rawText: "  @大脑 告知进度  ",
+            selectedTarget: .noteOnly,
+            roles: roles
+        )
+        XCTAssertEqual(displayMention.target, .role(slot: "orchestrator"))
+        XCTAssertEqual(displayMention.text, "告知进度")
+
+        let slotMention = try resolveSubmission(
+            rawText: "@orchestrator:检查仓库",
+            selectedTarget: .noteOnly,
+            roles: roles
+        )
+        XCTAssertEqual(slotMention.target, .role(slot: "orchestrator"))
+        XCTAssertEqual(slotMention.text, "检查仓库")
+
+        let chineseColonMention = try resolveSubmission(
+            rawText: "@评审：\n看一下",
+            selectedTarget: .noteOnly,
+            roles: roles
+        )
+        XCTAssertEqual(chineseColonMention.target, .role(slot: "reviewer"))
+        XCTAssertEqual(chineseColonMention.text, "看一下")
+
+        let newlineMention = try resolveSubmission(
+            rawText: "@reviewer\n看一下",
+            selectedTarget: .noteOnly,
+            roles: roles
+        )
+        XCTAssertEqual(newlineMention.target, .role(slot: "reviewer"))
+        XCTAssertEqual(newlineMention.text, "看一下")
+
+        let plainNote = try resolveSubmission(
+            rawText: " 普通备忘 ",
+            selectedTarget: .noteOnly,
+            roles: roles
+        )
+        XCTAssertEqual(plainNote.target, .noteOnly)
+        XCTAssertEqual(plainNote.text, "普通备忘")
+
+        let selectedRole = try resolveSubmission(
+            rawText: "普通任务",
+            selectedTarget: .role(slot: "reviewer"),
+            roles: roles
+        )
+        XCTAssertEqual(selectedRole.target, .role(slot: "reviewer"))
+        XCTAssertEqual(selectedRole.text, "普通任务")
+
+        let unmatchedMention = try resolveSubmission(
+            rawText: "@不存在 你好",
+            selectedTarget: .role(slot: "reviewer"),
+            roles: roles
+        )
+        XCTAssertEqual(unmatchedMention.target, .role(slot: "reviewer"))
+        XCTAssertEqual(unmatchedMention.text, "@不存在 你好")
+
+        let nonBoundaryMention = try resolveSubmission(
+            rawText: "@大脑洞 你好",
+            selectedTarget: .noteOnly,
+            roles: roles
+        )
+        XCTAssertEqual(nonBoundaryMention.target, .noteOnly)
+        XCTAssertEqual(nonBoundaryMention.text, "@大脑洞 你好")
+
+        for raw in ["@大脑", "@大脑：   ", "@reviewer\n"] {
+            XCTAssertThrowsError(
+                try resolveSubmission(
+                    rawText: raw,
+                    selectedTarget: .noteOnly,
+                    roles: roles
+                )
+            ) { error in
+                XCTAssertEqual(error as? ComposerRoutingError, .emptyText)
+                XCTAssertFalse(error.localizedDescription.isEmpty)
+            }
+        }
+
+        XCTAssertThrowsError(
+            try resolveSubmission(rawText: "   ", selectedTarget: .noteOnly, roles: roles)
+        ) { error in
+            XCTAssertEqual(error as? ComposerRoutingError, .emptyText)
+        }
+
+        for raw in ["@执行官 启动", "@executor:启动", "@测绘\n跑一下"] {
+            XCTAssertThrowsError(
+                try resolveSubmission(
+                    rawText: raw,
+                    selectedTarget: .role(slot: "reviewer"),
+                    roles: roles
+                )
+            ) { error in
+                XCTAssertEqual(error as? ComposerRoutingError, .engineNotReady)
+                XCTAssertEqual(
+                    error.localizedDescription,
+                    "该角色绑定的引擎将在 Wave 4b-2 接入执行器，可先点顶栏「+ 关联会话」观察其压缩次数"
+                )
+            }
+        }
+
+        XCTAssertEqual(
+            ComposerRouting.shortSessionReference("session-337174d0"),
+            "337174d0"
+        )
+        XCTAssertEqual(ComposerRouting.shortSessionReference("  "), "")
+    }
+
+    func testComposerDefaultTargetPrefersBoundReadySeatBySortOrder() {
+        let roles = [
+            makeRole(slot: "executor", name: "执行官", providerKind: "dsf", sortOrder: 0),
+            makeRole(
+                slot: "orchestrator", name: "大脑", providerKind: "codex", sortOrder: 2
+            ),
+            makeRole(
+                slot: "reviewer", name: "评审", providerKind: "antigravity", sortOrder: 1
+            ),
+            makeRole(
+                slot: "disabled", name: "停用", providerKind: "codex",
+                sortOrder: -1, enabled: false
+            ),
+        ]
+        let sessions = [
+            makeSession(slot: "orchestrator", nativeRef: "session-orch"),
+            makeSession(slot: "reviewer", nativeRef: "session-rev"),
+            makeSession(slot: "executor", nativeRef: "session-exec"),
+            makeSession(slot: "disabled", nativeRef: "session-disabled"),
+        ]
+
+        XCTAssertEqual(
+            defaultTarget(
+                for: "mis_alpha", sessions: sessions, roles: roles,
+                workspaceBinding: binding()
+            ),
+            .role(slot: "reviewer")
+        )
+        XCTAssertEqual(
+            ComposerRouting.defaultTarget(
+                for: "mis_alpha", sessions: sessions, roles: roles,
+                workspaceBinding: binding()
+            ),
+            .role(slot: "reviewer")
+        )
+        XCTAssertEqual(
+            defaultTarget(
+                for: "mis_alpha", sessions: sessions, roles: roles,
+                workspaceBinding: nil
+            ),
+            .noteOnly
+        )
+        XCTAssertEqual(
+            defaultTarget(
+                for: "mis_alpha",
+                sessions: [
+                    makeSession(slot: "reviewer", nativeRef: nil),
+                    makeSession(slot: "orchestrator", nativeRef: "   "),
+                ],
+                roles: roles,
+                workspaceBinding: binding()
+            ),
+            .noteOnly
+        )
+        XCTAssertEqual(
+            defaultTarget(
+                for: "mis_alpha",
+                sessions: [makeSession(slot: "reviewer", active: false, nativeRef: "session-rev")],
+                roles: roles,
+                workspaceBinding: binding()
+            ),
+            .noteOnly
+        )
+        XCTAssertEqual(
+            defaultTarget(
+                for: "mis_alpha",
+                sessions: [
+                    makeSession(
+                        slot: "reviewer", missionID: "mis_other",
+                        nativeRef: "session-rev"
+                    ),
+                ],
+                roles: roles,
+                workspaceBinding: binding()
+            ),
+            .noteOnly
+        )
+        XCTAssertEqual(
+            defaultTarget(
+                for: "mis_alpha",
+                sessions: [
+                    makeSession(slot: "disabled", nativeRef: "session-disabled"),
+                    makeSession(slot: "executor", nativeRef: "session-exec"),
+                ],
+                roles: roles,
+                workspaceBinding: binding()
+            ),
+            .noteOnly
+        )
+    }
+
+    func testReportDoneFailureOutcomeDoesNotGainCompletedPrefix() {
+        let failure = "执行失败：AGY 参数错误"
+        let failedMessage = reportDoneMessage(outcome: failure)
+        XCTAssertEqual(MessagePresentation.fallbackText(for: failedMessage), failure)
+        XCTAssertFalse(MessagePresentation.fallbackText(for: failedMessage).hasPrefix("已完成："))
+
+        XCTAssertEqual(
+            MessagePresentation.fallbackText(for: reportDoneMessage(outcome: "执行失败")),
+            "执行失败"
+        )
+        XCTAssertEqual(
+            MessagePresentation.fallbackText(for: reportDoneMessage(outcome: "全量测试通过")),
+            "已完成：全量测试通过"
+        )
+    }
+
+    func testDispatchDisplayDetailsRemainAvailableForMessageStream() {
+        let message = MessageView(
+            id: "msg_dispatch_details", missionID: "mis_alpha", runID: "run_1",
+            sessionID: nil, turnID: nil, authorID: "device:mac",
+            kind: PigeonMessageKind.commandDispatch,
+            body: .object([
+                "run_id": .string("run_1"),
+                "operation_id": .string("op_1"),
+                "slot": .string("reviewer"),
+                "objective_ref": .string("objective:dispatch"),
+                "provider_kind": .string("codex"),
+                "permission_tier": .string("elevated_once"),
+                "prompt": .string("检查仓库"),
+                "native_session_id": .string("session-alpha"),
+            ]),
+            entityRef: nil, replyTo: nil, opID: nil,
+            createdAt: "2026-12-27T08:00:07Z"
+        )
+        let details = message.dispatchDisplayDetails
+        XCTAssertEqual(details?.providerKind, "codex")
+        XCTAssertEqual(details?.permissionTier, "elevated_once")
+        XCTAssertEqual(details?.prompt, "检查仓库")
+        XCTAssertEqual(details?.nativeSessionID, "session-alpha")
+        XCTAssertNil(reportDoneMessage(outcome: "ok").dispatchDisplayDetails)
     }
 }

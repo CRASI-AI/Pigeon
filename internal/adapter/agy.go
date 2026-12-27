@@ -48,7 +48,7 @@ func (r *AgyRunner) Arguments(spec DispatchSpec) ([]string, error) {
 	if strings.TrimSpace(spec.PrimaryPath) == "" {
 		return nil, errors.New("primary workspace path is required")
 	}
-	args := []string{"--print", "--output-format", "stream-json", "--no-server"}
+	args := []string{"--output-format", "stream-json", "--no-server"}
 	switch permission {
 	case PermissionReadOnly:
 		args = append(args, "--mode", "plan", "--sandbox")
@@ -57,7 +57,9 @@ func (r *AgyRunner) Arguments(spec DispatchSpec) ([]string, error) {
 	case PermissionElevatedOnce:
 		args = append(args, "--mode", "auto")
 	}
-	if hint := strings.TrimSpace(spec.ProviderHints["agy"]); hint != "" {
+	if spec.NativeSessionID != "" {
+		args = append(args, "--conversation", spec.NativeSessionID)
+	} else if hint := strings.TrimSpace(spec.ProviderHints["agy"]); hint != "" {
 		args = append(args, "--project", hint)
 	}
 	for _, extra := range spec.ExtraPaths {
@@ -65,10 +67,10 @@ func (r *AgyRunner) Arguments(spec DispatchSpec) ([]string, error) {
 			args = append(args, "--add-dir", extra)
 		}
 	}
-	if spec.NativeSessionID != "" {
-		args = append(args, "--conversation", spec.NativeSessionID)
-	}
-	args = append(args, prompt)
+	// --print takes a string value. Attaching it with "=" keeps prompts that
+	// begin with "-" from being parsed as flags and prevents a bare --print
+	// from swallowing an option that follows it.
+	args = append(args, "--print="+prompt)
 	return args, nil
 }
 

@@ -489,6 +489,246 @@ func TestWorkspaceBindingCommandsAreOptimisticValidatedAndSnapshotVisible(t *tes
 	}
 }
 
+func TestBindSessionIsNeutralIdempotentAndOptimistic(t *testing.T) {
+	e := newTestEnv(t, nil, nil)
+	ctx := context.Background()
+	dev, _ := pairTestDevice(t, e, "mac", "macos")
+	jobs := make(chan protocol.DispatchJob, 4)
+	e.h.SetDispatchHook(func(job protocol.DispatchJob) { jobs <- job })
+	messagesBefore := len(e.messages())
+
+	snap, err := e.h.Snapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Missions) != 1 {
+		t.Fatalf("missions = %+v", snap.Missions)
+	}
+	missionRev := snap.Missions[0].Rev
+	nativeRef := "session-reviewer-abcdef"
+	bind := protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "cmd_bind_session_1", Action: protocol.CommandBindSession,
+		ExpectedRev: missionRev, MissionID: e.mission.ID, Slot: "reviewer", NativeRef: nativeRef,
+	}
+	resp, err := e.h.HandleDeviceCommand(ctx, dev.ID, bind)
+	if err != nil {
+		t.Fatalf("bind_session: %v", err)
+	}
+	var mounted protocol.SessionSnapshot
+	if err := json.Unmarshal(resp.Result, &mounted); err != nil {
+		t.Fatalf("decode bind result %s: %v", resp.Result, err)
+	}
+	if mounted.MissionID != e.mission.ID || mounted.Slot != "reviewer" ||
+		mounted.NativeRef != nativeRef || !mounted.Active || mounted.State != "idle" ||
+		mounted.Generation != 1 || mounted.Rev != 1 || mounted.RunID != "" ||
+		mounted.ActiveTurnID != "" || resp.EventSeq == 0 || resp.Replay {
+		t.Fatalf("mounted session = %+v resp=%+v", mounted, resp)
+	}
+
+	// The receipt and snapshot expose only the safe native reference; the
+	// old active executor session from AttachObserve stays untouched.
+	snap, err = e.h.Snapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap.Missions[0].Rev != missionRev+1 {
+		t.Fatalf("mission rev after bind = %d, want %d", snap.Missions[0].Rev, missionRev+1)
+	}
+	activeReviewer := 0
+	sawExecutor := false
+	for _, session := range snap.Sessions {
+		if session.Slot == "reviewer" && session.Active {
+			activeReviewer++
+			if session.NativeRef != nativeRef || session.ID != mounted.ID ||
+				session.State != "idle" {
+				t.Fatalf("snapshot reviewer session = %+v", session)
+			}
+		}
+		if session.Slot == "executor" && session.Active {
+			sawExecutor = true
+		}
+	}
+	if activeReviewer != 1 || !sawExecutor {
+		t.Fatalf("snapshot active sessions = %+v", snap.Sessions)
+	}
+
+	var stored []store.Session
+	var attached []store.Event
+	if err := e.st.Read(ctx, func(q *store.Queries) error {
+		var readErr error
+		stored, readErr = q.ListSessionsByMission(ctx, e.mission.ID)
+		if readErr != nil {
+			return readErr
+		}
+		events, readErr := q.ListEvents(ctx, 0, 200)
+		if readErr != nil {
+			return readErr
+		}
+		for _, ev := range events {
+			if ev.Kind == "session.attached" && ev.EntityRef == mounted.ID {
+				attached = append(attached, ev)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(stored) != 2 {
+		t.Fatalf("stored sessions = %+v, want executor + reviewer", stored)
+	}
+	if len(attached) != 1 {
+		t.Fatalf("session.attached events for mounted session = %+v", attached)
+	}
+	var projected protocol.SessionSnapshot
+	if err := json.Unmarshal([]byte(attached[0].ProjectionJSON), &projected); err != nil {
+		t.Fatalf("decode session.attached projection: %v", err)
+	}
+	if projected.ID != mounted.ID || projected.NativeRef != nativeRef || projected.State != "idle" {
+		t.Fatalf("session.attached projection = %+v", projected)
+	}
+
+	// Same device principal + msg_id replays the stored receipt without a
+	// second session, event or mission revision bump.
+	replay, err := e.h.HandleDeviceCommand(ctx, dev.ID, bind)
+	if err != nil || !replay.Replay || replay.EventSeq != resp.EventSeq ||
+		string(replay.Result) != string(resp.Result) {
+		t.Fatalf("bind replay = %+v err=%v", replay, err)
+	}
+	afterReplay, err := e.h.Snapshot(ctx)
+	if err != nil || afterReplay.Missions[0].Rev != missionRev+1 {
+		t.Fatalf("snapshot after replay = %+v err=%v", afterReplay.Missions, err)
+	}
+	if err := e.st.Read(ctx, func(q *store.Queries) error {
+		sessions, readErr := q.ListSessionsByMission(ctx, e.mission.ID)
+		if readErr != nil {
+			return readErr
+		}
+		if len(sessions) != 2 {
+			t.Fatalf("sessions after replay = %+v", sessions)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	stale := bind
+	stale.MsgID = "cmd_bind_session_stale"
+	if _, err := e.h.HandleDeviceCommand(ctx, dev.ID, stale); err == nil {
+		t.Fatal("stale bind_session was accepted")
+	} else {
+		requireProtocolCode(t, err, protocol.CodeStaleRev)
+	}
+
+	// Rebinding the slot retires the previous active session and reactivates
+	// or creates the row for the new safe reference.
+	secondRef := "session-reviewer-222222"
+	rebind := protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "cmd_bind_session_2", Action: protocol.CommandBindSession,
+		ExpectedRev: missionRev + 1, MissionID: e.mission.ID, Slot: "reviewer",
+		NativeRef: secondRef,
+	}
+	rebindResp, err := e.h.HandleDeviceCommand(ctx, dev.ID, rebind)
+	if err != nil {
+		t.Fatalf("rebind_session: %v", err)
+	}
+	var rebound protocol.SessionSnapshot
+	if err := json.Unmarshal(rebindResp.Result, &rebound); err != nil {
+		t.Fatal(err)
+	}
+	if rebound.NativeRef != secondRef || rebound.ID == mounted.ID || rebound.Generation != 2 {
+		t.Fatalf("rebound session = %+v", rebound)
+	}
+	snap, err = e.h.Snapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeReviewer = 0
+	for _, session := range snap.Sessions {
+		if session.Slot == "reviewer" && session.Active {
+			activeReviewer++
+			if session.NativeRef != secondRef || session.ID != rebound.ID {
+				t.Fatalf("active reviewer after rebind = %+v", session)
+			}
+		}
+	}
+	if activeReviewer != 1 {
+		t.Fatalf("active reviewer count after rebind = %d", activeReviewer)
+	}
+	if err := e.st.Read(ctx, func(q *store.Queries) error {
+		sessions, readErr := q.ListSessionsByMission(ctx, e.mission.ID)
+		if readErr != nil {
+			return readErr
+		}
+		reviewerCount, inactiveCount := 0, 0
+		for _, session := range sessions {
+			if session.Slot != "reviewer" {
+				continue
+			}
+			reviewerCount++
+			if !session.Active {
+				inactiveCount++
+			}
+		}
+		if reviewerCount != 2 || inactiveCount != 1 {
+			t.Fatalf("stored reviewer sessions = %+v", sessions)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	invalidCommands := []protocol.DeviceCommand{
+		{V: protocol.Version, MsgID: "cmd_bind_bad_empty", Action: protocol.CommandBindSession,
+			ExpectedRev: missionRev + 2, MissionID: e.mission.ID, Slot: "reviewer", NativeRef: ""},
+		{V: protocol.Version, MsgID: "cmd_bind_bad_slash", Action: protocol.CommandBindSession,
+			ExpectedRev: missionRev + 2, MissionID: e.mission.ID, Slot: "reviewer", NativeRef: "dir/session"},
+		{V: protocol.Version, MsgID: "cmd_bind_bad_backslash", Action: protocol.CommandBindSession,
+			ExpectedRev: missionRev + 2, MissionID: e.mission.ID, Slot: "reviewer", NativeRef: `dir\session`},
+		{V: protocol.Version, MsgID: "cmd_bind_bad_slot", Action: protocol.CommandBindSession,
+			ExpectedRev: missionRev + 2, MissionID: e.mission.ID, Slot: "Bad Slot", NativeRef: "session-ok"},
+		{V: protocol.Version, MsgID: "cmd_bind_bad_mission", Action: protocol.CommandBindSession,
+			ExpectedRev: 0, MissionID: "mis_missing", Slot: "reviewer", NativeRef: "session-ok"},
+	}
+	for _, cmd := range invalidCommands {
+		_, err := e.h.HandleDeviceCommand(ctx, dev.ID, cmd)
+		if err == nil {
+			t.Fatalf("invalid bind_session was accepted: %+v", cmd)
+		}
+		if cmd.MissionID == "mis_missing" {
+			requireProtocolCode(t, err, protocol.CodeNotFound)
+		} else {
+			requireProtocolCode(t, err, protocol.CodeInvalidArgument)
+		}
+	}
+
+	// A pure mount never triggers the execution manager and never appends a
+	// dispatch message or run.
+	select {
+	case job := <-jobs:
+		t.Fatalf("bind_session triggered dispatch hook: %+v", job)
+	case <-time.After(150 * time.Millisecond):
+	}
+	if got := len(e.messages()); got != messagesBefore {
+		t.Fatalf("bind_session appended messages: got %d want %d", got, messagesBefore)
+	}
+
+	if _, err := e.h.HandleDeviceCommand(ctx, dev.ID, protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "cmd_bind_archive", Action: protocol.CommandArchiveMission,
+		ExpectedRev: missionRev + 2, MissionID: e.mission.ID,
+	}); err != nil {
+		t.Fatalf("archive mission: %v", err)
+	}
+	if _, err := e.h.HandleDeviceCommand(ctx, dev.ID, protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "cmd_bind_archived", Action: protocol.CommandBindSession,
+		ExpectedRev: missionRev + 3, MissionID: e.mission.ID, Slot: "reviewer",
+		NativeRef: "session-after-archive",
+	}); err == nil {
+		t.Fatal("bind_session on archived mission was accepted")
+	} else {
+		requireProtocolCode(t, err, protocol.CodeDenied)
+	}
+}
+
 func TestDispatchHooksAndElevatedOnceGateApprovalConsumesExactlyOnce(t *testing.T) {
 	e := newTestEnv(t, nil, nil)
 	ctx := context.Background()

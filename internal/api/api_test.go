@@ -1822,6 +1822,132 @@ func TestMissionTelemetryIsScopedToActiveSessionsAndNeverFallsBack(t *testing.T)
 	}
 }
 
+func TestBindSessionSnapshotAndMissionTelemetryLinkage(t *testing.T) {
+	ctx := context.Background()
+	nativeRef := "session-1234567890abcdef"
+	percent := 85.0
+	provider := missionTelemetryAPIProvider{snapshots: map[string]protocol.SessionTelemetry{
+		nativeRef: {
+			Provider: "codex", Status: protocol.TelemetryStatusOK,
+			InputTokens: 4242, OutputTokens: 100, TotalTokens: 4342,
+			ContextUsedTokens: 85, ContextWindow: 100, ContextUsedPercent: &percent,
+			CompactionCount: 2, Source: "fixture-bind-session",
+		},
+	}}
+	agg := telemetry.NewAggregator([]telemetry.Entry{
+		{Slot: "executor", ProviderName: "codex", Provider: provider},
+	}, telemetry.AggregatorOptions{Timeout: time.Second, TTL: time.Minute, RefreshEvery: time.Hour})
+	e := newAPIEnv(t, func(o *Options) { o.Telemetry = agg })
+	if err := e.hub.EnsureDefaultRoles(ctx, []protocol.RoleProfile{
+		{Slot: "reviewer", DisplayName: "评审", ColorToken: "purple", ProviderKind: "codex", SortOrder: 1, Enabled: true},
+	}); err != nil {
+		t.Fatalf("seed roles: %v", err)
+	}
+	snap, err := e.hub.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	var missionRev int64
+	for _, mission := range snap.Missions {
+		if mission.ID == e.mission.ID {
+			missionRev = mission.Rev
+		}
+	}
+	if missionRev == 0 {
+		t.Fatalf("mission missing from snapshot: %+v", snap.Missions)
+	}
+	bind := protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "cmd_api_bind_session", Action: protocol.CommandBindSession,
+		ExpectedRev: missionRev, MissionID: e.mission.ID, Slot: "reviewer", NativeRef: nativeRef,
+	}
+	status, body := e.do("POST", "/v0/commands", e.macToken, bind)
+	if status != http.StatusOK {
+		t.Fatalf("bind_session status=%d body=%s", status, body)
+	}
+	var resp protocol.CommandResponse
+	if err := json.Unmarshal(body, &resp); err != nil {
+		t.Fatalf("decode bind response: %v", err)
+	}
+	if resp.Status != protocol.StatusOK || resp.Replay {
+		t.Fatalf("bind response envelope = %+v", resp)
+	}
+	var mounted protocol.SessionSnapshot
+	if err := json.Unmarshal(resp.Result, &mounted); err != nil {
+		t.Fatalf("decode mounted session: %v", err)
+	}
+	if mounted.MissionID != e.mission.ID || mounted.Slot != "reviewer" ||
+		mounted.NativeRef != nativeRef || !mounted.Active || mounted.State != "idle" {
+		t.Fatalf("mounted session = %+v", mounted)
+	}
+	status, body = e.do("POST", "/v0/commands", e.macToken, bind)
+	if status != http.StatusOK {
+		t.Fatalf("bind replay status=%d body=%s", status, body)
+	}
+	var replay protocol.CommandResponse
+	if err := json.Unmarshal(body, &replay); err != nil {
+		t.Fatal(err)
+	}
+	if !replay.Replay || replay.EventSeq != resp.EventSeq || string(replay.Result) != string(resp.Result) {
+		t.Fatalf("bind replay = %+v", replay)
+	}
+
+	status, body = e.do("GET", "/v0/snapshot", e.macToken, nil)
+	if status != http.StatusOK {
+		t.Fatalf("snapshot status=%d body=%s", status, body)
+	}
+	var after protocol.Snapshot
+	if err := json.Unmarshal(body, &after); err != nil {
+		t.Fatal(err)
+	}
+	foundMissionRev := int64(0)
+	for _, mission := range after.Missions {
+		if mission.ID == e.mission.ID {
+			foundMissionRev = mission.Rev
+		}
+	}
+	if foundMissionRev != missionRev+1 {
+		t.Fatalf("mission rev after bind = %d, want %d", foundMissionRev, missionRev+1)
+	}
+	foundSnapshotSession := false
+	for _, session := range after.Sessions {
+		if session.ID == mounted.ID && session.Slot == "reviewer" && session.Active {
+			foundSnapshotSession = true
+			if session.NativeRef != nativeRef || session.State != "idle" {
+				t.Fatalf("snapshot session = %+v", session)
+			}
+		}
+	}
+	if !foundSnapshotSession {
+		t.Fatalf("mounted session missing from snapshot: %+v", after.Sessions)
+	}
+
+	status, body = e.do("GET", "/v0/missions/"+e.mission.ID+"/telemetry", e.macToken, nil)
+	if status != http.StatusOK {
+		t.Fatalf("mission telemetry status=%d body=%s", status, body)
+	}
+	var list protocol.MissionTelemetryList
+	if err := json.Unmarshal(body, &list); err != nil {
+		t.Fatal(err)
+	}
+	var reviewer *protocol.SessionTelemetry
+	for i := range list.Telemetry {
+		if list.Telemetry[i].Slot == "reviewer" {
+			reviewer = &list.Telemetry[i]
+		}
+	}
+	if reviewer == nil {
+		t.Fatalf("reviewer telemetry missing: %+v", list.Telemetry)
+	}
+	if reviewer.SessionID != mounted.ID || reviewer.NativeRef != "1234567890ab" ||
+		reviewer.Provider != "codex" || reviewer.Status != protocol.TelemetryStatusOK ||
+		reviewer.HealthTier != protocol.HealthTierRecommended ||
+		reviewer.InputTokens != 4242 || reviewer.CompactionCount != 2 ||
+		reviewer.ContextUsedPercent == nil || *reviewer.ContextUsedPercent != 85 ||
+		reviewer.ContextUsedTokens != 85 || reviewer.ContextWindow != 100 {
+		t.Fatalf("reviewer telemetry after bind = %+v", reviewer)
+	}
+}
+
 func apiWorkspaceDiscoveryFixture(t *testing.T) (string, *discovery.Scanner, string) {
 	t.Helper()
 	workspace := t.TempDir()

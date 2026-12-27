@@ -301,6 +301,35 @@ public struct SessionSnapshot: Codable, Equatable, Sendable, Identifiable {
     public let activeTurnID: String?
     public let rev: Int64
     public let updatedAt: String
+    public let nativeRef: String?
+
+    public init(
+        id: String,
+        missionID: String,
+        slot: String,
+        generation: Int64,
+        active: Bool,
+        actorID: String,
+        state: String,
+        runID: String?,
+        activeTurnID: String?,
+        rev: Int64,
+        updatedAt: String,
+        nativeRef: String? = nil
+    ) {
+        self.id = id
+        self.missionID = missionID
+        self.slot = slot
+        self.generation = generation
+        self.active = active
+        self.actorID = actorID
+        self.state = state
+        self.runID = runID
+        self.activeTurnID = activeTurnID
+        self.rev = rev
+        self.updatedAt = updatedAt
+        self.nativeRef = nativeRef
+    }
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -310,6 +339,7 @@ public struct SessionSnapshot: Codable, Equatable, Sendable, Identifiable {
         case state
         case runID = "run_id"
         case activeTurnID = "active_turn_id"
+        case nativeRef = "native_ref"
         case rev
         case updatedAt = "updated_at"
     }
@@ -653,6 +683,7 @@ public enum CommandAction {
     public static let deleteRole = "delete_role"
     public static let upsertWorkspace = "upsert_workspace"
     public static let deleteWorkspace = "delete_workspace"
+    public static let bindSession = "bind_session"
 }
 
 /// Receipt result and `mission.deleted` event projection for a permanently

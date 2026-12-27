@@ -12,9 +12,17 @@ struct MissionChatView: View {
     @State private var confirmingKill = false
     @State private var confirmingArchive = false
     @State private var confirmingDelete = false
-    @State private var showingDispatchSheet = false
+    @State private var showingBindSession = false
     @State private var showingWorkspaceBinding = false
     @State private var telemetryPopoverTarget: MissionSessionTelemetryTarget?
+    @State private var selectedTarget: ComposerTarget = .noteOnly
+    @State private var composerSessionPreference: ComposerSessionPreference = .resumeBound
+    @State private var selectedPermission: WorkspacePermissionTier = .readonly
+    @State private var composerSubmitting = false
+    @State private var composerError: String?
+    @State private var engineHint: String?
+    @State private var didChooseTarget = false
+    @State private var appliedPermissionContext = ""
 
     private var mission: MissionSnapshot? {
         store.missions.first(where: { candidate in candidate.id == missionID })
@@ -98,12 +106,15 @@ struct MissionChatView: View {
                 } message: {
                     Text("将永久删除 Pigeon 中的群聊记录及独占产物副本，无法恢复。不会触碰代码仓库或原始 AI 会话文件。")
                 }
-                .sheet(isPresented: $showingDispatchSheet) {
-                    DispatchSheet(store: store, missionID: missionID)
+                .sheet(isPresented: $showingBindSession) {
+                    BindSessionSheet(store: store, missionID: missionID)
                 }
                 .sheet(isPresented: $showingWorkspaceBinding) {
                     NavigationStack {
-                        WorkspaceBindingView(store: store, focusWorkspaceKey: mission.workspaceKey)
+                        WorkspaceBindingView(
+                            store: store, focusWorkspaceKey: mission.workspaceKey,
+                            showsDismissButton: true
+                        )
                     }
                 }
                 .task(id: missionTelemetryRefreshKey) {
@@ -116,8 +127,15 @@ struct MissionChatView: View {
         .onChange(of: missionExists) { _, exists in
             if !exists { dismissIfDeleted() }
         }
+        .onChange(of: missionID) { _, _ in
+            synchronizeComposerContext(reset: true)
+        }
+        .onChange(of: composerContextKey) { _, _ in
+            synchronizeComposerContext()
+        }
         .onAppear {
             if !missionExists { dismissIfDeleted() }
+            synchronizeComposerContext()
         }
     }
 
@@ -193,6 +211,18 @@ struct MissionChatView: View {
                     }
                 }
             }
+            Button {
+                showingBindSession = true
+            } label: {
+                Label("+ 关联会话", systemImage: "link.badge.plus")
+                    .font(.caption.weight(.semibold))
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .tint(.blue)
+            .disabled(store.connectionState != .online || isArchived)
+            .accessibilityLabel("关联已有会话")
+            .help("把本地已有对话只读关联到某个角色席位，查看上下文占用与压缩次数")
             Spacer(minLength: 4)
             Button {
                 Task { await store.refreshMissionTelemetry(missionID: mission.id) }
@@ -364,46 +394,401 @@ struct MissionChatView: View {
 
     // MARK: Unified composer
 
+    private var workspaceBinding: WorkspaceBinding? {
+        guard let key = mission?.workspaceKey else { return nil }
+        return store.workspaceBinding(for: key)
+    }
+
+    private var enabledRoles: [RoleProfile] {
+        store.roles.filter { role in role.enabled }.sorted { lhs, rhs in
+            if lhs.sortOrder != rhs.sortOrder { return lhs.sortOrder < rhs.sortOrder }
+            return lhs.slot < rhs.slot
+        }
+    }
+
+    private var selectedRole: RoleProfile? {
+        guard case .role(let slot) = selectedTarget else { return nil }
+        return enabledRoles.first { role in role.slot == slot }
+    }
+
+    private var trimmedDraft: String {
+        draft.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var boundNativeRef: String? {
+        guard let slot = selectedRole?.slot else { return nil }
+        return boundNativeRef(for: slot)
+    }
+
+    private func boundNativeRef(for slot: String) -> String? {
+        guard let raw = store.sessions(for: missionID).first(where: { session in
+            session.slot == slot
+        })?.nativeRef else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private var composerContextKey: String {
+        let bindingKey: String
+        if let binding = workspaceBinding {
+            bindingKey = "\(binding.workspaceKey)#\(binding.rev)#\(binding.defaultPermission)"
+        } else {
+            bindingKey = "none"
+        }
+        let roleKey = store.roles.map { role in
+            "\(role.slot)#\(role.enabled)#\(role.providerKind ?? "")#\(role.sortOrder)#\(role.displayName)"
+        }.joined(separator: "|")
+        let sessionKey = store.sessions(for: missionID).map { session in
+            "\(session.slot)#\(session.active)#\(session.nativeRef ?? "")"
+        }.joined(separator: "|")
+        return "\(missionID)|\(bindingKey)|\(roleKey)|\(sessionKey)"
+    }
+
+    private var composerPrompt: String {
+        if isArchived { return "已归档，仅可查看历史记录" }
+        switch selectedTarget {
+        case .noteOnly:
+            return "发群内备忘（不唤醒 AI）… 输入 @大脑 可直接派发"
+        case .role:
+            guard let role = selectedRole else { return "发消息到本群…" }
+            let roleName = HumanPresentation.roleDisplayName(slot: role.slot, roles: store.roles)
+            if selectedPermission == .elevatedOnce {
+                return "发给 @\(roleName)（单次提权，发送后先出红色审批卡）…"
+            }
+            let permission = shortPermissionLabel(selectedPermission)
+            if composerSessionPreference == .resumeBound,
+               let nativeRef = boundNativeRef(for: role.slot) {
+                let shortRef = ComposerRouting.shortSessionReference(nativeRef)
+                return "发给 @\(roleName)（续接 \(shortRef) · \(permission)）…"
+            }
+            return "发给 @\(roleName)（新开会话 · \(permission)）…"
+        }
+    }
+
+    private var canSubmitComposer: Bool {
+        guard !isArchived, store.canWrite, !composerSubmitting,
+              !store.isPostingMessage, !store.isDispatchingTask,
+              !trimmedDraft.isEmpty else { return false }
+        switch selectedTarget {
+        case .noteOnly:
+            return true
+        case .role(let slot):
+            guard let role = enabledRoles.first(where: { role in role.slot == slot }),
+                  ComposerRouting.isExecutionEngineReady(role.providerKind),
+                  workspaceBinding != nil else { return false }
+            return true
+        }
+    }
+
+    private var showsUnboundWorkspaceHint: Bool {
+        guard case .role = selectedTarget else { return false }
+        return selectedRole != nil && workspaceBinding == nil
+    }
+
+    private var isComposerBusy: Bool {
+        composerSubmitting || store.isPostingMessage || store.isDispatchingTask
+    }
+
     private var composer: some View {
         VStack(alignment: .leading, spacing: 8) {
-            if let error = store.lastCommandErrorMessage, !error.isEmpty {
-                ErrorLine(text: error)
-            }
             if store.isStopped {
                 composerNotice("全局急停中 · 暂不可发送或拍板", systemImage: "hand.raised.fill", tint: .red)
             } else if store.connectionState == .offline {
                 composerNotice("离线中 · 暂不可发送或拍板", systemImage: "wifi.slash", tint: .orange)
             }
-            HStack(alignment: .bottom, spacing: 8) {
-                Button {
-                    showingDispatchSheet = true
-                } label: {
-                    Label("派发任务", systemImage: "paperplane.fill")
-                        .font(.caption.weight(.semibold))
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    targetCapsule(title: "仅备忘", target: .noteOnly)
+                    ForEach(enabledRoles) { role in
+                        targetCapsule(
+                            title: "@\(HumanPresentation.roleDisplayName(slot: role.slot, roles: store.roles))",
+                            target: .role(slot: role.slot),
+                            role: role
+                        )
+                        if selectedTarget == .role(slot: role.slot), selectedRole != nil {
+                            permissionCapsule
+                            sessionModeCapsule
+                        }
+                    }
                 }
-                .buttonStyle(.bordered)
-                .disabled(!store.canWrite || isArchived)
-                .help("选择执行角色、会话、权限档位并派发任务")
-                TextField(isArchived ? "已归档，仅可查看历史记录" : "发消息到本群…", text: $draft, axis: .vertical)
+                .padding(.vertical, 1)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if showsUnboundWorkspaceHint {
+                unboundWorkspaceHint
+            }
+            if let engineHint {
+                Label(engineHint, systemImage: "info.circle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let composerError, !composerError.isEmpty {
+                ErrorLine(text: composerError)
+            }
+            if let error = store.lastCommandErrorMessage, !error.isEmpty {
+                ErrorLine(text: error)
+            }
+            HStack(alignment: .bottom, spacing: 8) {
+                TextField("", text: $draft, prompt: Text(composerPrompt), axis: .vertical)
                     .textFieldStyle(.roundedBorder)
                     .lineLimit(1...4)
                     .disabled(!store.canWrite || isArchived)
-                    .onSubmit { sendDraft() }
+                    .onSubmit { sendComposer() }
                 Button {
-                    sendDraft()
+                    sendComposer()
                 } label: {
-                    if store.isPostingMessage {
+                    if isComposerBusy {
                         ProgressView().controlSize(.small)
                     } else {
-                        Text("发送")
+                        Text("发送").font(.caption.weight(.semibold))
                     }
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(!store.canWrite || isArchived || store.isPostingMessage
-                          || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(!canSubmitComposer)
             }
         }
         .padding(12)
+        .onChange(of: draft) { _, _ in
+            composerError = nil
+        }
+    }
+
+    private func targetCapsule(
+        title: String,
+        target: ComposerTarget,
+        role: RoleProfile? = nil
+    ) -> some View {
+        let selected = selectedTarget == target
+        let ready: Bool
+        let tone: Color
+        if let role {
+            ready = ComposerRouting.isExecutionEngineReady(role.providerKind)
+            tone = HumanPresentation.roleTone(slot: role.slot, roles: store.roles).color
+        } else {
+            ready = true
+            tone = .accentColor
+        }
+        let foreground: Color
+        if selected {
+            foreground = ready ? tone : .secondary
+        } else if role == nil {
+            foreground = .secondary
+        } else {
+            foreground = ready ? .primary : .secondary
+        }
+        let helpText: String
+        if let role {
+            helpText = ready
+                ? "发送给 \(title)"
+                : ComposerRouting.engineNotReadyCapsuleHint
+        } else {
+            helpText = "只发群内备忘，不唤醒 AI"
+        }
+        return Button {
+            selectTarget(target, role: role)
+        } label: {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .foregroundStyle(foreground)
+                .background(
+                    tone.opacity(selected ? 0.18 : (ready ? 0.06 : 0.05)),
+                    in: Capsule()
+                )
+                .overlay(
+                    Capsule().stroke(
+                        tone.opacity(selected ? 0.68 : 0.18),
+                        lineWidth: selected ? 1.2 : 1
+                    )
+                )
+                .opacity(ready ? 1 : 0.62)
+        }
+        .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
+        .disabled(isArchived || !store.canWrite)
+        .help(helpText)
+        .accessibilityLabel(title)
+        .accessibilityValue(selected ? "已选中" : (ready ? "" : ComposerRouting.engineNotReadyCapsuleHint))
+    }
+
+    private var permissionCapsule: some View {
+        let title = shortPermissionLabel(selectedPermission)
+        let elevated = selectedPermission == .elevatedOnce
+        return Menu {
+            ForEach(WorkspacePermissionTier.allCases, id: \.self) { tier in
+                Button {
+                    selectedPermission = tier
+                    composerError = nil
+                } label: {
+                    if selectedPermission == tier {
+                        Label(tier.displayName, systemImage: "checkmark")
+                    } else {
+                        Text(tier.displayName)
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Text(title)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8, weight: .bold))
+            }
+            .font(.caption.weight(.semibold))
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .foregroundStyle(elevated ? Color.red : Color.primary)
+            .background(
+                (elevated ? Color.red : Color.secondary).opacity(elevated ? 0.12 : 0.08),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule().stroke(
+                    (elevated ? Color.red : Color.secondary).opacity(elevated ? 0.45 : 0.18),
+                    lineWidth: 1
+                )
+            )
+        }
+        .menuIndicator(.hidden)
+        .fixedSize(horizontal: true, vertical: false)
+        .disabled(isArchived || !store.canWrite)
+        .help(selectedPermission.explanation)
+        .accessibilityLabel("权限档位 \(selectedPermission.displayName)")
+    }
+
+    private var sessionModeCapsule: some View {
+        let resuming = composerSessionPreference == .resumeBound && boundNativeRef != nil
+        let title = resuming
+            ? "续接 \(ComposerRouting.shortSessionReference(boundNativeRef))"
+            : "新开会话"
+        let tint: Color = resuming ? .blue : .secondary
+        return Menu {
+            Button {
+                guard boundNativeRef != nil else { return }
+                composerSessionPreference = .resumeBound
+                composerError = nil
+            } label: {
+                if resuming {
+                    Label("续接当前已关联会话", systemImage: "checkmark")
+                } else {
+                    Text("续接当前已关联会话")
+                }
+            }
+            .disabled(boundNativeRef == nil)
+            Button {
+                composerSessionPreference = .newSession
+                composerError = nil
+            } label: {
+                if composerSessionPreference == .newSession {
+                    Label("本次新开干净会话", systemImage: "checkmark")
+                } else {
+                    Text("本次新开干净会话")
+                }
+            }
+            Divider()
+            Button {
+                composerSessionPreference = .resumeBound
+                composerError = nil
+                engineHint = nil
+                showingBindSession = true
+            } label: {
+                Label("切换 / 关联其他会话…", systemImage: "link.badge.plus")
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Text(title)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8, weight: .bold))
+            }
+            .font(.caption.weight(.semibold))
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .foregroundStyle(resuming ? Color.blue : Color.primary)
+            .background(tint.opacity(0.10), in: Capsule())
+            .overlay(Capsule().stroke(tint.opacity(0.25), lineWidth: 1))
+        }
+        .menuIndicator(.hidden)
+        .fixedSize(horizontal: true, vertical: false)
+        .disabled(isArchived || !store.canWrite)
+        .help(resuming ? "本次派发会续接当前席位已关联的原生会话" : "本次派发会新开一个干净会话")
+        .accessibilityLabel("会话模式 \(title)")
+    }
+
+    private var unboundWorkspaceHint: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "folder.badge.questionmark")
+            Text("当前群尚未绑定工作区，先绑定才能派发")
+                .font(.caption)
+                .foregroundStyle(.orange)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Button("去绑定") {
+                showingWorkspaceBinding = true
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .tint(.orange)
+            .disabled(!store.canWrite || store.isMutatingWorkspace)
+        }
+    }
+
+    private func shortPermissionLabel(_ tier: WorkspacePermissionTier) -> String {
+        switch tier {
+        case .readonly: return "只读"
+        case .workspace: return "读写"
+        case .elevatedOnce: return "单次提权"
+        }
+    }
+
+    private func selectTarget(_ target: ComposerTarget, role: RoleProfile?) {
+        if let role, !ComposerRouting.isExecutionEngineReady(role.providerKind) {
+            engineHint = ComposerRouting.engineNotReadyCapsuleHint
+            return
+        }
+        selectedTarget = target
+        didChooseTarget = true
+        engineHint = nil
+        composerError = nil
+    }
+
+    private func synchronizeComposerContext(reset: Bool = false) {
+        if reset {
+            draft = ""
+            composerError = nil
+            engineHint = nil
+            composerSubmitting = false
+            composerSessionPreference = .resumeBound
+            didChooseTarget = false
+            appliedPermissionContext = ""
+        }
+        let binding = workspaceBinding
+        let permissionContext =
+            "\(missionID)|\(binding?.workspaceKey ?? "")|\(binding?.defaultPermission ?? "")"
+        if appliedPermissionContext != permissionContext {
+            selectedPermission = WorkspacePermissionTier(
+                rawValue: binding?.defaultPermission ?? "readonly"
+            ) ?? .readonly
+            appliedPermissionContext = permissionContext
+        }
+        let fallback = ComposerRouting.defaultTarget(
+            for: missionID,
+            sessions: store.sessions(for: missionID),
+            roles: store.roles,
+            workspaceBinding: binding
+        )
+        if !didChooseTarget {
+            selectedTarget = fallback
+            return
+        }
+        guard case .role(let slot) = selectedTarget else { return }
+        guard let role = enabledRoles.first(where: { candidate in candidate.slot == slot }),
+              ComposerRouting.isExecutionEngineReady(role.providerKind) else {
+            selectedTarget = fallback
+            return
+        }
     }
 
     private func composerNotice(_ text: String, systemImage: String, tint: Color) -> some View {
@@ -420,13 +805,66 @@ struct MissionChatView: View {
             )
     }
 
-    private func sendDraft() {
+    private func sendComposer() {
         guard !isArchived else { return }
-        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
-        Task {
-            let ok = await store.postMessage(missionID: missionID, text: text)
-            if ok { draft = "" }
+        composerError = nil
+        engineHint = nil
+        let submission: ComposerSubmission
+        do {
+            submission = try ComposerRouting.resolveSubmission(
+                rawText: draft,
+                selectedTarget: selectedTarget,
+                roles: store.roles
+            )
+        } catch let error as ComposerRoutingError {
+            composerError = error.message
+            return
+        } catch {
+            composerError = error.localizedDescription
+            return
+        }
+        if submission.target != selectedTarget {
+            selectedTarget = submission.target
+            didChooseTarget = true
+        }
+        switch submission.target {
+        case .noteOnly:
+            guard store.canWrite, !composerSubmitting, !store.isPostingMessage else { return }
+            composerSubmitting = true
+            let text = submission.text
+            Task {
+                let ok = await store.postMessage(missionID: missionID, text: text)
+                composerSubmitting = false
+                if ok { draft = "" }
+            }
+        case .role(let slot):
+            guard let role = enabledRoles.first(where: { candidate in candidate.slot == slot }),
+                  ComposerRouting.isExecutionEngineReady(role.providerKind) else {
+                composerError = ComposerRouting.engineNotReadyMentionMessage
+                return
+            }
+            guard workspaceBinding != nil else {
+                composerError = "当前群的工作区尚未绑定目录，请先点「去绑定」完成项目工作区绑定"
+                return
+            }
+            guard store.canWrite, !composerSubmitting, !store.isDispatchingTask else { return }
+            let nativeSessionID: String? = composerSessionPreference == .resumeBound
+                ? boundNativeRef(for: slot)
+                : nil
+            let prompt = submission.text
+            composerSubmitting = true
+            Task {
+                let ok = await store.dispatchTask(
+                    missionID: missionID,
+                    slot: role.slot,
+                    providerKind: role.providerKind ?? "",
+                    permission: selectedPermission,
+                    prompt: prompt,
+                    nativeSessionID: nativeSessionID
+                )
+                composerSubmitting = false
+                if ok { draft = "" }
+            }
         }
     }
 }

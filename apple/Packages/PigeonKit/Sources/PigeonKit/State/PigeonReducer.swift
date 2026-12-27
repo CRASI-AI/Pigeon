@@ -317,6 +317,19 @@ public enum PigeonReducer {
         apply(deletedMissionID: result.missionID, to: &state)
     }
 
+    /// Apply the authoritative `bind_session` receipt. Snapshot sessions only
+    /// contain active generations, so the previous active generation of this
+    /// mission seat is retired locally before the mounted session is inserted.
+    public static func apply(attachedSession session: SessionSnapshot, to state: inout PigeonState) {
+        state.sessions.removeAll { existing in
+            existing.missionID == session.missionID &&
+                (existing.id == session.id || (existing.slot == session.slot && existing.active))
+        }
+        if session.active {
+            state.sessions.append(session)
+        }
+    }
+
     public static func apply(postResult result: PostMessageResult, to state: inout PigeonState) {
         if let index = state.missions.firstIndex(where: { candidate in candidate.id == result.message.missionID }) {
             let current = state.missions[index]

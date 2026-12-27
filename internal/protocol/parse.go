@@ -19,6 +19,14 @@ var (
 // ValidWorkspaceKey reports whether s is a safe workspace binding key.
 func ValidWorkspaceKey(s string) bool { return workspaceKeyRE.MatchString(s) }
 
+// ValidNativeSessionRef reports whether s can be mounted as a control-plane
+// native session reference. It must be a non-empty safe reference without path
+// separators so no filesystem path can ever leave the Hub through snapshots,
+// receipts or events.
+func ValidNativeSessionRef(s string) bool {
+	return s != "" && IsSafeRef(s, 256) && !strings.ContainsAny(s, `/\`)
+}
+
 // ValidWorkspacePermission reports whether permission is one of the two
 // persisted default tiers. elevated_once is deliberately never a default.
 func ValidWorkspacePermission(permission string) bool {

@@ -12,13 +12,16 @@ private struct WorkspaceEditorContext: Identifiable {
 struct WorkspaceBindingView: View {
     @ObservedObject var store: PigeonStore
     let focusWorkspaceKey: String?
+    let showsDismissButton: Bool
+    @Environment(\.dismiss) private var dismiss
 
     @State private var editorContext: WorkspaceEditorContext?
     @State private var deleteTarget: WorkspaceBinding?
 
-    init(store: PigeonStore, focusWorkspaceKey: String? = nil) {
+    init(store: PigeonStore, focusWorkspaceKey: String? = nil, showsDismissButton: Bool = false) {
         self.store = store
         self.focusWorkspaceKey = focusWorkspaceKey
+        self.showsDismissButton = showsDismissButton
     }
 
     var body: some View {
@@ -48,6 +51,11 @@ struct WorkspaceBindingView: View {
         }
         .navigationTitle("项目工作区绑定")
         .toolbar {
+            if showsDismissButton {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
             ToolbarItem(placement: .primaryAction) {
                 Button {
                     editorContext = WorkspaceEditorContext(existing: nil, initialWorkspaceKey: focusWorkspaceKey)
@@ -81,6 +89,12 @@ struct WorkspaceBindingView: View {
             Text("只删除 Pigeon 中的目录绑定，不会触碰项目文件或原始 AI 会话。")
         }
         .onAppear(perform: openFocusedBindingIfNeeded)
+        #if os(macOS)
+        .frame(
+            minWidth: showsDismissButton ? 580 : nil,
+            minHeight: showsDismissButton ? 480 : nil
+        )
+        #endif
     }
 
     private var header: some View {
@@ -263,12 +277,15 @@ private struct WorkspaceEditorSheet: View {
                     .lineLimit(2...5)
                     .autocorrectionDisabled()
                 }
-                Section("项目锚点") {
+                Section("高级（可选，通常留空）") {
                     TextField(
                         "Antigravity 项目名", text: $antigravityProject,
-                        prompt: Text("可选，按项目名匹配已有会话")
+                        prompt: Text("仅在明确知道原生 Project ID 时填写")
                     )
                     .autocorrectionDisabled()
+                    Text("通常只需填写主目录路径，系统会自动匹配四家会话；仅当明确知道原生 Project ID 时再填写。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
                 Section("默认权限档位") {
                     Picker("默认权限", selection: $defaultPermission) {

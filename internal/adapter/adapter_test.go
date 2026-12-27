@@ -139,9 +139,9 @@ func TestAgyArgumentsMapPermissionTierAndOptionalFlags(t *testing.T) {
 		want       []string
 		absent     []string
 	}{
-		{PermissionReadOnly, []string{"--mode plan", "--sandbox", "--project project-alpha", "--add-dir " + extra, "--conversation conv-42"}, nil},
-		{PermissionWorkspace, []string{"--mode accept-edits", "--sandbox"}, nil},
-		{PermissionElevatedOnce, []string{"--mode auto"}, []string{"--sandbox", "--dangerously-skip-permissions"}},
+		{PermissionReadOnly, []string{"--mode plan", "--sandbox", "--conversation conv-42", "--add-dir " + extra}, []string{"--project"}},
+		{PermissionWorkspace, []string{"--mode accept-edits", "--sandbox"}, []string{"--project"}},
+		{PermissionElevatedOnce, []string{"--mode auto"}, []string{"--sandbox", "--dangerously-skip-permissions", "--project"}},
 	}
 	for _, tc := range cases {
 		spec := base
@@ -151,8 +151,14 @@ func TestAgyArgumentsMapPermissionTierAndOptionalFlags(t *testing.T) {
 			t.Fatal(err)
 		}
 		joined := strings.Join(args, " ")
-		if !strings.HasPrefix(joined, "--print --output-format stream-json --no-server") {
+		if !strings.HasPrefix(joined, "--output-format stream-json --no-server") {
 			t.Fatalf("agy base args = %v", args)
+		}
+		outputFormat := indexOfArg(args, "--output-format")
+		streamJSON := indexOfArg(args, "stream-json")
+		printArg := indexOfArg(args, "--print=inspect")
+		if outputFormat < 0 || streamJSON != outputFormat+1 || printArg < 0 || outputFormat >= printArg {
+			t.Fatalf("%s: --output-format stream-json must precede --print=<prompt>: %v", tc.permission, args)
 		}
 		for _, needle := range tc.want {
 			if !strings.Contains(joined, needle) {
@@ -164,10 +170,76 @@ func TestAgyArgumentsMapPermissionTierAndOptionalFlags(t *testing.T) {
 				t.Fatalf("%s: agy args unexpectedly include %q: %v", tc.permission, needle, args)
 			}
 		}
-		if args[len(args)-1] != "inspect" {
-			t.Fatalf("%s: prompt is not last: %v", tc.permission, args)
+		if args[len(args)-1] != "--print=inspect" {
+			t.Fatalf("%s: --print=<prompt> is not last: %v", tc.permission, args)
+		}
+		for _, arg := range args {
+			if arg == "--print" {
+				t.Fatalf("%s: agy args contain bare --print: %v", tc.permission, args)
+			}
 		}
 	}
+}
+
+func TestAgyArgumentsKeepConversationExclusiveOfProjectAndAttachFlagLikePrompts(t *testing.T) {
+	runner := NewAgyRunner("agy")
+	base := DispatchSpec{
+		PrimaryPath:     t.TempDir(),
+		Permission:      PermissionReadOnly,
+		ProviderHints:   map[string]string{"agy": "project-alpha"},
+		NativeSessionID: "conv-42",
+		Prompt:          "-inspect the repository",
+	}
+
+	resume, err := runner.Arguments(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(resume, " ")
+	if !strings.Contains(joined, "--conversation conv-42") {
+		t.Fatalf("resume agy args missing conversation: %v", resume)
+	}
+	if strings.Contains(joined, "--project") {
+		t.Fatalf("resume agy args unexpectedly include --project: %v", resume)
+	}
+	if indexOfArg(resume, "--conversation") < 0 ||
+		indexOfArg(resume, "--conversation") >= indexOfArg(resume, "--print=-inspect the repository") {
+		t.Fatalf("resume conversation must precede --print=<prompt>: %v", resume)
+	}
+	if resume[len(resume)-1] != "--print=-inspect the repository" {
+		t.Fatalf("flag-like prompt must stay attached to --print: %v", resume)
+	}
+	for _, arg := range resume {
+		if arg == "--print" {
+			t.Fatalf("resume agy args contain bare --print: %v", resume)
+		}
+	}
+
+	fresh := base
+	fresh.NativeSessionID = ""
+	args, err := runner.Arguments(fresh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined = strings.Join(args, " ")
+	if !strings.Contains(joined, "--project project-alpha") {
+		t.Fatalf("new agy session must pass the project hint: %v", args)
+	}
+	if strings.Contains(joined, "--conversation") {
+		t.Fatalf("new agy session unexpectedly passes --conversation: %v", args)
+	}
+	if args[len(args)-1] != "--print=-inspect the repository" {
+		t.Fatalf("new agy session must end with attached --print=<prompt>: %v", args)
+	}
+}
+
+func indexOfArg(args []string, target string) int {
+	for index, arg := range args {
+		if arg == target {
+			return index
+		}
+	}
+	return -1
 }
 
 func TestChildEnvironmentPinsNoProxyAndScopesAgyProxy(t *testing.T) {
@@ -238,9 +310,23 @@ func TestAgyFakeCLIStreamsConversationAndReceivesScopedProxy(t *testing.T) {
 		t.Fatal(err)
 	}
 	script := writeExecutable(t, base, "fake-agy", `#!/bin/sh
+seen_print=0
+for arg in "$@"; do
+  if [ "$arg" = "--print" ]; then
+    echo "bare --print is not accepted" >&2
+    exit 64
+  fi
+  case "$arg" in
+    --print=*) seen_print=1 ;;
+  esac
+done
+if [ "$seen_print" -ne 1 ]; then
+  echo "missing attached --print=<prompt>" >&2
+  exit 65
+fi
 printf '%s\n' "$HTTP_PROXY" > proxy.txt
 printf '%s\n' "$NO_PROXY" > noproxy.txt
-printf '%s\n' "$*" > args.txt
+printf '%s\n' "$@" > args.txt
 printf '%s\n' '{"type":"conversation.started","conversation_id":"conv_fake_9"}'
 printf '%s\n' '{"type":"assistant","text":"scanning"}'
 printf '%s\n' '{"type":"result","conversation_id":"conv_fake_9","result":"all done"}'
@@ -267,9 +353,13 @@ printf '%s\n' '{"type":"result","conversation_id":"conv_fake_9","result":"all do
 	if got := strings.TrimSpace(readTestFile(t, filepath.Join(workspace, "noproxy.txt"))); got != noProxyValue {
 		t.Fatalf("agy child NO_PROXY = %q", got)
 	}
-	args := strings.TrimSpace(readTestFile(t, filepath.Join(workspace, "args.txt")))
-	if !strings.Contains(args, "--mode plan --sandbox") || !strings.Contains(args, "inspect") {
-		t.Fatalf("agy child args = %q", args)
+	args := strings.Fields(readTestFile(t, filepath.Join(workspace, "args.txt")))
+	wantArgs := []string{
+		"--output-format", "stream-json", "--no-server",
+		"--mode", "plan", "--sandbox", "--print=inspect",
+	}
+	if strings.Join(args, "\x00") != strings.Join(wantArgs, "\x00") {
+		t.Fatalf("agy child args = %q, want %q", args, wantArgs)
 	}
 }
 

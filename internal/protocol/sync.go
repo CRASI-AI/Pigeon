@@ -62,6 +62,7 @@ type SessionSnapshot struct {
 	State        string `json:"state"`
 	RunID        string `json:"run_id,omitempty"`
 	ActiveTurnID string `json:"active_turn_id,omitempty"`
+	NativeRef    string `json:"native_ref,omitempty"`
 	Rev          int64  `json:"rev"`
 	UpdatedAt    string `json:"updated_at"`
 }
@@ -240,6 +241,7 @@ const (
 	CommandDeleteRole      = "delete_role"
 	CommandUpsertWorkspace = "upsert_workspace"
 	CommandDeleteWorkspace = "delete_workspace"
+	CommandBindSession     = "bind_session"
 )
 
 var CommandActions = []string{
@@ -247,6 +249,7 @@ var CommandActions = []string{
 	CommandArchiveMission, CommandDeleteMission,
 	CommandUpsertRole, CommandDeleteRole,
 	CommandUpsertWorkspace, CommandDeleteWorkspace,
+	CommandBindSession,
 }
 
 func ValidCommandAction(action string) bool {

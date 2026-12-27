@@ -196,6 +196,9 @@ public enum MessagePresentation {
             }
         case PigeonMessageKind.reportDone:
             if let body = message.reportDoneBody {
+                if body.outcome.hasPrefix("执行失败") {
+                    return body.outcome
+                }
                 return "已完成：\(body.outcome)"
             }
         case PigeonMessageKind.commandDispatch:

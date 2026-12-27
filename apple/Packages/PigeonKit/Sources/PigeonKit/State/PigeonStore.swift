@@ -70,6 +70,7 @@ public final class PigeonStore: ObservableObject {
     @Published public private(set) var isMutatingRole = false
     @Published public private(set) var isMutatingWorkspace = false
     @Published public private(set) var isDispatchingTask = false
+    @Published public private(set) var isBindingSession = false
     @Published public private(set) var notificationPermission: NotificationPermissionState = .notDetermined
     @Published public private(set) var pendingNavigationMissionID: String?
 
@@ -1090,6 +1091,51 @@ public final class PigeonStore: ObservableObject {
         do {
             _ = try await http.command(command)
             lastSyncedAt = Date()
+            return true
+        } catch {
+            return handleCommandError(error, missionID: missionID)
+        }
+    }
+
+    /// Mount a discovered native session onto one mission seat without
+    /// dispatching anything. The receipt is authoritative for the new active
+    /// session snapshot; per-mission telemetry is refetched immediately so
+    /// the seat capsule can show context usage and compaction count.
+    @discardableResult
+    public func bindSession(missionID: String, slot: String, nativeRef: String) async -> Bool {
+        lastCommandErrorMessage = nil
+        let trimmedRef = nativeRef.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedSlot = slot.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedRef.isEmpty, !trimmedSlot.isEmpty else {
+            lastCommandErrorMessage = "请选择一个角色席位和要关联的已有会话"
+            return false
+        }
+        do { try requireWritable() } catch { lastCommandErrorMessage = Self.message(for: error); return false }
+        guard let mission = state.missions.first(where: { candidate in candidate.id == missionID }) else {
+            lastCommandErrorMessage = "群不存在或快照尚未加载"
+            return false
+        }
+        guard mission.state != "archived" else {
+            lastCommandErrorMessage = "已归档的群不能关联会话"
+            return false
+        }
+        guard !isBindingSession else { return false }
+        isBindingSession = true
+        defer { isBindingSession = false }
+        let command = DeviceCommand(
+            msgID: newMessageID("cmd"), action: CommandAction.bindSession,
+            expectedRev: mission.rev, missionID: missionID,
+            slot: trimmedSlot, nativeRef: trimmedRef
+        )
+        do {
+            let response = try await http.command(command)
+            guard let session = response.result?.decoded(SessionSnapshot.self) else {
+                lastCommandErrorMessage = "bind_session 回执无法解析"
+                return false
+            }
+            PigeonReducer.apply(attachedSession: session, to: &state)
+            lastSyncedAt = Date()
+            await refreshMissionTelemetry(missionID: missionID)
             return true
         } catch {
             return handleCommandError(error, missionID: missionID)
