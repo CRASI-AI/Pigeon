@@ -103,6 +103,9 @@ func (r *CodexRunner) Run(ctx context.Context, spec DispatchSpec, sink EventSink
 	sessionID := ""
 	agentText := ""
 	failureMessage := ""
+	transientErr := ""
+	terminalFailure := false
+	turnCompleted := false
 	scanner := bufio.NewScanner(proc.stdout)
 	scanner.Buffer(make([]byte, 64*1024), maxJSONLineBytes)
 	for scanner.Scan() {
@@ -124,6 +127,9 @@ func (r *CodexRunner) Run(ctx context.Context, spec DispatchSpec, sink EventSink
 		if eventType == "" {
 			eventType = payloadType
 		}
+		if eventType == "turn.completed" || payloadType == "turn.completed" {
+			turnCompleted = true
+		}
 		if msg := objectMap(object, "msg"); msg != nil {
 			msgType := strings.ToLower(objectString(msg, "type"))
 			if msgType == "agent_message" {
@@ -134,7 +140,16 @@ func (r *CodexRunner) Run(ctx context.Context, spec DispatchSpec, sink EventSink
 			}
 		}
 		if isFailureEvent(eventType) || isFailureEvent(payloadType) {
-			if message := codexFailureMessage(object, payload); message != "" {
+			message := codexFailureMessage(object, payload)
+			if eventType == "error" && strings.Contains(strings.ToLower(message), "reconnecting") {
+				// Codex retries transient stream disconnects in place. Keep the
+				// warning for diagnostics but do not treat it as a terminal
+				// failure that overrides later completed output.
+				transientErr = message
+				continue
+			}
+			terminalFailure = true
+			if message != "" {
 				failureMessage = message
 			}
 			continue
@@ -191,12 +206,24 @@ func (r *CodexRunner) Run(ctx context.Context, spec DispatchSpec, sink EventSink
 		sink.OnFailed("RUN_FAILED", failureMessage)
 		return outcome, errors.New(failureMessage)
 	}
+	if terminalFailure {
+		message := transientErr
+		if message == "" {
+			message = "Codex 执行失败"
+		}
+		sink.OnFailed("RUN_FAILED", message)
+		return outcome, errors.New(message)
+	}
 	if waitErr != nil {
 		message := childFailure(waitErr, proc.stderrSummary())
 		sink.OnFailed("PROCESS_FAILED", message)
 		return outcome, waitErr
 	}
 	if strings.TrimSpace(agentText) == "" {
+		if transientErr != "" && !turnCompleted {
+			sink.OnFailed("RUN_FAILED", transientErr)
+			return outcome, errors.New(transientErr)
+		}
 		agentText = "执行完成（未返回文本答复）"
 		outcome.Summary = agentText
 	}

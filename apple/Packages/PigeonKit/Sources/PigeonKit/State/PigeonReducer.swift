@@ -229,7 +229,7 @@ public enum PigeonReducer {
             if !missionID.isEmpty {
                 apply(deletedMissionID: missionID, to: &state)
             }
-        case "session.attached", "run.created", "dispatch.recorded":
+        case "session.attached", "session.updated", "run.created", "dispatch.recorded":
             effects.snapshotRefresh = true
         case "role.upserted":
             if let role = event.projection?.decoded(RoleProfile.self) {

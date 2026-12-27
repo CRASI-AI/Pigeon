@@ -24,6 +24,17 @@ func writeExecutable(t *testing.T, dir, name, content string) string {
 	return path
 }
 
+func writeAgyConversationFixture(t *testing.T, root, id string) {
+	t.Helper()
+	dir := filepath.Join(root, "conversations")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, id+".db"), []byte("fixture"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 type recordingSink struct {
 	mu       sync.Mutex
 	refs     []string
@@ -126,6 +137,8 @@ func TestCodexArgumentsRespectVerifiedExecResumeSurface(t *testing.T) {
 
 func TestAgyArgumentsMapPermissionTierAndOptionalFlags(t *testing.T) {
 	runner := NewAgyRunner("agy")
+	runner.CLIStoreDir = t.TempDir()
+	writeAgyConversationFixture(t, runner.CLIStoreDir, "conv-42")
 	baseDir := t.TempDir()
 	primary := filepath.Join(baseDir, "work")
 	extra := filepath.Join(baseDir, "extra")
@@ -183,6 +196,8 @@ func TestAgyArgumentsMapPermissionTierAndOptionalFlags(t *testing.T) {
 
 func TestAgyArgumentsKeepConversationExclusiveOfProjectAndAttachFlagLikePrompts(t *testing.T) {
 	runner := NewAgyRunner("agy")
+	runner.CLIStoreDir = t.TempDir()
+	writeAgyConversationFixture(t, runner.CLIStoreDir, "conv-42")
 	base := DispatchSpec{
 		PrimaryPath:     t.TempDir(),
 		Permission:      PermissionReadOnly,
@@ -303,6 +318,43 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"f
 	}
 }
 
+func TestCodexRecoveredReconnectReportsDone(t *testing.T) {
+	base := t.TempDir()
+	workspace := filepath.Join(base, "workspace")
+	if err := os.MkdirAll(workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	script := writeExecutable(t, base, "fake-codex-reconnect", `#!/bin/sh
+printf '%s\n' '{"type":"thread.started","thread_id":"thr_reconnect_123"}'
+printf '%s\n' '{"type":"error","message":"Reconnecting... 1/5"}'
+printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"recovered answer"}}'
+printf '%s\n' '{"type":"turn.completed"}'
+`)
+	runner := NewCodexRunner(script)
+	sink := &recordingSink{}
+	outcome, err := runner.Run(context.Background(), DispatchSpec{
+		PrimaryPath: workspace, Permission: PermissionReadOnly, Prompt: "do the task",
+	}, sink)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if outcome.SessionID != "thr_reconnect_123" || outcome.Summary != "recovered answer" {
+		t.Fatalf("outcome = %+v", outcome)
+	}
+	_, _, done, failures := sink.counts()
+	if done != 1 || failures != 0 {
+		t.Fatalf("sink counts done=%d failures=%d", done, failures)
+	}
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	if len(sink.done) != 1 || sink.done[0] != "recovered answer" {
+		t.Fatalf("done = %v", sink.done)
+	}
+	if len(sink.failures) != 0 {
+		t.Fatalf("failures = %v", sink.failures)
+	}
+}
+
 func TestAgyFakeCLIStreamsConversationAndReceivesScopedProxy(t *testing.T) {
 	base := t.TempDir()
 	workspace := filepath.Join(base, "workspace")
@@ -360,6 +412,112 @@ printf '%s\n' '{"type":"result","conversation_id":"conv_fake_9","result":"all do
 	}
 	if strings.Join(args, "\x00") != strings.Join(wantArgs, "\x00") {
 		t.Fatalf("agy child args = %q, want %q", args, wantArgs)
+	}
+}
+
+func TestAgyRealStreamJSONParsesTextResponseAndConversationID(t *testing.T) {
+	base := t.TempDir()
+	workspace := filepath.Join(base, "workspace")
+	if err := os.MkdirAll(workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	store := filepath.Join(base, "agy-cli")
+	writeAgyConversationFixture(t, store, "conv-cli-real")
+	script := writeExecutable(t, base, "fake-agy-real-stream", `#!/bin/sh
+printf '%s\n' "$@" > args.txt
+printf '%s\n' '{"event":"init","conversation_id":"conv-cli-real","init":{"cwd":"/tmp"}}'
+printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"conv-cli-real","step_index":0,"state":"DONE","step_type":"user_input"}}'
+printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"conv-cli-real","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"只读测试"}}'
+printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"conv-cli-real","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"通过。"}}'
+printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"conv-cli-real","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"\n"}}'
+printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-cli-real","status":"SUCCESS","response":"只读测试通过。\n"}}'
+`)
+	runner := NewAgyRunner(script)
+	runner.CLIStoreDir = store
+	sink := &recordingSink{}
+	outcome, err := runner.Run(context.Background(), DispatchSpec{
+		PrimaryPath: workspace, Permission: PermissionReadOnly, Prompt: "只读测试",
+		NativeSessionID: "conv-cli-real",
+	}, sink)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if outcome.SessionID != "conv-cli-real" || outcome.Summary != "只读测试通过。" {
+		t.Fatalf("outcome = %+v", outcome)
+	}
+	refs, progress, done, failures := sink.counts()
+	if refs != 1 || progress < 3 || done != 1 || failures != 0 {
+		t.Fatalf("sink counts refs=%d progress=%d done=%d failures=%d", refs, progress, done, failures)
+	}
+	sink.mu.Lock()
+	for _, line := range sink.progress {
+		if line == agyDesktopFallbackNotice {
+			t.Fatalf("CLI session unexpectedly fell back: %v", sink.progress)
+		}
+	}
+	sink.mu.Unlock()
+	args := strings.Join(strings.Fields(readTestFile(t, filepath.Join(workspace, "args.txt"))), " ")
+	if !strings.Contains(args, "--conversation conv-cli-real") {
+		t.Fatalf("CLI conversation was not resumed: %s", args)
+	}
+}
+
+func TestAgyDesktopSessionFallsBackToFreshCLIAndReportsNewConversation(t *testing.T) {
+	base := t.TempDir()
+	workspace := filepath.Join(base, "workspace")
+	if err := os.MkdirAll(workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	store := filepath.Join(base, "agy-cli")
+	if err := os.MkdirAll(store, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	script := writeExecutable(t, base, "fake-agy-fallback", `#!/bin/sh
+printf '%s\n' "$@" > args.txt
+printf '%s\n' '{"event":"init","conversation_id":"conv-new-cli","init":{"cwd":"/tmp"}}'
+printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-new-cli","status":"SUCCESS","response":"新的 CLI 回复"}}'
+`)
+	runner := NewAgyRunner(script)
+	runner.CLIStoreDir = store
+	args, err := runner.Arguments(DispatchSpec{
+		PrimaryPath: workspace, Permission: PermissionReadOnly, Prompt: "inspect",
+		ProviderHints:   map[string]string{"agy": "project-alpha"},
+		NativeSessionID: "desktop-only-id",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(strings.Join(args, " "), "--conversation") ||
+		!strings.Contains(strings.Join(args, " "), "--project project-alpha") {
+		t.Fatalf("desktop conversation reached CLI args: %v", args)
+	}
+	sink := &recordingSink{}
+	outcome, err := runner.Run(context.Background(), DispatchSpec{
+		PrimaryPath: workspace, Permission: PermissionReadOnly, Prompt: "inspect",
+		ProviderHints:   map[string]string{"agy": "project-alpha"},
+		NativeSessionID: "desktop-only-id",
+	}, sink)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if outcome.SessionID != "conv-new-cli" || outcome.Summary != "新的 CLI 回复" {
+		t.Fatalf("outcome = %+v", outcome)
+	}
+	refs, _, done, failures := sink.counts()
+	if refs != 1 || done != 1 || failures != 0 {
+		t.Fatalf("sink counts refs=%d done=%d failures=%d", refs, done, failures)
+	}
+	sink.mu.Lock()
+	if len(sink.progress) == 0 || sink.progress[0] != agyDesktopFallbackNotice {
+		t.Fatalf("desktop fallback progress = %v", sink.progress)
+	}
+	if sink.refs[0] != "conv-new-cli" {
+		t.Fatalf("new conversation ref = %v", sink.refs)
+	}
+	sink.mu.Unlock()
+	recorded := readTestFile(t, filepath.Join(workspace, "args.txt"))
+	if strings.Contains(recorded, "desktop-only-id") || strings.Contains(recorded, "--conversation") {
+		t.Fatalf("desktop ID was forwarded to agy: %s", recorded)
 	}
 }
 

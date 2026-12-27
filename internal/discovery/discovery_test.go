@@ -129,13 +129,13 @@ func TestDiscoverMatchesFourProvidersReadOnlyAndRedactsTitles(t *testing.T) {
 	createDiscoveryDB(t, agyDB,
 		`CREATE TABLE conversation_summaries (
 		 conversation_id TEXT, title TEXT, last_modified_time TEXT,
-		 workspace_uris TEXT, project_id TEXT
+		 workspace_uris TEXT, project_id TEXT, app_data_dir TEXT, source TEXT
 		)`,
-		fmt.Sprintf(`INSERT INTO conversation_summaries VALUES ('%s','Antigravity 会话一','%s','%s','')`,
+		fmt.Sprintf(`INSERT INTO conversation_summaries VALUES ('%s','Antigravity 会话一','%s','%s','','antigravity-cli','CORTEX_TRAJECTORY_SOURCE_CLI')`,
 			agyID1, baseTime.Add(18*time.Minute).Format("2006-01-02 15:04:05+00:00"), strings.ReplaceAll(string(uris1), "'", "''")),
-		fmt.Sprintf(`INSERT INTO conversation_summaries VALUES ('%s','Antigravity 会话二','%s','%s','')`,
+		fmt.Sprintf(`INSERT INTO conversation_summaries VALUES ('%s','Antigravity 会话二','%s','%s','','antigravity','')`,
 			agyID2, baseTime.Add(11*time.Minute).Format("2006-01-02 15:04:05+00:00"), strings.ReplaceAll(string(uris2), "'", "''")),
-		fmt.Sprintf(`INSERT INTO conversation_summaries VALUES ('%s','项目锚点','%s','%s','project-agy')`,
+		fmt.Sprintf(`INSERT INTO conversation_summaries VALUES ('%s','项目锚点','%s','%s','project-agy','antigravity','')`,
 			agyID3, baseTime.Add(19*time.Minute).Format("2006-01-02 15:04:05+00:00"), strings.ReplaceAll(string(uris3), "'", "''")),
 	)
 
@@ -172,6 +172,9 @@ func TestDiscoverMatchesFourProvidersReadOnlyAndRedactsTitles(t *testing.T) {
 		if utf8.RuneCountInString(ref.Title) > maxTitleRunes {
 			t.Fatalf("title exceeds redaction limit: %q", ref.Title)
 		}
+		if ref.Provider != "agy" && (!ref.Resumable || ref.Origin != "cli") {
+			t.Fatalf("CLI provider ref is not explicitly resumable: %+v", ref)
+		}
 	}
 	if len(byProvider["codex"]) != 1 || byProvider["codex"][0].SessionID != codexID {
 		t.Fatalf("codex refs = %+v", byProvider["codex"])
@@ -188,6 +191,18 @@ func TestDiscoverMatchesFourProvidersReadOnlyAndRedactsTitles(t *testing.T) {
 	if len(byProvider["agy"]) != 3 {
 		t.Fatalf("agy refs = %+v", byProvider["agy"])
 	}
+	agyByID := map[string]protocol.WorkspaceSessionRef{}
+	for _, ref := range byProvider["agy"] {
+		agyByID[ref.SessionID] = ref
+	}
+	if ref := agyByID[agyID1]; !ref.Resumable || ref.Origin != "cli" {
+		t.Fatalf("agy CLI ref = %+v", ref)
+	}
+	for _, id := range []string{agyID2, agyID3} {
+		if ref := agyByID[id]; ref.Resumable || ref.Origin != "desktop" {
+			t.Fatalf("agy desktop ref %s = %+v", id, ref)
+		}
+	}
 	if len(list.Sessions) != 9 {
 		t.Fatalf("total sessions = %d, want 9", len(list.Sessions))
 	}
@@ -202,6 +217,63 @@ func TestDiscoverMatchesFourProvidersReadOnlyAndRedactsTitles(t *testing.T) {
 	}
 	if after := directoryNames(t, filepath.Dir(agyDB)); strings.Join(beforeAgy, ",") != strings.Join(after, ",") {
 		t.Fatalf("immutable agy read changed directory entries: %v -> %v", beforeAgy, after)
+	}
+}
+
+func TestDiscoverAgyReturnsBothOriginsNewestFirst(t *testing.T) {
+	base := t.TempDir()
+	workspace := filepath.Join(base, "workspace")
+	if err := os.MkdirAll(workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(base, "agy", "conversation_summaries.db")
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	uri, _ := json.Marshal([]string{(&url.URL{Scheme: "file", Path: workspace}).String()})
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	ids := []string{
+		"11111111-aaaa-4111-8111-111111111111",
+		"22222222-bbbb-4222-8222-222222222222",
+		"33333333-cccc-4333-8333-333333333333",
+		"44444444-dddd-4444-8444-444444444444",
+	}
+	createDiscoveryDB(t, dbPath,
+		`CREATE TABLE conversation_summaries (
+		 conversation_id TEXT, title TEXT, last_modified_time TEXT,
+		 workspace_uris TEXT, project_id TEXT, app_data_dir TEXT, source TEXT
+		)`,
+		fmt.Sprintf(`INSERT INTO conversation_summaries VALUES ('%s','桌面最新','%s','%s','','antigravity','')`,
+			ids[0], now.Add(4*time.Minute).Format("2006-01-02 15:04:05+00:00"), strings.ReplaceAll(string(uri), "'", "''")),
+		fmt.Sprintf(`INSERT INTO conversation_summaries VALUES ('%s','CLI 目录','%s','%s','','antigravity-cli','')`,
+			ids[1], now.Add(3*time.Minute).Format("2006-01-02 15:04:05+00:00"), strings.ReplaceAll(string(uri), "'", "''")),
+		fmt.Sprintf(`INSERT INTO conversation_summaries VALUES ('%s','CLI 来源','%s','%s','','antigravity','CORTEX_TRAJECTORY_SOURCE_CLI')`,
+			ids[2], now.Add(2*time.Minute).Format("2006-01-02 15:04:05+00:00"), strings.ReplaceAll(string(uri), "'", "''")),
+		fmt.Sprintf(`INSERT INTO conversation_summaries VALUES ('%s','桌面最早','%s','%s','','antigravity','')`,
+			ids[3], now.Add(1*time.Minute).Format("2006-01-02 15:04:05+00:00"), strings.ReplaceAll(string(uri), "'", "''")),
+	)
+	scanner := NewScanner(Options{
+		CodexSessionsDir: filepath.Join(base, "missing-codex"),
+		DSHSessionsDir:   filepath.Join(base, "missing-dsh"),
+		MCodeSQLitePath:  filepath.Join(base, "missing-mcode.sqlite"),
+		AgySQLitePath:    dbPath,
+	})
+	list, err := scanner.Discover(context.Background(), protocol.WorkspaceBinding{
+		WorkspaceKey: "repo:agy-origin", PrimaryPath: workspace,
+	})
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	if len(list.Sessions) != 4 {
+		t.Fatalf("agy sessions = %+v", list.Sessions)
+	}
+	wantResumable := []bool{false, true, true, false}
+	wantOrigin := []string{"desktop", "cli", "cli", "desktop"}
+	for i, ref := range list.Sessions {
+		if ref.SessionID != ids[i] || ref.Resumable != wantResumable[i] || ref.Origin != wantOrigin[i] {
+			t.Fatalf("agy session %d = %+v, want id=%s resumable=%v origin=%s",
+				i, ref, ids[i], wantResumable[i], wantOrigin[i])
+		}
 	}
 }
 

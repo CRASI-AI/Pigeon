@@ -192,12 +192,15 @@ public struct WorkspaceSessionRef: Codable, Equatable, Sendable, Identifiable {
     public let title: String
     public let updatedAt: String
     public let source: String
+    public let resumable: Bool
+    public let origin: String?
 
     public var id: String { provider + ":" + sessionID }
 
     public init(
         provider: String, sessionID: String, shortRef: String,
-        title: String, updatedAt: String, source: String
+        title: String, updatedAt: String, source: String,
+        resumable: Bool = true, origin: String? = nil
     ) {
         self.provider = provider
         self.sessionID = sessionID
@@ -205,6 +208,8 @@ public struct WorkspaceSessionRef: Codable, Equatable, Sendable, Identifiable {
         self.title = title
         self.updatedAt = updatedAt
         self.source = source
+        self.resumable = resumable
+        self.origin = origin
     }
 
     enum CodingKeys: String, CodingKey {
@@ -214,6 +219,20 @@ public struct WorkspaceSessionRef: Codable, Equatable, Sendable, Identifiable {
         case title
         case updatedAt = "updated_at"
         case source
+        case resumable
+        case origin
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        provider = try c.decodeIfPresent(String.self, forKey: .provider) ?? ""
+        sessionID = try c.decodeIfPresent(String.self, forKey: .sessionID) ?? ""
+        shortRef = try c.decodeIfPresent(String.self, forKey: .shortRef) ?? ""
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt) ?? ""
+        source = try c.decodeIfPresent(String.self, forKey: .source) ?? ""
+        resumable = try c.decodeIfPresent(Bool.self, forKey: .resumable) ?? true
+        origin = try c.decodeIfPresent(String.self, forKey: .origin)
     }
 }
 

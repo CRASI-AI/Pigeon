@@ -396,7 +396,7 @@ func (s *Scanner) discoverCodex(ctx context.Context, match workspaceMatcher) []p
 		out = append(out, protocol.WorkspaceSessionRef{
 			Provider: "codex", SessionID: sessionID, ShortRef: shortSessionRef(sessionID),
 			Title: "Codex 会话", UpdatedAt: formatTimestamp(candidate.mod),
-			Source: "codex rollout first line",
+			Source: "codex rollout first line", Resumable: true, Origin: "cli",
 		})
 	}
 	return out
@@ -541,7 +541,7 @@ func (s *Scanner) discoverDSH(ctx context.Context, match workspaceMatcher, bindi
 				ref: protocol.WorkspaceSessionRef{
 					Provider: "dsh", SessionID: sessionID, ShortRef: shortSessionRef(sessionID),
 					Title: "DSF 会话", UpdatedAt: formatTimestamp(info.ModTime()),
-					Source: "dsh session.v4 directory",
+					Source: "dsh session.v4 directory", Resumable: true, Origin: "cli",
 				},
 				mod: info.ModTime(),
 			})
@@ -824,7 +824,7 @@ func (s *Scanner) discoverMCode(ctx context.Context, match workspaceMatcher) []p
 			ref: protocol.WorkspaceSessionRef{
 				Provider: "mcode", SessionID: id, ShortRef: shortSessionRef(id),
 				Title: safeTitle(title.String, "MiniMax 会话"), UpdatedAt: formatTimestamp(mod),
-				Source: "mcode immutable sqlite",
+				Source: "mcode immutable sqlite", Resumable: true, Origin: "cli",
 			},
 			mod: mod,
 		})
@@ -872,6 +872,8 @@ func (s *Scanner) discoverAgy(ctx context.Context, match workspaceMatcher) []pro
 		selectColumn(cols, "last_modified_time", "NULL"),
 		selectColumn(cols, "workspace_uris", "''"),
 		selectColumn(cols, "project_id", "''"),
+		selectColumn(cols, "app_data_dir", "''"),
+		selectColumn(cols, "source", "''"),
 	}, ", ") + ` FROM conversation_summaries`
 	if cols["last_modified_time"] {
 		query += ` ORDER BY last_modified_time DESC`
@@ -892,9 +894,9 @@ func (s *Scanner) discoverAgy(ctx context.Context, match workspaceMatcher) []pro
 		if ctx.Err() != nil {
 			break
 		}
-		var id, title, workspaceURIs, projectID sql.NullString
+		var id, title, workspaceURIs, projectID, appDataDir, source sql.NullString
 		var rawTime any
-		if err := rows.Scan(&id, &title, &rawTime, &workspaceURIs, &projectID); err != nil {
+		if err := rows.Scan(&id, &title, &rawTime, &workspaceURIs, &projectID, &appDataDir, &source); err != nil {
 			continue
 		}
 		matched := false
@@ -915,11 +917,12 @@ func (s *Scanner) discoverAgy(ctx context.Context, match workspaceMatcher) []pro
 			continue
 		}
 		mod := parseSQLiteTime(rawTime)
+		resumable, origin := agySessionOrigin(appDataDir.String, source.String)
 		items = append(items, item{
 			ref: protocol.WorkspaceSessionRef{
 				Provider: "agy", SessionID: sessionID, ShortRef: shortSessionRef(sessionID),
 				Title: safeTitle(title.String, "Antigravity 会话"), UpdatedAt: formatTimestamp(mod),
-				Source: "agy immutable sqlite",
+				Source: "agy immutable sqlite", Resumable: resumable, Origin: origin,
 			},
 			mod: mod,
 		})
@@ -938,4 +941,12 @@ func (s *Scanner) discoverAgy(ctx context.Context, match workspaceMatcher) []pro
 		out = append(out, item.ref)
 	}
 	return out
+}
+
+func agySessionOrigin(appDataDir, source string) (resumable bool, origin string) {
+	if strings.EqualFold(strings.TrimSpace(appDataDir), "antigravity-cli") ||
+		strings.Contains(strings.ToUpper(source), "CLI") {
+		return true, "cli"
+	}
+	return false, "desktop"
 }

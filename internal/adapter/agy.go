@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 )
 
@@ -15,7 +16,22 @@ import (
 // configuration. The optional proxy is injected only into this child's cmd.Env.
 type AgyRunner struct {
 	Bin string
+	// CLIStoreDir overrides the default Antigravity CLI conversation store.
+	// Production leaves it empty; tests point it at a private fixture so no
+	// real host conversation store is consulted.
+	CLIStoreDir string
 }
+
+const (
+	agyDesktopFallbackNotice = "当前挂载的是桌面端只读会话，已自动开启可续接的 CLI 会话执行本次指令"
+)
+
+type agyResumeFallback int
+
+const (
+	agyResumeAvailable agyResumeFallback = iota
+	agyResumeDesktopOnly
+)
 
 func NewAgyRunner(bin string) *AgyRunner {
 	return &AgyRunner{Bin: strings.TrimSpace(bin)}
@@ -34,9 +50,15 @@ func (r *AgyRunner) binary() string {
 	return "agy"
 }
 
-// Arguments is exported for tests that verify the permission mapping and
-// supported resume flags without invoking the CLI.
+// Arguments resolves the requested native reference against the read-only CLI
+// store first. A desktop session ID is never forwarded to --conversation;
+// doing so makes agy fail with "trajectory not found".
 func (r *AgyRunner) Arguments(spec DispatchSpec) ([]string, error) {
+	resumeID, _ := r.resolveResume(spec.NativeSessionID)
+	return r.arguments(spec, resumeID)
+}
+
+func (r *AgyRunner) arguments(spec DispatchSpec, resumeID string) ([]string, error) {
 	prompt := strings.TrimSpace(spec.Prompt)
 	if prompt == "" {
 		return nil, errors.New("prompt is required")
@@ -57,8 +79,8 @@ func (r *AgyRunner) Arguments(spec DispatchSpec) ([]string, error) {
 	case PermissionElevatedOnce:
 		args = append(args, "--mode", "auto")
 	}
-	if spec.NativeSessionID != "" {
-		args = append(args, "--conversation", spec.NativeSessionID)
+	if resumeID != "" {
+		args = append(args, "--conversation", resumeID)
 	} else if hint := strings.TrimSpace(spec.ProviderHints["agy"]); hint != "" {
 		args = append(args, "--project", hint)
 	}
@@ -76,7 +98,8 @@ func (r *AgyRunner) Arguments(spec DispatchSpec) ([]string, error) {
 
 func (r *AgyRunner) Run(ctx context.Context, spec DispatchSpec, sink EventSink) (RunOutcome, error) {
 	outcome := RunOutcome{}
-	args, err := r.Arguments(spec)
+	resumeID, fallback := r.resolveResume(spec.NativeSessionID)
+	args, err := r.arguments(spec, resumeID)
 	if err != nil {
 		sink.OnFailed("INVALID_SPEC", err.Error())
 		return outcome, err
@@ -85,6 +108,10 @@ func (r *AgyRunner) Run(ctx context.Context, spec DispatchSpec, sink EventSink) 
 		err = errors.New("primary workspace path is not an accessible directory")
 		sink.OnFailed("WORKSPACE_UNAVAILABLE", err.Error())
 		return outcome, err
+	}
+	switch fallback {
+	case agyResumeDesktopOnly:
+		sink.OnProgress(agyDesktopFallbackNotice)
 	}
 	cmd := exec.Command(r.binary(), args...)
 	cmd.Dir = spec.PrimaryPath
@@ -114,10 +141,18 @@ func (r *AgyRunner) Run(ctx context.Context, spec DispatchSpec, sink EventSink) 
 			conversationID = id
 			sink.OnSessionRef(id)
 		}
-		eventType := strings.ToLower(objectString(object, "type"))
+		eventType := agyEventType(object)
 		if agyFailureEvent(eventType) {
 			if message := agyFailureMessage(object); message != "" {
 				failureMessage = message
+			}
+			continue
+		}
+		if eventType == "result" && agyResultFailed(object) {
+			if message := agyResultFailureMessage(object); message != "" {
+				failureMessage = message
+			} else {
+				failureMessage = "Antigravity 执行失败"
 			}
 			continue
 		}
@@ -127,7 +162,7 @@ func (r *AgyRunner) Run(ctx context.Context, spec DispatchSpec, sink EventSink) 
 		}
 		if eventType == "result" || eventType == "final" || eventType == "completed" {
 			finalAnswer = text
-		} else if strings.Contains(eventType, "delta") || strings.Contains(eventType, "chunk") {
+		} else if agyEventIsDelta(object, eventType) {
 			streamed.WriteString(text)
 		} else {
 			lastAssistant = text
@@ -174,6 +209,58 @@ func (r *AgyRunner) Run(ctx context.Context, spec DispatchSpec, sink EventSink) 
 	return outcome, nil
 }
 
+func (r *AgyRunner) cliStoreDir() string {
+	if value := strings.TrimSpace(r.CLIStoreDir); value != "" {
+		return value
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".gemini", "antigravity-cli")
+}
+
+// resolveResume only stats the CLI conversations directory named by the
+// caller. A desktop session (or any unknown reference) is not in that store,
+// so it is never forwarded to --conversation.
+func (r *AgyRunner) resolveResume(rawID string) (string, agyResumeFallback) {
+	id := strings.TrimSpace(rawID)
+	if id == "" {
+		return "", agyResumeAvailable
+	}
+	if !validAgyConversationID(id) {
+		return "", agyResumeDesktopOnly
+	}
+	root := r.cliStoreDir()
+	if root == "" {
+		return "", agyResumeDesktopOnly
+	}
+	conversationFile := filepath.Join(root, "conversations", id+".db")
+	if info, err := os.Stat(conversationFile); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
+		return id, agyResumeAvailable
+	}
+	return "", agyResumeDesktopOnly
+}
+
+func validAgyConversationID(id string) bool {
+	if id == "" || len(id) > 256 {
+		return false
+	}
+	for _, r := range id {
+		if r < 0x20 || r == 0x7f || r == '/' || r == '\\' {
+			return false
+		}
+	}
+	return true
+}
+
+func agyEventType(object map[string]json.RawMessage) string {
+	if value := strings.ToLower(objectString(object, "event")); value != "" {
+		return value
+	}
+	return strings.ToLower(objectString(object, "type"))
+}
+
 func agyConversationID(object map[string]json.RawMessage) string {
 	for _, key := range []string{"conversation_id", "conversationId", "session_id", "thread_id"} {
 		if value := objectString(object, key); value != "" {
@@ -212,6 +299,36 @@ func agyFailureMessage(object map[string]json.RawMessage) string {
 	return ""
 }
 
+func agyResultFailed(object map[string]json.RawMessage) bool {
+	result := objectMap(object, "result")
+	if result == nil {
+		return false
+	}
+	status := strings.ToUpper(strings.TrimSpace(objectString(result, "status")))
+	return status != "" && status != "SUCCESS" && status != "OK" && status != "COMPLETED"
+}
+
+func agyResultFailureMessage(object map[string]json.RawMessage) string {
+	if result := objectMap(object, "result"); result != nil {
+		if message := agyFailureMessage(result); message != "" {
+			return message
+		}
+		if status := strings.TrimSpace(objectString(result, "status")); status != "" {
+			return "Antigravity 执行失败：" + status
+		}
+	}
+	return ""
+}
+
+func agyEventIsDelta(object map[string]json.RawMessage, eventType string) bool {
+	if strings.Contains(eventType, "delta") || strings.Contains(eventType, "chunk") {
+		return true
+	}
+	update := objectMap(object, "step_update")
+	_, hasTextDelta := update["text_delta"]
+	return update != nil && hasTextDelta
+}
+
 func agyEventText(object map[string]json.RawMessage, eventType string) string {
 	switch eventType {
 	case "user", "user_message", "tool", "tool_call", "tool_result", "tool_use", "thinking", "reasoning":
@@ -224,6 +341,24 @@ func agyEventText(object map[string]json.RawMessage, eventType string) string {
 		if text := agyValueText(object["result"]); text != "" {
 			return text
 		}
+	}
+	if eventType == "step_update" {
+		update := objectMap(object, "step_update")
+		if update == nil || !strings.EqualFold(objectString(update, "step_type"), "agent_response") {
+			return ""
+		}
+		if raw, ok := update["text_delta"]; ok {
+			var text string
+			if json.Unmarshal(raw, &text) == nil {
+				return text
+			}
+		}
+		for _, key := range []string{"text", "response"} {
+			if text := agyValueText(update[key]); text != "" {
+				return text
+			}
+		}
+		return ""
 	}
 	if message := objectMap(object, "message"); message != nil {
 		if role := strings.ToLower(objectString(message, "role")); role == "user" || role == "tool" || role == "system" {
@@ -238,7 +373,7 @@ func agyEventText(object map[string]json.RawMessage, eventType string) string {
 			return text
 		}
 	}
-	for _, key := range []string{"text", "delta", "content"} {
+	for _, key := range []string{"text", "delta", "content", "response"} {
 		if text := agyValueText(object[key]); text != "" {
 			return text
 		}
@@ -262,7 +397,7 @@ func agyValueText(raw json.RawMessage) string {
 		if kind := strings.ToLower(objectString(object, "type")); kind == "tool_use" || kind == "tool_result" || kind == "thinking" {
 			return ""
 		}
-		for _, key := range []string{"text", "delta", "content", "message", "result"} {
+		for _, key := range []string{"text", "delta", "content", "message", "result", "response"} {
 			if text := agyValueText(object[key]); text != "" {
 				return text
 			}

@@ -28,6 +28,8 @@ type WorkspaceSessionRef struct {
 	Title     string `json:"title"`
 	UpdatedAt string `json:"updated_at"`
 	Source    string `json:"source"`
+	Resumable bool   `json:"resumable"`
+	Origin    string `json:"origin,omitempty"`
 }
 
 // WorkspaceSessionList is the authenticated read response for

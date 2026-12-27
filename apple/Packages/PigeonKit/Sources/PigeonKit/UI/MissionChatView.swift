@@ -120,6 +120,10 @@ struct MissionChatView: View {
                 .task(id: missionTelemetryRefreshKey) {
                     await store.refreshMissionTelemetry(missionID: mission.id)
                 }
+                .task(id: mission.workspaceKey) {
+                    guard store.workspaceBinding(for: mission.workspaceKey) != nil else { return }
+                    await store.loadWorkspaceSessions(for: mission.workspaceKey)
+                }
             } else {
                 ContentUnavailableView("群不存在", systemImage: "bubble.left.and.exclamationmark.bubble.left")
             }
@@ -163,12 +167,6 @@ struct MissionChatView: View {
     @ViewBuilder
     private func missionManagementMenu(_ mission: MissionSnapshot) -> some View {
         Menu {
-            Button {
-                showingWorkspaceBinding = true
-            } label: {
-                Label("工作区绑定", systemImage: "folder.badge.gearshape")
-            }
-
             Button {
                 confirmingArchive = true
             } label: {
@@ -428,6 +426,22 @@ struct MissionChatView: View {
         return trimmed.isEmpty ? nil : trimmed
     }
 
+    /// Whether the seat's mounted native conversation is known (from the
+    /// workspace discovery cache) to be desktop-only and therefore not
+    /// resumable through the CLI.
+    private var boundSessionIsDesktopOnly: Bool {
+        guard let nativeRef = boundNativeRef, let workspaceKey = mission?.workspaceKey else {
+            return false
+        }
+        return store.workspaceSessions(for: workspaceKey).contains { ref in
+            ref.sessionID == nativeRef && !ref.resumable
+        }
+    }
+
+    private var willResumeBoundSession: Bool {
+        composerSessionPreference == .resumeBound && boundNativeRef != nil && !boundSessionIsDesktopOnly
+    }
+
     private var composerContextKey: String {
         let bindingKey: String
         if let binding = workspaceBinding {
@@ -458,6 +472,9 @@ struct MissionChatView: View {
             let permission = shortPermissionLabel(selectedPermission)
             if composerSessionPreference == .resumeBound,
                let nativeRef = boundNativeRef(for: role.slot) {
+                if boundSessionIsDesktopOnly {
+                    return "发给 @\(roleName)（将自动新开 CLI 会话 · \(permission)）…"
+                }
                 let shortRef = ComposerRouting.shortSessionReference(nativeRef)
                 return "发给 @\(roleName)（续接 \(shortRef) · \(permission)）…"
             }
@@ -660,32 +677,49 @@ struct MissionChatView: View {
     }
 
     private var sessionModeCapsule: some View {
-        let resuming = composerSessionPreference == .resumeBound && boundNativeRef != nil
-        let title = resuming
-            ? "续接 \(ComposerRouting.shortSessionReference(boundNativeRef))"
-            : "新开会话"
+        let desktopOnly = boundNativeRef != nil && boundSessionIsDesktopOnly
+        let resuming = willResumeBoundSession
+        let title: String
+        if desktopOnly {
+            title = "新开 CLI 会话"
+        } else if resuming {
+            title = "续接 \(ComposerRouting.shortSessionReference(boundNativeRef))"
+        } else {
+            title = "新开会话"
+        }
         let tint: Color = resuming ? .blue : .secondary
         return Menu {
-            Button {
-                guard boundNativeRef != nil else { return }
-                composerSessionPreference = .resumeBound
-                composerError = nil
-            } label: {
-                if resuming {
-                    Label("续接当前已关联会话", systemImage: "checkmark")
-                } else {
-                    Text("续接当前已关联会话")
+            if desktopOnly {
+                Button {} label: {
+                    Label("当前为桌面端只读会话", systemImage: "desktopcomputer")
                 }
-            }
-            .disabled(boundNativeRef == nil)
-            Button {
-                composerSessionPreference = .newSession
-                composerError = nil
-            } label: {
-                if composerSessionPreference == .newSession {
-                    Label("本次新开干净会话", systemImage: "checkmark")
-                } else {
-                    Text("本次新开干净会话")
+                .disabled(true)
+                Button {} label: {
+                    Label("发送时自动开启可续接的 CLI 会话", systemImage: "sparkles")
+                }
+                .disabled(true)
+            } else {
+                Button {
+                    guard boundNativeRef != nil else { return }
+                    composerSessionPreference = .resumeBound
+                    composerError = nil
+                } label: {
+                    if resuming {
+                        Label("续接当前已关联会话", systemImage: "checkmark")
+                    } else {
+                        Text("续接当前已关联会话")
+                    }
+                }
+                .disabled(boundNativeRef == nil)
+                Button {
+                    composerSessionPreference = .newSession
+                    composerError = nil
+                } label: {
+                    if composerSessionPreference == .newSession {
+                        Label("本次新开干净会话", systemImage: "checkmark")
+                    } else {
+                        Text("本次新开干净会话")
+                    }
                 }
             }
             Divider()
@@ -713,7 +747,9 @@ struct MissionChatView: View {
         .menuIndicator(.hidden)
         .fixedSize(horizontal: true, vertical: false)
         .disabled(isArchived || !store.canWrite)
-        .help(resuming ? "本次派发会续接当前席位已关联的原生会话" : "本次派发会新开一个干净会话")
+        .help(desktopOnly
+            ? "当前绑定的是桌面端只读会话；发送时会自动开启可续接的 CLI 会话"
+            : (resuming ? "本次派发会续接当前席位已关联的原生会话" : "本次派发会新开一个干净会话"))
         .accessibilityLabel("会话模式 \(title)")
     }
 

@@ -1546,11 +1546,36 @@ func TestPushEventHookReceivesOnlyCommittedNeutralSummaries(t *testing.T) {
 	}
 
 	callReport("api_push_done", map[string]any{
-		"kind": "done", "outcome": "green", "artifact_ids": []string{},
+		"kind": "done", "outcome": "green",
 	})
 	done := waitKind("report.done")
 	if done.MissionID != e.mission.ID || done.Seq == 0 || len(done.Projection) != 0 {
 		t.Fatalf("report.done neutral event = %+v", done)
+	}
+	status, body := e.do("GET", "/v0/missions/"+e.mission.ID+"/messages?limit=100", e.macToken, nil)
+	if status != http.StatusOK {
+		t.Fatalf("report.done message history status=%d body=%s", status, body)
+	}
+	var history protocol.MessageList
+	if err := json.Unmarshal(body, &history); err != nil {
+		t.Fatalf("decode report.done message history: %v", err)
+	}
+	foundDone := false
+	for _, message := range history.Messages {
+		if message.Kind != "report.done" {
+			continue
+		}
+		var messageBody map[string]json.RawMessage
+		if err := json.Unmarshal(message.Body, &messageBody); err != nil {
+			t.Fatalf("decode report.done body: %v", err)
+		}
+		if string(messageBody["artifact_ids"]) != "[]" {
+			t.Fatalf("report.done artifact_ids = %s, want []", messageBody["artifact_ids"])
+		}
+		foundDone = true
+	}
+	if !foundDone {
+		t.Fatal("report.done message missing from history")
 	}
 
 	rawAsk, err := json.Marshal(map[string]any{
@@ -2005,7 +2030,8 @@ func TestWorkspaceSessionsRouteIsAuthenticatedBoundedAndNotFound(t *testing.T) {
 		t.Fatal(err)
 	}
 	if list.V != protocol.Version || list.WorkspaceKey != e.mission.WorkspaceKey ||
-		list.GeneratedAt == "" || len(list.Sessions) != 1 || list.Sessions[0].Provider != "codex" {
+		list.GeneratedAt == "" || len(list.Sessions) != 1 || list.Sessions[0].Provider != "codex" ||
+		!list.Sessions[0].Resumable || list.Sessions[0].Origin != "cli" {
 		t.Fatalf("workspace session list = %+v", list)
 	}
 	if strings.Contains(string(body), workspace) || strings.Contains(string(body), "rollout-") {

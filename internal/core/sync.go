@@ -275,6 +275,12 @@ func clientSafeMessageBody(raw string) json.RawMessage {
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(body, &obj); err == nil && obj != nil {
 		delete(obj, "staged_path")
+		// report.done always carries an artifact list. Go's JSON encoder
+		// renders a nil slice as null, which the client's [String] field
+		// cannot decode; normalize it so the completed outcome is visible.
+		if raw, ok := obj["artifact_ids"]; ok && strings.TrimSpace(string(raw)) == "null" {
+			obj["artifact_ids"] = json.RawMessage(`[]`)
+		}
 		if cleaned, err := json.Marshal(obj); err == nil {
 			return cleaned
 		}

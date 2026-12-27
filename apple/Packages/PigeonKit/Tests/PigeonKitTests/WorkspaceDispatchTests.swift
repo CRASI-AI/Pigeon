@@ -141,6 +141,29 @@ final class WorkspaceDispatchTests: XCTestCase {
             WorkspaceSessionList.self, from: JSONEncoder().encode(list)
         )
         XCTAssertEqual(decoded, list)
+        XCTAssertTrue(decoded.sessions.first?.resumable ?? false)
+        XCTAssertNil(decoded.sessions.first?.origin)
+
+        let legacyRefJSON = """
+        {"provider":"agy","session_id":"legacy","short_ref":"legacy",
+         "title":"旧版会话","updated_at":"2026-12-27T08:00:00Z","source":"fixture"}
+        """
+        let legacyRef = try JSONDecoder().decode(
+            WorkspaceSessionRef.self, from: Data(legacyRefJSON.utf8)
+        )
+        XCTAssertTrue(legacyRef.resumable)
+        XCTAssertNil(legacyRef.origin)
+
+        let desktopRefJSON = """
+        {"provider":"agy","session_id":"desktop","short_ref":"desktop",
+         "title":"桌面会话","updated_at":"2026-12-27T08:00:00Z","source":"fixture",
+         "resumable":false,"origin":"desktop"}
+        """
+        let desktopRef = try JSONDecoder().decode(
+            WorkspaceSessionRef.self, from: Data(desktopRefJSON.utf8)
+        )
+        XCTAssertFalse(desktopRef.resumable)
+        XCTAssertEqual(desktopRef.origin, "desktop")
 
         let telemetryJSON = """
         {"v":"0.1","generated_at":"2026-12-27T08:00:00Z","scope":"workspace",
@@ -204,6 +227,25 @@ final class WorkspaceDispatchTests: XCTestCase {
         XCTAssertEqual(bindObject["action"] as? String, "bind_session")
         XCTAssertEqual(bindObject["slot"] as? String, "reviewer")
         XCTAssertEqual(bindObject["native_ref"] as? String, "session-alpha")
+    }
+
+    func testSessionUpdatedRequestsSnapshotRefreshForNativeRefWriteback() {
+        var state = PigeonState()
+        let event = EventView(
+            seq: 51, missionID: "mis_alpha", kind: "session.updated",
+            entityRef: "ses_alpha", entityRev: 2, opID: nil,
+            projection: .object([
+                "session_id": .string("ses_alpha"),
+                "state": .string("running"),
+                "rev": .number(2),
+            ]),
+            at: "2026-12-27T08:05:00Z"
+        )
+        let effects = PigeonReducer.apply(
+            events: [event], streamID: "stream-alpha", highWater: event.seq, to: &state
+        )
+        XCTAssertTrue(effects.snapshotRefresh)
+        XCTAssertEqual(state.cursor, event.seq)
     }
 
     func testWorkspaceCommandsDiscoveryAndScopedTelemetryInStore() async throws {

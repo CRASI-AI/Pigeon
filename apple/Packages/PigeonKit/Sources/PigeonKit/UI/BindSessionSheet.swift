@@ -126,8 +126,8 @@ struct BindSessionSheet: View {
             guard !slot.isEmpty else { return }
             loadSessions()
         }
-        .onChange(of: binding?.workspaceKey) { _, key in
-            guard key != nil else { return }
+        .onChange(of: binding?.rev) { _, _ in
+            guard binding != nil else { return }
             loadSessions()
         }
     }
@@ -207,6 +207,28 @@ struct BindSessionSheet: View {
                         StatusPill(text: "已归档", color: .secondary)
                     }
                 }
+                if let binding {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("当前绑定工作区目录")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Text(binding.primaryPath)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                            .textSelection(.enabled)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                Button {
+                    showingWorkspaceBinding = true
+                } label: {
+                    Label("修改工作区目录", systemImage: "folder.badge.gearshape")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(!store.canWrite || store.isMutatingWorkspace)
                 Text("关联只读挂载：不会派发任务、启动任何外部进程或向目标引擎发送消息。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -320,12 +342,30 @@ struct BindSessionSheet: View {
                                       ? "largecircle.fill.circle" : "circle")
                                     .foregroundStyle(selectedSessionID == session.sessionID ? .blue : .secondary)
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(session.title.isEmpty ? "未命名会话" : session.title)
-                                        .font(.callout.weight(.semibold))
-                                        .lineLimit(1)
+                                    HStack(spacing: 6) {
+                                        Text(session.title.isEmpty ? "未命名会话" : session.title)
+                                            .font(.callout.weight(.semibold))
+                                            .lineLimit(1)
+                                        Text(session.resumable ? "CLI · 可续接" : "桌面端 · 仅观察")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(session.resumable ? Color.blue : Color.gray)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(
+                                                (session.resumable ? Color.blue : Color.gray).opacity(0.12),
+                                                in: Capsule()
+                                            )
+                                            .fixedSize(horizontal: true, vertical: false)
+                                    }
                                     Text("短 ID \(session.shortRef.isEmpty ? shortNativeSessionID(session.sessionID) : session.shortRef) · \(HumanPresentation.shortTimestamp(session.updatedAt))")
                                         .font(.caption2.monospacedDigit())
                                         .foregroundStyle(.secondary)
+                                    if !session.resumable {
+                                        Text("可查看压缩次数与健康度；直接发消息时会自动改用可续接的 CLI 会话")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
                                     if let current = currentNativeRef(for: selectedRole.slot),
                                        current == session.sessionID {
                                         Text("当前已关联到此席位")
