@@ -378,6 +378,14 @@ public struct GateSnapshot: Codable, Equatable, Sendable, Identifiable {
     public let options: [String]?
     public let proposalRef: String?
     public let reason: String?
+    public let targetSlot: String?
+    public let targetProvider: String?
+    public let sessionMode: String?
+    public let permissionTier: String?
+    public let taskSummary: String?
+    public let promptPreview: String?
+    public let sourceSlot: String?
+    public let nativeRef: String?
     public let decision: String?
     public let replyText: String
     public let selectedOption: String
@@ -395,6 +403,14 @@ public struct GateSnapshot: Codable, Equatable, Sendable, Identifiable {
         case question, options
         case proposalRef = "proposal_ref"
         case reason, decision
+        case targetSlot = "target_slot"
+        case targetProvider = "target_provider"
+        case sessionMode = "session_mode"
+        case permissionTier = "permission_tier"
+        case taskSummary = "task_summary"
+        case promptPreview = "prompt_preview"
+        case sourceSlot = "source_slot"
+        case nativeRef = "native_ref"
         case replyText = "reply_text"
         case selectedOption = "selected_option"
         case deciderID = "decider_id"
@@ -419,6 +435,14 @@ public struct GateSnapshot: Codable, Equatable, Sendable, Identifiable {
         options = try c.decodeIfPresent([String].self, forKey: .options)
         proposalRef = try c.decodeIfPresent(String.self, forKey: .proposalRef)
         reason = try c.decodeIfPresent(String.self, forKey: .reason)
+        targetSlot = try c.decodeIfPresent(String.self, forKey: .targetSlot)
+        targetProvider = try c.decodeIfPresent(String.self, forKey: .targetProvider)
+        sessionMode = try c.decodeIfPresent(String.self, forKey: .sessionMode)
+        permissionTier = try c.decodeIfPresent(String.self, forKey: .permissionTier)
+        taskSummary = try c.decodeIfPresent(String.self, forKey: .taskSummary)
+        promptPreview = try c.decodeIfPresent(String.self, forKey: .promptPreview)
+        sourceSlot = try c.decodeIfPresent(String.self, forKey: .sourceSlot)
+        nativeRef = try c.decodeIfPresent(String.self, forKey: .nativeRef)
         decision = try c.decodeIfPresent(String.self, forKey: .decision)
         replyText = try c.decodeIfPresent(String.self, forKey: .replyText) ?? ""
         selectedOption = try c.decodeIfPresent(String.self, forKey: .selectedOption) ?? ""

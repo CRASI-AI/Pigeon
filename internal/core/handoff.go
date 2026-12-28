@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"sort"
+	"strings"
 
 	"pigeon/internal/protocol"
 	"pigeon/internal/store"
@@ -69,9 +70,13 @@ func (h *Hub) foldbackDetected(ctx context.Context, q *store.Queries, runID, mis
 
 func (h *Hub) handleHandoff(ctx context.Context, claims tokenClaims, req *protocol.Request) (protocol.Receipt, error) {
 	b := req.Body.(*protocol.Handoff)
+	promptMode := strings.TrimSpace(b.Prompt) != ""
 	var resp protocol.Receipt
+	var pushSeq int64
+	var pushMission, pushGateID, pushOp string
+	var pushRev, pushAt int64
 	err := h.st.Write(ctx, func(q *store.Queries) error {
-		_, sess, run, pe := h.bindRequestTx(ctx, q, claims, req)
+		ctrl, sess, run, pe := h.bindRequestTx(ctx, q, claims, req)
 		if pe != nil {
 			return pe
 		}
@@ -147,12 +152,44 @@ func (h *Hub) handleHandoff(ctx context.Context, claims tokenClaims, req *protoc
 			}
 			return q.SaveRun(ctx, run)
 		}
+		finishRejected := func(reason string, pe *protocol.Error) error {
+			return finish(protocol.StatusRejected, "rejected", "handoff.rejected",
+				map[string]any{"reason": reason, "target_slot": b.TargetSlot}, pe)
+		}
 
 		if len(pending) > 0 {
 			result := map[string]any{
 				"reason": "PRECONDITION_GATE", "gate_id": pending[0].ID, "budget": budget,
 			}
 			return finish(protocol.StatusHeld, "held", "handoff.held", result, nil)
+		}
+		var proposal protocol.HandoffDispatchProposal
+		var targetRole store.RoleProfile
+		if promptMode {
+			normalized, ne := normalizeHandoffProposal(protocol.HandoffDispatchProposal{
+				MissionID: req.MissionID, RunID: run.ID,
+				SourceSessionID: sess.ID, SourceSlot: sess.Slot,
+				TargetSlot: b.TargetSlot, SessionMode: b.SessionMode,
+				NativeSessionID: b.NativeRef, PermissionTier: b.PermissionTier,
+				Prompt: b.Prompt,
+			})
+			if ne != nil {
+				return finishRejected(ne.Code, ne)
+			}
+			role, re := q.GetRole(ctx, normalized.TargetSlot)
+			if errors.Is(re, store.ErrNotFound) {
+				return finishRejected(protocol.CodeDenied,
+					protocol.E(protocol.CodeDenied, "target role is not enabled"))
+			}
+			if re != nil {
+				return re
+			}
+			if !role.Enabled {
+				return finishRejected(protocol.CodeDenied,
+					protocol.E(protocol.CodeDenied, "target role is not enabled"))
+			}
+			proposal = normalized
+			targetRole = role
 		}
 		if nextDepth > limits.MaxDepth || run.Handoffs >= limits.MaxHandoffs {
 			result := map[string]any{
@@ -181,14 +218,38 @@ func (h *Hub) handleHandoff(ctx context.Context, claims tokenClaims, req *protoc
 
 		run.Handoffs++
 		run.Rev++
+		var gateResult *handoffGateResult
+		if promptMode {
+			created, ge := h.insertHandoffGateTx(ctx, q, mission, ctrl, proposal, targetRole,
+				sess.ID, req.TurnID, now)
+			if ge != nil {
+				return ge
+			}
+			gateResult = &created
+		}
 		result := map[string]any{
 			"proposal_id": opID, "target_slot": b.TargetSlot, "depth": nextDepth,
 			"artifact_fingerprint": currentFP, "budget": budgetView(run, limits),
+		}
+		if gateResult != nil {
+			result["gate_id"] = gateResult.Gate.ID
+			result["gate_state"] = gateResult.Gate.State
+			result["dispatch_kind"] = handoffDispatchKind
+			pushSeq = gateResult.Event.Seq
+			pushMission = gateResult.Event.MissionID
+			pushGateID = gateResult.Event.EntityRef
+			pushRev = gateResult.Event.EntityRev
+			pushOp = gateResult.Event.OpID
+			pushAt = gateResult.Event.At
 		}
 		return finish(protocol.StatusQueued, "queued", "handoff.queued", result, nil)
 	})
 	if err != nil {
 		return protocol.Receipt{}, err
+	}
+	if pushSeq > 0 {
+		h.notify.Broadcast()
+		h.firePushEvent(neutralEventView(pushSeq, pushMission, "gate.created", pushGateID, pushRev, pushOp, pushAt))
 	}
 	return resp, nil
 }

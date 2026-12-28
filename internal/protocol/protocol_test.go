@@ -159,6 +159,67 @@ func TestDecodeAllAskHumanKindsAndReportKinds(t *testing.T) {
 	}
 }
 
+func TestHandoffKeepsWave1ArtifactsAndAcceptsPromptMode(t *testing.T) {
+	legacy := []byte(validEnvelope(`{"target_slot":"reviewer","objective_ref":"obj:legacy",` +
+		`"artifact_ids":["art_1"],"acceptance_ref":"accept:legacy","session_mode":"new"}`))
+	req, e := DecodeRequest(ToolHandoff, legacy)
+	if e != nil {
+		t.Fatalf("legacy artifact handoff rejected: %v", e)
+	}
+	if body, ok := req.Body.(*Handoff); !ok || len(body.ArtifactIDs) != 1 || body.Prompt != "" {
+		t.Fatalf("legacy handoff body = %#v", req.Body)
+	}
+
+	promptMode := []byte(validEnvelope(`{"target_slot":"executor","objective_ref":"obj:prompt",` +
+		`"artifact_ids":[],"acceptance_ref":"accept:prompt","session_mode":"resume",` +
+		`"prompt":"实施跨角色派发","permission_tier":"workspace","native_ref":"session-abc"}`))
+	req, e = DecodeRequest(ToolHandoff, promptMode)
+	if e != nil {
+		t.Fatalf("prompt handoff rejected: %v", e)
+	}
+	body, ok := req.Body.(*Handoff)
+	if !ok || body.Prompt != "实施跨角色派发" || body.PermissionTier != "workspace" ||
+		body.NativeRef != "session-abc" || len(body.ArtifactIDs) != 0 {
+		t.Fatalf("prompt handoff body = %#v", req.Body)
+	}
+
+	defaulted := []byte(validEnvelope(`{"target_slot":"reviewer","objective_ref":"obj:default",` +
+		`"artifact_ids":[],"acceptance_ref":"accept:default","session_mode":"new","prompt":"  do it  "}`))
+	if _, e := DecodeRequest(ToolHandoff, defaulted); e != nil {
+		t.Fatalf("prompt handoff without explicit permission rejected: %v", e)
+	}
+
+	invalid := map[string]string{
+		"missing prompt with empty artifacts":    `{"target_slot":"reviewer","objective_ref":"obj:1","artifact_ids":[],"acceptance_ref":"accept:1","session_mode":"new"}`,
+		"whitespace prompt with empty artifacts": `{"target_slot":"reviewer","objective_ref":"obj:1","artifact_ids":[],"acceptance_ref":"accept:1","session_mode":"new","prompt":"   "}`,
+		"prompt too long":                        `{"target_slot":"reviewer","objective_ref":"obj:1","artifact_ids":[],"acceptance_ref":"accept:1","session_mode":"new","prompt":"` + strings.Repeat("a", MaxHandoffPromptBytes+1) + `"}`,
+		"invalid permission":                     `{"target_slot":"reviewer","objective_ref":"obj:1","artifact_ids":[],"acceptance_ref":"accept:1","session_mode":"new","prompt":"do it","permission_tier":"admin"}`,
+		"invalid session mode":                   `{"target_slot":"reviewer","objective_ref":"obj:1","artifact_ids":[],"acceptance_ref":"accept:1","session_mode":"auto","prompt":"do it"}`,
+		"missing objective ref":                  `{"target_slot":"reviewer","artifact_ids":[],"acceptance_ref":"accept:1","session_mode":"new","prompt":"do it"}`,
+		"missing acceptance ref":                 `{"target_slot":"reviewer","objective_ref":"obj:1","artifact_ids":[],"session_mode":"new","prompt":"do it"}`,
+		"native ref with path":                   `{"target_slot":"reviewer","objective_ref":"obj:1","artifact_ids":[],"acceptance_ref":"accept:1","session_mode":"resume","prompt":"do it","native_ref":"session/bad"}`,
+		"duplicate artifact ids":                 `{"target_slot":"reviewer","objective_ref":"obj:1","artifact_ids":["art_1","art_1"],"acceptance_ref":"accept:1","session_mode":"new","prompt":"do it"}`,
+	}
+	for name, rawBody := range invalid {
+		t.Run(name, func(t *testing.T) {
+			_, e := DecodeRequest(ToolHandoff, []byte(validEnvelope(rawBody)))
+			if e == nil || e.Code != CodeInvalidArgument {
+				t.Fatalf("invalid handoff error = %v, want INVALID_ARGUMENT", e)
+			}
+		})
+	}
+
+	if len(ToolNames) != 4 {
+		t.Fatalf("MCP tool surface changed: %v", ToolNames)
+	}
+	wantTools := []string{ToolReport, ToolAskHuman, ToolGateWait, ToolHandoff}
+	for i, want := range wantTools {
+		if ToolNames[i] != want {
+			t.Fatalf("ToolNames = %v, want %v", ToolNames, wantTools)
+		}
+	}
+}
+
 func TestCommonCardShapeIsStable(t *testing.T) {
 	c := Card{
 		Kind: "gate", Title: "Approve plan", EntityRef: "gate_1", Rev: 2,

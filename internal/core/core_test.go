@@ -933,6 +933,540 @@ func TestStopAndMissionArchiveNotifyNeutralHooks(t *testing.T) {
 	}
 }
 
+func seedHandoffRoles(t *testing.T, e *testEnv) {
+	t.Helper()
+	if err := e.h.EnsureDefaultRoles(context.Background(), []protocol.RoleProfile{
+		{Slot: "orchestrator", DisplayName: "大脑", ColorToken: "indigo", ProviderKind: "engine-a", SortOrder: 0, Enabled: true},
+		{Slot: "executor", DisplayName: "执行官", ColorToken: "orange", ProviderKind: "engine-a", SortOrder: 1, Enabled: true},
+		{Slot: "reviewer", DisplayName: "评审", ColorToken: "purple", ProviderKind: "engine-b", SortOrder: 2, Enabled: true},
+	}); err != nil {
+		t.Fatalf("EnsureDefaultRoles: %v", err)
+	}
+}
+
+func handoffDecideCommand(gate store.Gate, msgID, decision string) protocol.DeviceCommand {
+	return protocol.DeviceCommand{
+		V: protocol.Version, MsgID: msgID, Action: protocol.CommandDecide,
+		GateID: gate.ID, ExpectedRev: gate.Rev, Subject: gate.SubjectHash, Decision: decision,
+	}
+}
+
+func proposeHandoffGate(t *testing.T, e *testEnv, proposal protocol.HandoffDispatchProposal) (store.Gate, handoffDispatchPayload) {
+	t.Helper()
+	gateID, err := e.h.ProposeHandoffDispatch(context.Background(), proposal)
+	if err != nil {
+		t.Fatalf("ProposeHandoffDispatch: %v", err)
+	}
+	gate := e.gate(gateID)
+	var payload handoffDispatchPayload
+	if err := json.Unmarshal([]byte(gate.PayloadJSON), &payload); err != nil {
+		t.Fatalf("decode handoff payload: %v", err)
+	}
+	return gate, payload
+}
+
+func TestHandoffDispatchProposalGateConsumesOnceAndDispatches(t *testing.T) {
+	e := newTestEnv(t, nil, nil)
+	ctx := context.Background()
+	seedHandoffRoles(t, e)
+	dev, _ := pairTestDevice(t, e, "mac", "macos")
+	if _, err := e.h.HandleDeviceCommand(ctx, dev.ID, protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "cmd_bind_handoff_exec", Action: protocol.CommandBindSession,
+		ExpectedRev: e.mission.Rev, MissionID: e.mission.ID, Slot: "executor",
+		NativeRef: "session-existing-1234",
+	}); err != nil {
+		t.Fatalf("bind active executor session: %v", err)
+	}
+	jobs := make(chan protocol.DispatchJob, 4)
+	e.h.SetDispatchHook(func(job protocol.DispatchJob) { jobs <- job })
+	pushes := make(chan protocol.EventView, 8)
+	e.h.SetPushEventHook(func(ev protocol.EventView) { pushes <- ev })
+
+	prompt := "请执行官实施施工单\n敏感正文不进入 APNs"
+	proposal := protocol.HandoffDispatchProposal{
+		MissionID: e.mission.ID, RunID: e.run.ID,
+		SourceSessionID: e.attach.SessionID, SourceSlot: "orchestrator",
+		TargetSlot: "executor", SessionMode: "resume", PermissionTier: "workspace",
+		Prompt: prompt, Title: "施工单标题",
+	}
+	gate, payload := proposeHandoffGate(t, e, proposal)
+	if gate.Kind != "handoff" || gate.State != "pending_human" || gate.RunID != e.run.ID ||
+		gate.OwnerSession != e.attach.SessionID {
+		t.Fatalf("proposal gate = %+v", gate)
+	}
+	if payload.DispatchKind != handoffDispatchKind || payload.TargetSlot != "executor" ||
+		payload.TargetProvider != "engine-a" || payload.SessionMode != "resume" ||
+		payload.PermissionTier != "workspace" || payload.Prompt != prompt ||
+		payload.TaskSummary != "施工单标题" || payload.SourceSlot != "orchestrator" ||
+		payload.NativeRef == "" || strings.Contains(payload.NativeRef, "session-") ||
+		payload.Job.MissionID != e.mission.ID || payload.Job.Slot != "executor" ||
+		payload.Job.ProviderKind != "engine-a" || payload.Job.WorkspaceKey != e.mission.WorkspaceKey ||
+		payload.Job.Permission != "workspace" || payload.Job.Prompt != prompt ||
+		payload.Job.GateID != gate.ID || payload.Job.RunID != "" {
+		t.Fatalf("handoff payload = %+v", payload)
+	}
+	if got := e.runState(); got.Handoffs != 1 {
+		t.Fatalf("source run handoffs = %d, want 1", got.Handoffs)
+	}
+
+	// The card exposes the proposal through the existing generic gate fields.
+	msgs := e.messages()
+	var card *store.Message
+	for i := range msgs {
+		if msgs[i].Kind == "gate.card" && msgs[i].EntityRef == gate.ID {
+			card = &msgs[i]
+		}
+	}
+	if card == nil {
+		t.Fatal("handoff gate.card message was not inserted")
+	}
+	var view GateView
+	if err := json.Unmarshal([]byte(card.BodyJSON), &view); err != nil {
+		t.Fatalf("decode gate.card: %v", err)
+	}
+	if view.Kind != "handoff" || view.State != "pending_human" || view.Question != "施工单标题" ||
+		view.Reason != prompt || !strings.Contains(view.ProposalRef, "target_slot=executor") ||
+		!strings.Contains(view.ProposalRef, "target_provider=engine-a") ||
+		!strings.Contains(view.ProposalRef, "session_mode=resume") ||
+		!strings.Contains(view.ProposalRef, "permission_tier=workspace") {
+		t.Fatalf("handoff gate card view = %+v", view)
+	}
+	select {
+	case ev := <-pushes:
+		if ev.Kind != "gate.created" || ev.EntityRef != gate.ID ||
+			ev.MissionID != e.mission.ID || len(ev.Projection) != 0 ||
+			strings.Contains(fmt.Sprintf("%+v", ev), "敏感正文") {
+			t.Fatalf("handoff push event = %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("handoff gate.created push was not delivered")
+	}
+	select {
+	case job := <-jobs:
+		t.Fatalf("proposal executed before human approval: %+v", job)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	decide := handoffDecideCommand(gate, "cmd_decide_handoff", "approve")
+	resp, err := e.h.HandleDeviceCommand(ctx, dev.ID, decide)
+	if err != nil {
+		t.Fatalf("approve handoff gate: %v", err)
+	}
+	var decided protocol.GateSnapshot
+	if err := json.Unmarshal(resp.Result, &decided); err != nil || decided.State != "consumed" {
+		t.Fatalf("approve result = %s err=%v", resp.Result, err)
+	}
+	var job protocol.DispatchJob
+	select {
+	case job = <-jobs:
+	case <-time.After(2 * time.Second):
+		t.Fatal("approved handoff dispatch was not fired")
+	}
+	if job.MissionID != e.mission.ID || job.RunID == "" || job.RunID == e.run.ID ||
+		job.OperationID == "" || job.Slot != "executor" || job.ProviderKind != "engine-a" ||
+		job.WorkspaceKey != e.mission.WorkspaceKey || job.Permission != "workspace" ||
+		job.Prompt != prompt || job.NativeSessionID != "session-existing-1234" ||
+		job.GateID != gate.ID {
+		t.Fatalf("approved handoff job = %+v", job)
+	}
+	storedGate := e.gate(gate.ID)
+	if storedGate.State != "consumed" || storedGate.ConsumedOp != job.OperationID {
+		t.Fatalf("consumed gate = %+v", storedGate)
+	}
+	var newRun store.Run
+	if err := e.st.Read(ctx, func(q *store.Queries) error {
+		var ge error
+		newRun, ge = q.GetRun(ctx, job.RunID)
+		return ge
+	}); err != nil {
+		t.Fatalf("read dispatched run: %v", err)
+	}
+	if newRun.MissionID != e.mission.ID || newRun.State != "active" || newRun.ID == e.run.ID {
+		t.Fatalf("independent run = %+v", newRun)
+	}
+	var operation store.Operation
+	if err := e.st.Read(ctx, func(q *store.Queries) error {
+		var oe error
+		operation, oe = q.GetOperationByID(ctx, job.OperationID)
+		return oe
+	}); err != nil {
+		t.Fatalf("read dispatch operation: %v", err)
+	}
+	if operation.Kind != "dispatch" || operation.RunID != job.RunID || operation.State != "queued" {
+		t.Fatalf("dispatch operation = %+v", operation)
+	}
+	dispatchCard := false
+	for _, msg := range e.messages() {
+		if msg.Kind != "command.dispatch" || msg.RunID != job.RunID {
+			continue
+		}
+		var body map[string]any
+		if err := json.Unmarshal([]byte(msg.BodyJSON), &body); err != nil {
+			t.Fatalf("decode command.dispatch: %v", err)
+		}
+		if body["run_id"] != job.RunID || body["operation_id"] != job.OperationID ||
+			body["slot"] != "executor" || body["permission_tier"] != "workspace" ||
+			body["provider_kind"] != "engine-a" || body["prompt"] != prompt ||
+			body["gate_id"] != gate.ID {
+			t.Fatalf("command.dispatch body = %+v", body)
+		}
+		dispatchCard = true
+	}
+	if !dispatchCard {
+		t.Fatal("approved handoff did not record command.dispatch in the group chat")
+	}
+
+	// Replaying the same approval must neither recreate the run nor fire twice.
+	replay, err := e.h.HandleDeviceCommand(ctx, dev.ID, decide)
+	if err != nil || !replay.Replay {
+		t.Fatalf("handoff approval replay = %+v err=%v", replay, err)
+	}
+	select {
+	case duplicate := <-jobs:
+		t.Fatalf("handoff approval replay fired duplicate job: %+v", duplicate)
+	case <-time.After(120 * time.Millisecond):
+	}
+	var runs []store.Run
+	if err := e.st.Read(ctx, func(q *store.Queries) error {
+		var le error
+		runs, le = q.ListRunsByMission(ctx, e.mission.ID)
+		return le
+	}); err != nil {
+		t.Fatalf("list runs: %v", err)
+	}
+	if len(runs) != 2 {
+		t.Fatalf("run count after replay = %d, want source + dispatched", len(runs))
+	}
+	if got := e.runState(); got.Handoffs != 1 {
+		t.Fatalf("source run handoffs after approval = %d, want 1", got.Handoffs)
+	}
+}
+
+func TestHandoffDispatchProposalSessionModesAndReject(t *testing.T) {
+	e := newTestEnv(t, nil, nil)
+	ctx := context.Background()
+	seedHandoffRoles(t, e)
+	dev, _ := pairTestDevice(t, e, "mac", "macos")
+	if _, err := e.h.HandleDeviceCommand(ctx, dev.ID, protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "cmd_bind_handoff_modes", Action: protocol.CommandBindSession,
+		ExpectedRev: e.mission.Rev, MissionID: e.mission.ID, Slot: "executor",
+		NativeRef: "session-bound-9999",
+	}); err != nil {
+		t.Fatalf("bind active session: %v", err)
+	}
+	jobs := make(chan protocol.DispatchJob, 4)
+	e.h.SetDispatchHook(func(job protocol.DispatchJob) { jobs <- job })
+
+	base := protocol.HandoffDispatchProposal{
+		MissionID: e.mission.ID, RunID: e.run.ID, SourceSlot: "orchestrator",
+		TargetSlot: "executor", PermissionTier: "readonly",
+	}
+	newGate, _ := proposeHandoffGate(t, e, func() protocol.HandoffDispatchProposal {
+		p := base
+		p.SessionMode = "new"
+		p.NativeSessionID = "session-explicit-new-ignored"
+		p.Prompt = "新开干净会话"
+		return p
+	}())
+	newResp, err := e.h.HandleDeviceCommand(ctx, dev.ID,
+		handoffDecideCommand(newGate, "cmd_decide_handoff_new", "approve"))
+	if err != nil {
+		t.Fatalf("approve new-mode gate: %v", err)
+	}
+	var newView protocol.GateSnapshot
+	if err := json.Unmarshal(newResp.Result, &newView); err != nil || newView.State != "consumed" {
+		t.Fatalf("new-mode result = %s err=%v", newResp.Result, err)
+	}
+	select {
+	case job := <-jobs:
+		if job.NativeSessionID != "" || job.Prompt != "新开干净会话" || job.GateID != newGate.ID {
+			t.Fatalf("new-mode job = %+v", job)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("new-mode handoff did not dispatch")
+	}
+
+	explicitGate, _ := proposeHandoffGate(t, e, func() protocol.HandoffDispatchProposal {
+		p := base
+		p.SessionMode = "resume"
+		p.NativeSessionID = "session-explicit-7777"
+		p.Prompt = "续接显式会话"
+		return p
+	}())
+	explicitResp, err := e.h.HandleDeviceCommand(ctx, dev.ID,
+		handoffDecideCommand(explicitGate, "cmd_decide_handoff_explicit", "approve"))
+	if err != nil {
+		t.Fatalf("approve explicit-resume gate: %v", err)
+	}
+	var explicitView protocol.GateSnapshot
+	if err := json.Unmarshal(explicitResp.Result, &explicitView); err != nil || explicitView.State != "consumed" {
+		t.Fatalf("explicit-resume result = %s err=%v", explicitResp.Result, err)
+	}
+	select {
+	case job := <-jobs:
+		if job.NativeSessionID != "session-explicit-7777" || job.GateID != explicitGate.ID {
+			t.Fatalf("explicit-resume job = %+v", job)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("explicit-resume handoff did not dispatch")
+	}
+
+	rejectGate, _ := proposeHandoffGate(t, e, func() protocol.HandoffDispatchProposal {
+		p := base
+		p.SessionMode = "resume"
+		p.Prompt = "应该被拒绝"
+		return p
+	}())
+	rejectResp, err := e.h.HandleDeviceCommand(ctx, dev.ID,
+		handoffDecideCommand(rejectGate, "cmd_decide_handoff_reject", "reject"))
+	if err != nil {
+		t.Fatalf("reject handoff gate: %v", err)
+	}
+	var rejectView protocol.GateSnapshot
+	if err := json.Unmarshal(rejectResp.Result, &rejectView); err != nil || rejectView.State != "rejected" {
+		t.Fatalf("reject result = %s err=%v", rejectResp.Result, err)
+	}
+	select {
+	case job := <-jobs:
+		t.Fatalf("rejected handoff executed: %+v", job)
+	case <-time.After(120 * time.Millisecond):
+	}
+	if got := e.gate(rejectGate.ID); got.State != "rejected" || got.ConsumedOp != "" {
+		t.Fatalf("rejected gate = %+v", got)
+	}
+	if got := e.runState(); got.Handoffs != 3 {
+		t.Fatalf("source run handoffs = %d, want 3 proposals counted", got.Handoffs)
+	}
+}
+
+func TestHandoffDispatchProposalBudgetStopAndValidation(t *testing.T) {
+	ctx := context.Background()
+
+	zero := int64(0)
+	noBudget := newTestEnv(t, nil, &LimitsInput{MaxHandoffs: &zero})
+	seedHandoffRoles(t, noBudget)
+	_, err := noBudget.h.ProposeHandoffDispatch(ctx, protocol.HandoffDispatchProposal{
+		MissionID: noBudget.mission.ID, RunID: noBudget.run.ID, TargetSlot: "executor",
+		Prompt: "budget exhausted",
+	})
+	requireProtocolCode(t, err, protocol.CodeBudgetExceeded)
+	if gates := noBudget.gates(); len(gates) != 0 {
+		t.Fatalf("budget-exhausted proposal created gates: %+v", gates)
+	}
+	if got := noBudget.runState(); got.Handoffs != 0 {
+		t.Fatalf("budget-exhausted run handoffs = %d, want 0", got.Handoffs)
+	}
+
+	one := int64(1)
+	limited := newTestEnv(t, nil, &LimitsInput{MaxHandoffs: &one})
+	seedHandoffRoles(t, limited)
+	gate, _ := proposeHandoffGate(t, limited, protocol.HandoffDispatchProposal{
+		MissionID: limited.mission.ID, RunID: limited.run.ID, TargetSlot: "executor",
+		Prompt: "first proposal",
+	})
+	if got := limited.runState(); got.Handoffs != 1 {
+		t.Fatalf("first proposal handoffs = %d, want 1", got.Handoffs)
+	}
+	_, err = limited.h.ProposeHandoffDispatch(ctx, protocol.HandoffDispatchProposal{
+		MissionID: limited.mission.ID, RunID: limited.run.ID, TargetSlot: "executor",
+		Prompt: "second proposal",
+	})
+	requireProtocolCode(t, err, protocol.CodeBudgetExceeded)
+	if _, err := limited.h.Stop(ctx, "invalidate pending handoff proposal"); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if got := limited.gate(gate.ID); got.State != "invalidated" {
+		t.Fatalf("pending handoff gate after stop = %+v, want invalidated", got)
+	}
+
+	valid := newTestEnv(t, nil, nil)
+	seedHandoffRoles(t, valid)
+	invalid := []struct {
+		name     string
+		proposal protocol.HandoffDispatchProposal
+		code     string
+	}{
+		{
+			name: "missing target role",
+			proposal: protocol.HandoffDispatchProposal{
+				MissionID: valid.mission.ID, RunID: valid.run.ID, TargetSlot: "ghost", Prompt: "x",
+			},
+			code: protocol.CodeDenied,
+		},
+		{
+			name: "empty prompt",
+			proposal: protocol.HandoffDispatchProposal{
+				MissionID: valid.mission.ID, RunID: valid.run.ID, TargetSlot: "executor", Prompt: "   ",
+			},
+			code: protocol.CodeInvalidArgument,
+		},
+		{
+			name: "invalid target slot",
+			proposal: protocol.HandoffDispatchProposal{
+				MissionID: valid.mission.ID, RunID: valid.run.ID, TargetSlot: "Bad Slot", Prompt: "x",
+			},
+			code: protocol.CodeInvalidArgument,
+		},
+		{
+			name: "invalid session mode",
+			proposal: protocol.HandoffDispatchProposal{
+				MissionID: valid.mission.ID, RunID: valid.run.ID, TargetSlot: "executor",
+				SessionMode: "auto", Prompt: "x",
+			},
+			code: protocol.CodeInvalidArgument,
+		},
+		{
+			name: "invalid permission tier",
+			proposal: protocol.HandoffDispatchProposal{
+				MissionID: valid.mission.ID, RunID: valid.run.ID, TargetSlot: "executor",
+				PermissionTier: "admin", Prompt: "x",
+			},
+			code: protocol.CodeInvalidArgument,
+		},
+		{
+			name: "unknown run",
+			proposal: protocol.HandoffDispatchProposal{
+				MissionID: valid.mission.ID, RunID: "run_missing", TargetSlot: "executor", Prompt: "x",
+			},
+			code: protocol.CodeNotFound,
+		},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := valid.h.ProposeHandoffDispatch(ctx, tc.proposal); err == nil {
+				t.Fatal("invalid proposal was accepted")
+			} else {
+				requireProtocolCode(t, err, tc.code)
+			}
+		})
+	}
+	if gates := valid.gates(); len(gates) != 0 {
+		t.Fatalf("invalid proposals created gates: %+v", gates)
+	}
+	if got := valid.runState(); got.Handoffs != 0 {
+		t.Fatalf("invalid proposals advanced handoff budget: %d", got.Handoffs)
+	}
+
+	disabled := newTestEnv(t, nil, nil)
+	if err := disabled.h.EnsureDefaultRoles(ctx, []protocol.RoleProfile{
+		{Slot: "reviewer", DisplayName: "评审", ColorToken: "purple", ProviderKind: "engine-b", Enabled: false},
+	}); err != nil {
+		t.Fatalf("seed disabled role: %v", err)
+	}
+	_, err = disabled.h.ProposeHandoffDispatch(ctx, protocol.HandoffDispatchProposal{
+		MissionID: disabled.mission.ID, RunID: disabled.run.ID, TargetSlot: "reviewer", Prompt: "x",
+	})
+	requireProtocolCode(t, err, protocol.CodeDenied)
+
+	archived := newTestEnv(t, nil, nil)
+	seedHandoffRoles(t, archived)
+	dev, _ := pairTestDevice(t, archived, "mac", "macos")
+	if _, err := archived.h.HandleDeviceCommand(ctx, dev.ID, protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "cmd_archive_handoff", Action: protocol.CommandArchiveMission,
+		ExpectedRev: archived.mission.Rev, MissionID: archived.mission.ID,
+	}); err != nil {
+		t.Fatalf("archive mission: %v", err)
+	}
+	_, err = archived.h.ProposeHandoffDispatch(ctx, protocol.HandoffDispatchProposal{
+		MissionID: archived.mission.ID, RunID: archived.run.ID, TargetSlot: "executor", Prompt: "x",
+	})
+	requireProtocolCode(t, err, protocol.CodeDenied)
+}
+
+func TestMCPHandoffPromptCreatesApprovalGateAndDispatches(t *testing.T) {
+	e := newTestEnv(t, nil, nil)
+	ctx := context.Background()
+	seedHandoffRoles(t, e)
+	dev, _ := pairTestDevice(t, e, "mac", "macos")
+	jobs := make(chan protocol.DispatchJob, 4)
+	e.h.SetDispatchHook(func(job protocol.DispatchJob) { jobs <- job })
+	pushes := make(chan protocol.EventView, 8)
+	e.h.SetPushEventHook(func(ev protocol.EventView) { pushes <- ev })
+
+	prompt := "请评审这次跨角色提案\n正文不进入推送"
+	receipt := e.call(protocol.ToolHandoff, map[string]any{
+		"target_slot": "reviewer", "objective_ref": "objective:mcp",
+		"artifact_ids": []string{}, "acceptance_ref": "acceptance:mcp",
+		"session_mode": "resume", "prompt": prompt,
+		"permission_tier": "readonly", "native_ref": "session-mcp-native",
+	})
+	if receipt.Status != protocol.StatusQueued || receipt.Error != nil {
+		t.Fatalf("prompt handoff receipt = %+v", receipt)
+	}
+	result := decodeResult(t, receipt)
+	gateID, _ := result["gate_id"].(string)
+	if gateID == "" || result["dispatch_kind"] != handoffDispatchKind {
+		t.Fatalf("prompt handoff result = %+v", result)
+	}
+	gate := e.gate(gateID)
+	if gate.Kind != "handoff" || gate.State != "pending_human" ||
+		gate.OwnerSession != e.attach.SessionID || gate.TurnID != e.attach.TurnID {
+		t.Fatalf("MCP prompt gate = %+v", gate)
+	}
+	var payload handoffDispatchPayload
+	if err := json.Unmarshal([]byte(gate.PayloadJSON), &payload); err != nil {
+		t.Fatalf("decode MCP handoff payload: %v", err)
+	}
+	if payload.TargetSlot != "reviewer" || payload.TargetProvider != "engine-b" ||
+		payload.SessionMode != "resume" || payload.PermissionTier != "readonly" ||
+		payload.Prompt != prompt || payload.NativeRef != "mcp-native" ||
+		payload.SourceSlot != "executor" || payload.Job.NativeSessionID != "session-mcp-native" {
+		t.Fatalf("MCP handoff payload = %+v", payload)
+	}
+	if got := e.runState(); got.Handoffs != 1 {
+		t.Fatalf("MCP prompt handoff handoffs = %d, want 1", got.Handoffs)
+	}
+	select {
+	case ev := <-pushes:
+		if ev.Kind != "gate.created" || ev.EntityRef != gateID || len(ev.Projection) != 0 ||
+			strings.Contains(fmt.Sprintf("%+v", ev), "正文不进入推送") {
+			t.Fatalf("MCP handoff push = %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("MCP prompt handoff did not push gate.created")
+	}
+	var card *store.Message
+	for _, msg := range e.messages() {
+		if msg.Kind == "gate.card" && msg.EntityRef == gateID {
+			copy := msg
+			card = &copy
+			break
+		}
+	}
+	if card == nil {
+		t.Fatal("MCP prompt handoff gate.card was not inserted")
+	}
+	var view GateView
+	if err := json.Unmarshal([]byte(card.BodyJSON), &view); err != nil || view.Reason != prompt {
+		t.Fatalf("MCP handoff gate card = %+v err=%v", view, err)
+	}
+	select {
+	case job := <-jobs:
+		t.Fatalf("MCP prompt handoff executed before approval: %+v", job)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	resp, err := e.h.HandleDeviceCommand(ctx, dev.ID,
+		handoffDecideCommand(gate, "cmd_decide_mcp_handoff", "approve"))
+	if err != nil {
+		t.Fatalf("approve MCP handoff gate: %v", err)
+	}
+	var decided protocol.GateSnapshot
+	if err := json.Unmarshal(resp.Result, &decided); err != nil || decided.State != "consumed" {
+		t.Fatalf("MCP handoff approval result = %s err=%v", resp.Result, err)
+	}
+	select {
+	case job := <-jobs:
+		if job.Prompt != prompt || job.Slot != "reviewer" || job.ProviderKind != "engine-b" ||
+			job.Permission != "readonly" || job.NativeSessionID != "session-mcp-native" ||
+			job.GateID != gateID {
+			t.Fatalf("approved MCP handoff job = %+v", job)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("approved MCP handoff did not dispatch")
+	}
+}
+
 func (e *testEnv) messages() []store.Message {
 	e.t.Helper()
 	var out []store.Message

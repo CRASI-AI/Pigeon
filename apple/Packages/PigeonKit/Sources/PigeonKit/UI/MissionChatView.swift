@@ -367,7 +367,10 @@ struct MissionChatView: View {
                             MessageRow(
                                 store: store,
                                 message: message,
-                                containerWidth: containerWidth
+                                containerWidth: containerWidth,
+                                onForward: { role, text in
+                                    forwardMessage(text, to: role)
+                                }
                             )
                             .id(message.id)
                         }
@@ -790,6 +793,17 @@ struct MissionChatView: View {
         composerError = nil
     }
 
+    /// Fill the shared composer from one AI reply without touching the
+    /// human's current session-mode or permission selection. Sending still
+    /// requires the normal explicit tap so a forward can never auto-dispatch.
+    private func forwardMessage(_ text: String, to role: RoleProfile) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              ComposerRouting.isExecutionEngineReady(role.providerKind) else { return }
+        selectTarget(.role(slot: role.slot), role: role)
+        draft = trimmed
+    }
+
     private func synchronizeComposerContext(reset: Bool = false) {
         if reset {
             draft = ""
@@ -905,10 +919,43 @@ struct MissionChatView: View {
     }
 }
 
+enum HandoffQuickForward {
+    /// Enabled seats whose engine has a registered downlink executor, in the
+    /// same display order used by the composer capsules.
+    static func eligibleRoles(_ roles: [RoleProfile]) -> [RoleProfile] {
+        roles.filter { role in
+            role.enabled && ComposerRouting.isExecutionEngineReady(role.providerKind)
+        }.sorted { lhs, rhs in
+            if lhs.sortOrder != rhs.sortOrder { return lhs.sortOrder < rhs.sortOrder }
+            if lhs.slot != rhs.slot { return lhs.slot < rhs.slot }
+            return lhs.displayName < rhs.displayName
+        }
+    }
+
+    /// The reply body that should become the next dispatch prompt. Progress
+    /// uses its text, done uses its outcome; other kinds (including human
+    /// messages and gate cards) are not quick-forward sources.
+    static func bodyText(for message: MessageView) -> String? {
+        let raw: String?
+        switch message.kind {
+        case PigeonMessageKind.reportDone:
+            raw = message.reportDoneBody?.outcome
+        case PigeonMessageKind.reportProgress:
+            raw = message.reportProgressBody?.text
+        default:
+            raw = nil
+        }
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+}
+
 private struct MessageRow: View {
     @ObservedObject var store: PigeonStore
     let message: MessageView
     let containerWidth: CGFloat
+    let onForward: (RoleProfile, String) -> Void
 
     private let avatarSize: CGFloat = 26
     private let avatarGap: CGFloat = 8
@@ -1000,14 +1047,19 @@ private struct MessageRow: View {
             messageContent
                 .frame(maxWidth: .infinity, alignment: .leading)
         } else {
-            messageContent
-                .padding(.horizontal, 12)
-                .padding(.vertical, 9)
-                .background(bubbleColor, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .stroke(bubbleStroke, lineWidth: 1)
-                )
+            VStack(alignment: .leading, spacing: 6) {
+                messageContent
+                if canQuickForward {
+                    quickForwardControl
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(bubbleColor, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .stroke(bubbleStroke, lineWidth: 1)
+            )
         }
     }
 
@@ -1019,11 +1071,63 @@ private struct MessageRow: View {
         author.isHuman ? Color.accentColor.opacity(0.28) : roleColor.opacity(0.20)
     }
 
+    private var quickForwardRoles: [RoleProfile] {
+        HandoffQuickForward.eligibleRoles(store.roles)
+    }
+
+    private var quickForwardBody: String? {
+        guard !author.isHuman else { return nil }
+        return HandoffQuickForward.bodyText(for: message)
+    }
+
+    private var canQuickForward: Bool {
+        quickForwardBody != nil && !quickForwardRoles.isEmpty
+    }
+
+    private var isArchivedMission: Bool {
+        store.missions.first(where: { mission in mission.id == message.missionID })?.state == "archived"
+    }
+
+    private var quickForwardControl: some View {
+        HStack(spacing: 0) {
+            Spacer(minLength: 0)
+            Menu {
+                ForEach(quickForwardRoles) { role in
+                    Button {
+                        if let body = quickForwardBody {
+                            onForward(role, body)
+                        }
+                    } label: {
+                        Label(
+                            "@\(HumanPresentation.roleDisplayName(slot: role.slot, roles: store.roles))",
+                            systemImage: "person.crop.circle"
+                        )
+                    }
+                }
+            } label: {
+                Label("转派给…", systemImage: "arrowshape.turn.up.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color.secondary.opacity(0.10), in: Capsule())
+                    .overlay(Capsule().stroke(Color.secondary.opacity(0.18), lineWidth: 1))
+            }
+            .menuIndicator(.hidden)
+            .fixedSize(horizontal: true, vertical: false)
+            .disabled(!store.canWrite || isArchivedMission)
+            .help("把这条回复填入底部输入栏并选择转派角色，不会直接发送")
+            .accessibilityLabel("转派给其他角色")
+        }
+    }
+
     @ViewBuilder
     private var messageContent: some View {
         switch message.kind {
         case PigeonMessageKind.gateCard:
-            if store.gate(for: message)?.kind == "risk" {
+            if store.gate(for: message)?.kind == "handoff" {
+                HandoffDispatchGateCardView(store: store, message: message)
+            } else if store.gate(for: message)?.kind == "risk" {
                 ElevatedRiskGateCardView(store: store, message: message)
             } else {
                 GateCardView(store: store, message: message)

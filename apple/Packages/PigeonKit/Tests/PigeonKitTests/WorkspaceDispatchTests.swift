@@ -835,4 +835,190 @@ final class WorkspaceDispatchTests: XCTestCase {
         XCTAssertEqual(details?.nativeSessionID, "session-alpha")
         XCTAssertNil(reportDoneMessage(outcome: "ok").dispatchDisplayDetails)
     }
+
+    func testHandoffGateSnapshotDecodesOptionalFieldsAndLegacyProposalRef() throws {
+        let modernJSON = """
+        {
+          "gate_id": "gate_h_modern",
+          "mission_id": "mis_alpha",
+          "kind": "handoff",
+          "state": "pending_human",
+          "rev": 1,
+          "blocked": true,
+          "subject": "subject-modern",
+          "question": "批准提案？",
+          "reason": "完整提示词正文",
+          "reply_text": "",
+          "selected_option": "",
+          "target_slot": "executor",
+          "target_provider": "dsf",
+          "session_mode": "resume",
+          "permission_tier": "workspace",
+          "task_summary": "施工单摘要",
+          "prompt_preview": "完整提示词正文",
+          "source_slot": "orchestrator",
+          "native_ref": "existing-123"
+        }
+        """
+        let modern = try JSONDecoder().decode(
+            GateSnapshot.self, from: Data(modernJSON.utf8)
+        )
+        XCTAssertEqual(modern.kind, "handoff")
+        XCTAssertEqual(modern.targetSlot, "executor")
+        XCTAssertEqual(modern.targetProvider, "dsf")
+        XCTAssertEqual(modern.sessionMode, "resume")
+        XCTAssertEqual(modern.permissionTier, "workspace")
+        XCTAssertEqual(modern.taskSummary, "施工单摘要")
+        XCTAssertEqual(modern.promptPreview, "完整提示词正文")
+        XCTAssertEqual(modern.sourceSlot, "orchestrator")
+        XCTAssertEqual(modern.nativeRef, "existing-123")
+
+        let roles = [
+            RoleProfile(slot: "executor", displayName: "执行官", providerKind: "dsf"),
+            RoleProfile(slot: "reviewer", displayName: "评审", providerKind: "codex"),
+        ]
+        XCTAssertEqual(
+            HandoffDispatchPresentation.targetSlot(for: modern), "executor"
+        )
+        XCTAssertEqual(
+            HandoffDispatchPresentation.targetLabel(
+                slot: "executor", provider: "dsf", roles: roles
+            ),
+            "执行官 · DSF"
+        )
+        XCTAssertEqual(
+            HandoffDispatchPresentation.sessionModeLabel(
+                HandoffDispatchPresentation.sessionMode(for: modern)
+            ),
+            "续接当前会话"
+        )
+        XCTAssertEqual(
+            HandoffDispatchPresentation.permissionLabel(
+                HandoffDispatchPresentation.permissionTier(for: modern)
+            ),
+            "工作区读写"
+        )
+        XCTAssertEqual(
+            HandoffDispatchPresentation.taskSummary(for: modern),
+            "施工单摘要"
+        )
+        XCTAssertEqual(
+            HandoffDispatchPresentation.fullPrompt(for: modern),
+            "完整提示词正文"
+        )
+        XCTAssertEqual(HandoffDispatchPresentation.sessionModeLabel("new"), "新开干净会话")
+        XCTAssertEqual(HandoffDispatchPresentation.permissionLabel("readonly"), "只读")
+        XCTAssertEqual(
+            HandoffDispatchPresentation.permissionLabel("elevated_once"), "单次提权"
+        )
+        XCTAssertTrue(HandoffDispatchPresentation.permissionIsElevated("elevated_once"))
+        XCTAssertFalse(HandoffDispatchPresentation.permissionIsElevated("readonly"))
+
+        // Older servers only send question/reason/proposal_ref. The new
+        // client must decode them and recover the structured display values
+        // from the proposal reference without failing the JSON decode.
+        let legacyJSON = """
+        {
+          "gate_id": "gate_h_legacy",
+          "mission_id": "mis_alpha",
+          "kind": "handoff",
+          "state": "pending_human",
+          "rev": 1,
+          "blocked": true,
+          "subject": "subject-legacy",
+          "question": "旧提案标题",
+          "reason": "旧完整提示词",
+          "proposal_ref": "handoff_dispatch|target_slot=reviewer|target_provider=codex|session_mode=new|permission_tier=readonly|source_slot=orchestrator|native_ref=new",
+          "reply_text": "",
+          "selected_option": ""
+        }
+        """
+        let legacy = try JSONDecoder().decode(
+            GateSnapshot.self, from: Data(legacyJSON.utf8)
+        )
+        XCTAssertNil(legacy.targetSlot)
+        XCTAssertNil(legacy.promptPreview)
+        XCTAssertEqual(HandoffDispatchPresentation.targetSlot(for: legacy), "reviewer")
+        XCTAssertEqual(HandoffDispatchPresentation.targetProvider(for: legacy), "codex")
+        XCTAssertEqual(HandoffDispatchPresentation.sessionMode(for: legacy), "new")
+        XCTAssertEqual(HandoffDispatchPresentation.permissionTier(for: legacy), "readonly")
+        XCTAssertEqual(
+            HandoffDispatchPresentation.sourceSlot(for: legacy), "orchestrator"
+        )
+        XCTAssertEqual(
+            HandoffDispatchPresentation.sessionModeLabel(
+                HandoffDispatchPresentation.sessionMode(for: legacy)
+            ),
+            "新开干净会话"
+        )
+        XCTAssertEqual(
+            HandoffDispatchPresentation.permissionLabel(
+                HandoffDispatchPresentation.permissionTier(for: legacy)
+            ),
+            "只读"
+        )
+        XCTAssertEqual(HandoffDispatchPresentation.taskSummary(for: legacy), "旧提案标题")
+        XCTAssertEqual(
+            HandoffDispatchPresentation.fullPrompt(for: legacy), "旧完整提示词"
+        )
+        XCTAssertEqual(
+            HandoffDispatchPresentation.targetLabel(
+                slot: "reviewer", provider: "codex", roles: roles
+            ),
+            "评审 · Codex"
+        )
+    }
+
+    func testHandoffQuickForwardFiltersSeatsAndExtractsReplyBody() {
+        let roles = [
+            makeRole(slot: "reviewer", name: "评审", providerKind: "unknown", sortOrder: 0),
+            makeRole(
+                slot: "disabled", name: "停用", providerKind: "codex",
+                sortOrder: 1, enabled: false
+            ),
+            makeRole(slot: "orchestrator", name: "大脑", providerKind: "codex", sortOrder: 1),
+            makeRole(slot: "executor", name: "执行官", providerKind: "dsf", sortOrder: 2),
+            makeRole(slot: "mapper", name: "测绘", providerKind: "mcode", sortOrder: 3),
+        ]
+        XCTAssertEqual(
+            HandoffQuickForward.eligibleRoles(roles).map(\.slot),
+            ["orchestrator", "executor", "mapper"]
+        )
+
+        let done = reportDoneMessage(outcome: "  \n 最终结论 \n ")
+        XCTAssertEqual(HandoffQuickForward.bodyText(for: done), "最终结论")
+        let progress = MessageView(
+            id: "msg_progress_forward", missionID: "mis_alpha", runID: "run_1",
+            sessionID: nil, turnID: nil, authorID: "executor",
+            kind: PigeonMessageKind.reportProgress,
+            body: .object([
+                "kind": .string("progress"),
+                "phase": .string("执行"),
+                "text": .string(" 正在复核 "),
+            ]),
+            entityRef: nil, replyTo: nil, opID: nil,
+            createdAt: "2026-12-27T08:00:08Z"
+        )
+        XCTAssertEqual(HandoffQuickForward.bodyText(for: progress), "正在复核")
+
+        let human = MessageView(
+            id: "msg_human_forward", missionID: "mis_alpha", runID: nil,
+            sessionID: nil, turnID: nil, authorID: "device:mac",
+            kind: PigeonMessageKind.chatHuman,
+            body: .object(["text": .string("你好")]),
+            entityRef: nil, replyTo: nil, opID: nil,
+            createdAt: "2026-12-27T08:00:09Z"
+        )
+        XCTAssertNil(HandoffQuickForward.bodyText(for: human))
+        let gateCard = MessageView(
+            id: "msg_gate_forward", missionID: "mis_alpha", runID: nil,
+            sessionID: nil, turnID: nil, authorID: "hub:handoff",
+            kind: PigeonMessageKind.gateCard,
+            body: .object(["gate_id": .string("gate_h")]),
+            entityRef: "gate_h", replyTo: nil, opID: nil,
+            createdAt: "2026-12-27T08:00:10Z"
+        )
+        XCTAssertNil(HandoffQuickForward.bodyText(for: gateCard))
+        XCTAssertNil(HandoffQuickForward.bodyText(for: reportDoneMessage(outcome: "   ")))
+    }
 }

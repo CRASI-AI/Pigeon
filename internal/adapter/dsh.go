@@ -16,6 +16,13 @@ type DSHRunner struct {
 	Bin string
 }
 
+// dshCredentialPatchYAML enables the local credential store plugin for the
+// lifetime of one headless invocation. The installed headless profile ships
+// with credentials disabled; reading the existing local credentials file is
+// still the standard non-destructive login path, so the patch only flips the
+// plugin flag and never writes any global configuration.
+const dshCredentialPatchYAML = "- id: credentials\n  disabled: false\n"
+
 func NewDSHRunner(bin string) *DSHRunner {
 	return &DSHRunner{Bin: strings.TrimSpace(bin)}
 }
@@ -73,6 +80,62 @@ func (r *DSHRunner) Arguments(spec DispatchSpec) ([]string, error) {
 	return args, nil
 }
 
+// argumentsWithCredentialPatch attaches the temporary credential overlay as
+// a launcher flag after --json. Arguments itself stays pure and unchanged so
+// the verified headless argv layout remains directly testable.
+func (r *DSHRunner) argumentsWithCredentialPatch(args []string, patchPath string) []string {
+	if strings.TrimSpace(patchPath) == "" {
+		return args
+	}
+	insertAt := len(args)
+	for i, arg := range args {
+		if arg == "--json" {
+			insertAt = i + 1
+			break
+		}
+	}
+	out := make([]string, 0, len(args)+2)
+	out = append(out, args[:insertAt]...)
+	out = append(out, "--patch", patchPath)
+	out = append(out, args[insertAt:]...)
+	return out
+}
+
+// createDSHCredentialPatch writes the minimal overlay to a private file owned
+// by this process. The mode is explicitly 0600 (CreateTemp already uses 0600
+// as a birthday protection, but the requirement is part of the safety
+// contract). Any failure removes the partially written file before return.
+func createDSHCredentialPatch() (string, error) {
+	tmp, err := os.CreateTemp("", "pigeon-dsh-cred-*.yml")
+	if err != nil {
+		return "", err
+	}
+	path := tmp.Name()
+	keep := false
+	defer func() {
+		if !keep {
+			_ = os.Remove(path)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return "", err
+	}
+	if _, err := tmp.WriteString(dshCredentialPatchYAML); err != nil {
+		_ = tmp.Close()
+		return "", err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		return "", err
+	}
+	keep = true
+	return path, nil
+}
+
 func (r *DSHRunner) Run(ctx context.Context, spec DispatchSpec, sink EventSink) (RunOutcome, error) {
 	outcome := RunOutcome{}
 	args, err := r.Arguments(spec)
@@ -85,6 +148,13 @@ func (r *DSHRunner) Run(ctx context.Context, spec DispatchSpec, sink EventSink) 
 		sink.OnFailed("WORKSPACE_UNAVAILABLE", err.Error())
 		return outcome, err
 	}
+	patchPath, err := createDSHCredentialPatch()
+	if err != nil {
+		sink.OnFailed("SPAWN_FAILED", "无法准备 DSF 临时凭证补丁")
+		return outcome, err
+	}
+	defer func() { _ = os.Remove(patchPath) }()
+	args = r.argumentsWithCredentialPatch(args, patchPath)
 	cmd := exec.Command(r.binary(), args...)
 	cmd.Dir = spec.PrimaryPath
 	cmd.Env = childEnvironment(false, "")

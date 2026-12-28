@@ -221,6 +221,11 @@ type Handoff struct {
 	ArtifactIDs   []string `json:"artifact_ids"`
 	AcceptanceRef string   `json:"acceptance_ref"`
 	SessionMode   string   `json:"session_mode"`
+	// Prompt turns the Wave 1 artifact-only handoff into a cross-role
+	// dispatch proposal. It is optional so existing callers remain valid.
+	Prompt         string `json:"prompt,omitempty"`
+	PermissionTier string `json:"permission_tier,omitempty"`
+	NativeRef      string `json:"native_ref,omitempty"`
 }
 
 // RPCRequest is the UDS-local wrapper around an MCP tool call. Arguments stays

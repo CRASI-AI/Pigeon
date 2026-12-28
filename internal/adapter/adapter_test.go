@@ -1216,6 +1216,8 @@ type fakeHub struct {
 
 	acquireErr error
 	acquireFn  func() (protocol.WorkspaceLease, error)
+	doneErr    error
+	proposeErr error
 
 	acquireCalls int
 	releaseCalls int
@@ -1225,6 +1227,7 @@ type fakeHub struct {
 	artifacts    []protocol.RunArtifactInput
 	nativeRefs   []string
 	finished     []protocol.ExecutionFinish
+	proposals    []protocol.HandoffDispatchProposal
 
 	dispatchHook     func(protocol.DispatchJob)
 	stopHook         func()
@@ -1288,8 +1291,9 @@ func (h *fakeHub) ReportExecutionProgress(_ context.Context, report protocol.Run
 func (h *fakeHub) ReportExecutionDone(_ context.Context, report protocol.RunDoneReport) error {
 	h.mu.Lock()
 	h.done = append(h.done, report)
+	err := h.doneErr
 	h.mu.Unlock()
-	return nil
+	return err
 }
 func (h *fakeHub) ReportExecutionFailed(_ context.Context, report protocol.RunFailedReport) error {
 	h.mu.Lock()
@@ -1303,6 +1307,16 @@ func (h *fakeHub) StoreExecutionArtifact(_ context.Context, in protocol.RunArtif
 	id := "art_" + strconv.Itoa(len(h.artifacts))
 	h.mu.Unlock()
 	return id, nil
+}
+func (h *fakeHub) ProposeHandoffDispatch(_ context.Context, proposal protocol.HandoffDispatchProposal) (string, error) {
+	h.mu.Lock()
+	h.proposals = append(h.proposals, proposal)
+	err := h.proposeErr
+	h.mu.Unlock()
+	if err != nil {
+		return "", err
+	}
+	return "gate_fake", nil
 }
 func (h *fakeHub) SetDispatchHook(fn func(protocol.DispatchJob)) { h.dispatchHook = fn }
 func (h *fakeHub) SetStopHook(fn func())                         { h.stopHook = fn }
@@ -1515,4 +1529,250 @@ func TestProgressThrottleUsesInjectedClock(t *testing.T) {
 	if len(hub.progress) != 2 || hub.progress[0].Text != "first" || hub.progress[1].Text != "third" {
 		t.Fatalf("throttled progress = %+v", hub.progress)
 	}
+}
+
+func TestDSHRunnerCredentialPatchIsPrivateAndAlwaysRemoved(t *testing.T) {
+	const capture = `previous=""
+for arg in "$@"; do
+  if [ "$previous" = "--patch" ]; then
+    patch="$arg"
+    printf '%s' "$patch" > patch-path.txt
+    cat "$patch" > patch-content.txt
+    ls -l "$patch" | cut -c1-10 > patch-mode.txt
+    break
+  fi
+  previous="$arg"
+done
+`
+	cases := []struct {
+		name    string
+		script  string
+		wantErr bool
+	}{
+		{
+			name: "success",
+			script: "#!/bin/sh\n" + capture +
+				`printf '%s\n' '{"type":"final","sessionId":"session-patch","reason":{"kind":"completed"},"text":"ok"}'` + "\n",
+		},
+		{
+			name: "failure",
+			script: "#!/bin/sh\n" + capture +
+				`printf '%s\n' '{"type":"final","sessionId":"session-patch","reason":{"kind":"error","error":{"message":"provider offline","code":"UNAVAILABLE"}},"text":""}'` + "\n" +
+				"exit 1\n",
+			wantErr: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			workspace := filepath.Join(base, "workspace")
+			if err := os.MkdirAll(workspace, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			script := writeExecutable(t, base, "fake-dsh-cred", tc.script)
+			runner := NewDSHRunner(script)
+			spec := DispatchSpec{
+				PrimaryPath: workspace, Permission: PermissionReadOnly, Prompt: "probe credentials",
+			}
+			args, err := runner.Arguments(spec)
+			if err != nil {
+				t.Fatalf("Arguments: %v", err)
+			}
+			for _, arg := range args {
+				if arg == "--patch" {
+					t.Fatalf("pure Arguments must not depend on a temporary patch: %v", args)
+				}
+			}
+			sink := &recordingSink{}
+			_, runErr := runner.Run(context.Background(), spec, sink)
+			if tc.wantErr && runErr == nil {
+				t.Fatal("expected the failing DSF invocation to report an error")
+			}
+			if !tc.wantErr && runErr != nil {
+				t.Fatalf("Run: %v", runErr)
+			}
+			patchPath := strings.TrimSpace(readTestFile(t, filepath.Join(workspace, "patch-path.txt")))
+			if patchPath == "" {
+				t.Fatal("fake dsh did not record a --patch argument")
+			}
+			if baseName := filepath.Base(patchPath); !strings.HasPrefix(baseName, "pigeon-dsh-cred-") ||
+				!strings.HasSuffix(baseName, ".yml") {
+				t.Fatalf("unexpected patch filename %q", patchPath)
+			}
+			if got := readTestFile(t, filepath.Join(workspace, "patch-content.txt")); got != dshCredentialPatchYAML {
+				t.Fatalf("patch content = %q, want %q", got, dshCredentialPatchYAML)
+			}
+			got := strings.TrimSpace(readTestFile(t, filepath.Join(workspace, "patch-mode.txt")))
+			// macOS ls appends "@"/"+" when the temp file carries extended
+			// attributes; the permission triples are the first ten columns.
+			if len(got) > 10 {
+				got = got[:10]
+			}
+			if got != "-rw-------" {
+				t.Fatalf("patch mode = %q, want private 0600", got)
+			}
+			if _, statErr := os.Stat(patchPath); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("temporary patch was not removed: path=%q err=%v", patchPath, statErr)
+			}
+		})
+	}
+}
+
+func TestExtractDispatchProposalsParsesPigeonFencesWithinBounds(t *testing.T) {
+	fence := func(lang, body string) string {
+		return "```" + lang + "\n" + body + "\n```"
+	}
+	text := "先说结论。\n\n" +
+		fence("json", `{"target_slot":"wrong","prompt":"must be ignored"}`) + "\n\n" +
+		fence("pigeon-dispatch", `{
+  "target_slot": "executor",
+  "session_mode": "resume",
+  "permission_tier": "workspace",
+  "title": "施工单",
+  "prompt": "修复跨角色派发",
+  "native_ref": "session-abc"
+}`) + "\n\n" +
+		fence("pigeon-dispatch", `{"target_slot":"broken"`) + "\n"
+	got := ExtractDispatchProposals(text)
+	if len(got) != 1 {
+		t.Fatalf("proposals = %+v, want exactly one", got)
+	}
+	proposal := got[0]
+	if proposal.TargetSlot != "executor" || proposal.SessionMode != "resume" ||
+		proposal.PermissionTier != "workspace" || proposal.Title != "施工单" ||
+		proposal.Prompt != "修复跨角色派发" || proposal.NativeSessionID != "session-abc" {
+		t.Fatalf("proposal = %+v", proposal)
+	}
+	if proposal.MissionID != "" || proposal.RunID != "" || proposal.SourceSlot != "" ||
+		proposal.SourceSessionID != "" {
+		t.Fatalf("extractor must not invent execution identity: %+v", proposal)
+	}
+
+	defaults := ExtractDispatchProposals(fence("PIGEON-DISPATCH", `{"target_slot":"reviewer","prompt":"  inspect  "}`))
+	if len(defaults) != 1 {
+		t.Fatalf("default proposal = %+v", defaults)
+	}
+	if defaults[0].SessionMode != protocol.HandoffSessionResume ||
+		defaults[0].PermissionTier != protocol.HandoffPermissionReadOnly ||
+		defaults[0].Prompt != "inspect" {
+		t.Fatalf("defaults = %+v", defaults[0])
+	}
+	tilde := "~~~pigeon-dispatch\n{\"target_slot\":\"mapper\",\"prompt\":\"map it\"}\n~~~"
+	if mapped := ExtractDispatchProposals(tilde); len(mapped) != 1 || mapped[0].TargetSlot != "mapper" {
+		t.Fatalf("tilde fence proposal = %+v", mapped)
+	}
+
+	invalid := fence("pigeon-dispatch", `{"target_slot":"executor"}`) + "\n" +
+		fence("pigeon-dispatch", `not json`) + "\n" +
+		fence("pigeon-dispatch", `{"prompt":"missing slot"}`) + "\n" +
+		"```pigeon-dispatch\n{\"target_slot\":\"executor\",\"prompt\":\"unterminated\"}\n"
+	if got := ExtractDispatchProposals(invalid); len(got) != 0 {
+		t.Fatalf("incomplete blocks leaked proposals: %+v", got)
+	}
+
+	var many strings.Builder
+	for i := 0; i < 5; i++ {
+		many.WriteString(fence("pigeon-dispatch",
+			`{"target_slot":"executor","prompt":"prompt-`+strconv.Itoa(i)+`"}`))
+		many.WriteString("\n")
+	}
+	bounded := ExtractDispatchProposals(many.String())
+	if len(bounded) != maxDispatchProposalsPerReply {
+		t.Fatalf("proposal count = %d, want %d", len(bounded), maxDispatchProposalsPerReply)
+	}
+	for i, proposal := range bounded {
+		if want := "prompt-" + strconv.Itoa(i); proposal.Prompt != want {
+			t.Fatalf("proposal %d prompt = %q, want %q", i, proposal.Prompt, want)
+		}
+	}
+}
+
+func TestManagerProposesHandoffOnlyAfterSuccessfulDoneReport(t *testing.T) {
+	workspace := t.TempDir()
+	hub := newFakeHub(protocol.WorkspaceBinding{
+		WorkspaceKey: "repo:test", PrimaryPath: workspace,
+	})
+	block := "```pigeon-dispatch\n" +
+		`{"target_slot":"reviewer","session_mode":"new","permission_tier":"readonly","title":"复核","prompt":"请评审这次改动"}` +
+		"\n```"
+	longSummary := strings.Repeat("长输出内容", 1200) + "\n" + block
+	manager := NewManager(hub, ManagerOptions{ProgressEvery: time.Hour})
+	manager.Register(&funcRunner{kind: "engine-a", run: func(_ context.Context, _ DispatchSpec, sink EventSink) (RunOutcome, error) {
+		sink.OnDone(longSummary)
+		return RunOutcome{Summary: longSummary}, nil
+	}})
+	manager.HandleDispatch(baseJob("readonly"))
+	waitForAdapter(t, 3*time.Second, "done report and dispatch proposal", func() bool {
+		hub.mu.Lock()
+		defer hub.mu.Unlock()
+		return len(hub.done) == 1 && len(hub.proposals) == 1
+	})
+	hub.mu.Lock()
+	done := hub.done[0]
+	proposal := hub.proposals[0]
+	hub.mu.Unlock()
+	if !strings.Contains(done.Summary, "全文见只读产物卡") {
+		t.Fatalf("long reply was not bounded in chat: %q", done.Summary)
+	}
+	if proposal.MissionID != "mis_test" || proposal.RunID != "run_test" ||
+		proposal.SourceSessionID != "ses_fake" || proposal.SourceSlot != "executor" {
+		t.Fatalf("proposal identity = %+v", proposal)
+	}
+	if proposal.TargetSlot != "reviewer" || proposal.SessionMode != "new" ||
+		proposal.PermissionTier != "readonly" || proposal.Prompt != "请评审这次改动" ||
+		proposal.Title != "复核" {
+		t.Fatalf("proposal fields = %+v", proposal)
+	}
+}
+
+func TestManagerSkipsProposalsWhenDoneReportFailsOrProposalIsRejected(t *testing.T) {
+	workspace := t.TempDir()
+	block := "```pigeon-dispatch\n" +
+		`{"target_slot":"reviewer","prompt":"请评审"}` + "\n```"
+
+	t.Run("done report failure", func(t *testing.T) {
+		hub := newFakeHub(protocol.WorkspaceBinding{
+			WorkspaceKey: "repo:test", PrimaryPath: workspace,
+		})
+		hub.doneErr = errors.New("done could not be stored")
+		manager := NewManager(hub, ManagerOptions{})
+		manager.Register(&funcRunner{kind: "engine-a", run: func(_ context.Context, _ DispatchSpec, sink EventSink) (RunOutcome, error) {
+			sink.OnDone("reply\n" + block)
+			return RunOutcome{Summary: "reply\n" + block}, nil
+		}})
+		manager.HandleDispatch(baseJob("readonly"))
+		waitForAdapter(t, 2*time.Second, "failed done report", func() bool {
+			hub.mu.Lock()
+			defer hub.mu.Unlock()
+			return len(hub.done) == 1
+		})
+		hub.mu.Lock()
+		defer hub.mu.Unlock()
+		if len(hub.proposals) != 0 {
+			t.Fatalf("proposals were opened after done failure: %+v", hub.proposals)
+		}
+	})
+
+	t.Run("proposal rejected quietly", func(t *testing.T) {
+		hub := newFakeHub(protocol.WorkspaceBinding{
+			WorkspaceKey: "repo:test", PrimaryPath: workspace,
+		})
+		hub.proposeErr = protocol.E(protocol.CodeDenied, "target role is not enabled")
+		manager := NewManager(hub, ManagerOptions{})
+		manager.Register(&funcRunner{kind: "engine-a", run: func(_ context.Context, _ DispatchSpec, sink EventSink) (RunOutcome, error) {
+			sink.OnDone("reply\n" + block)
+			return RunOutcome{}, nil
+		}})
+		manager.HandleDispatch(baseJob("readonly"))
+		waitForAdapter(t, 2*time.Second, "done with rejected proposal", func() bool {
+			hub.mu.Lock()
+			defer hub.mu.Unlock()
+			return len(hub.done) == 1 && len(hub.proposals) == 1
+		})
+		hub.mu.Lock()
+		defer hub.mu.Unlock()
+		if len(hub.done) != 1 || len(hub.proposals) != 1 {
+			t.Fatalf("done=%d proposals=%d", len(hub.done), len(hub.proposals))
+		}
+	})
 }

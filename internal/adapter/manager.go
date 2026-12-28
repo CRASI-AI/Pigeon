@@ -34,6 +34,7 @@ type Hub interface {
 	ReportExecutionDone(ctx context.Context, report protocol.RunDoneReport) error
 	ReportExecutionFailed(ctx context.Context, report protocol.RunFailedReport) error
 	StoreExecutionArtifact(ctx context.Context, in protocol.RunArtifactInput) (string, error)
+	ProposeHandoffDispatch(ctx context.Context, proposal protocol.HandoffDispatchProposal) (string, error)
 }
 
 // HookRegistrar is implemented by core.Hub. Attach is a no-op returning false
@@ -552,6 +553,7 @@ func (s *runSink) OnDone(summary string) {
 	if summary == "" {
 		summary = "执行完成（未返回文本答复）"
 	}
+	originalSummary := summary
 	s.mu.Lock()
 	ids := append([]string(nil), s.artifactIDs...)
 	s.mu.Unlock()
@@ -589,11 +591,29 @@ func (s *runSink) OnDone(summary string) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), defaultReportTimeout)
 	defer cancel()
-	_ = s.hub.ReportExecutionDone(ctx, protocol.RunDoneReport{
+	if err := s.hub.ReportExecutionDone(ctx, protocol.RunDoneReport{
 		MissionID: s.job.MissionID, RunID: s.job.RunID, OperationID: s.job.OperationID,
 		SessionID: s.session.SessionID, AuthorID: s.authorID(), Summary: summary,
 		ArtifactIDs: ids,
-	})
+	}); err != nil {
+		// The final answer did not land. Never open proposal cards for an
+		// execution whose result the group never received.
+		return
+	}
+	// Extract from the full original answer, not the chat-bounded summary:
+	// a long execution can end with a proposal block that would otherwise be
+	// cut off by the 4000-byte chat limit.
+	for _, proposal := range ExtractDispatchProposals(originalSummary) {
+		proposal.MissionID = s.job.MissionID
+		proposal.RunID = s.job.RunID
+		proposal.SourceSessionID = s.session.SessionID
+		proposal.SourceSlot = s.job.Slot
+		proposalCtx, proposalCancel := context.WithTimeout(context.Background(), defaultReportTimeout)
+		// A rejected proposal must stay quiet and must never undo the final
+		// reply that was already committed above.
+		_, _ = s.hub.ProposeHandoffDispatch(proposalCtx, proposal)
+		proposalCancel()
+	}
 }
 
 func (s *runSink) OnFailed(code, message string) {

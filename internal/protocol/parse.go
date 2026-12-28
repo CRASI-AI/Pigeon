@@ -237,8 +237,27 @@ func DecodeRequest(tool string, raw []byte) (*Request, *Error) {
 		if b.SessionMode != "new" && b.SessionMode != "resume" {
 			return nil, E(CodeInvalidArgument, "session_mode must be new or resume")
 		}
-		if !validUniqueRefs(b.ArtifactIDs, 1, 64) {
-			return nil, E(CodeInvalidArgument, "handoff requires one or more unique artifact_ids")
+		if len(b.Prompt) > MaxHandoffPromptBytes {
+			return nil, E(CodeInvalidArgument, "handoff prompt is too long")
+		}
+		switch strings.ToLower(strings.TrimSpace(b.PermissionTier)) {
+		case "", HandoffPermissionReadOnly, HandoffPermissionWorkspace, HandoffPermissionElevatedOnce:
+		default:
+			return nil, E(CodeInvalidArgument, "permission_tier must be readonly, workspace, or elevated_once")
+		}
+		if b.NativeRef != "" && !ValidNativeSessionRef(b.NativeRef) {
+			return nil, E(CodeInvalidArgument, "native_ref is invalid")
+		}
+		promptMode := strings.TrimSpace(b.Prompt) != ""
+		if promptMode {
+			// A prompt-based proposal still accepts attached evidence, but
+			// evidence is no longer mandatory. The legacy artifact-only
+			// Wave 1 contract keeps its stricter requirement below.
+			if !validUniqueRefs(b.ArtifactIDs, 0, 64) {
+				return nil, E(CodeInvalidArgument, "handoff artifact_ids must be unique safe references")
+			}
+		} else if !validUniqueRefs(b.ArtifactIDs, 1, 64) {
+			return nil, E(CodeInvalidArgument, "handoff requires prompt or one or more unique artifact_ids")
 		}
 		req.Body = &b
 	}

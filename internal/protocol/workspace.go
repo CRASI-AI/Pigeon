@@ -19,6 +19,38 @@ const (
 	WorkspacePermissionWorkspace = "workspace"
 )
 
+const (
+	HandoffSessionResume = "resume"
+	HandoffSessionNew    = "new"
+
+	HandoffPermissionReadOnly     = "readonly"
+	HandoffPermissionWorkspace    = "workspace"
+	HandoffPermissionElevatedOnce = "elevated_once"
+
+	// MaxHandoffPromptBytes bounds a cross-role dispatch proposal prompt. It
+	// matches the regular dispatch prompt ceiling so a proposal can never
+	// smuggle an oversized instruction through the approval card.
+	MaxHandoffPromptBytes = 32 << 10
+)
+
+// HandoffDispatchProposal is the neutral, engine-agnostic description of one
+// proposed cross-role dispatch. It is created by an executor reply, an MCP
+// handoff call, or a composition adapter and must always pass through human
+// approval before a DispatchJob is created. SessionMode and PermissionTier
+// have safe defaults (resume/readonly) on the Hub side.
+type HandoffDispatchProposal struct {
+	MissionID       string `json:"mission_id"`
+	RunID           string `json:"run_id,omitempty"`
+	SourceSessionID string `json:"source_session_id,omitempty"`
+	SourceSlot      string `json:"source_slot,omitempty"`
+	TargetSlot      string `json:"target_slot"`
+	SessionMode     string `json:"session_mode,omitempty"`
+	NativeSessionID string `json:"native_session_id,omitempty"`
+	PermissionTier  string `json:"permission_tier,omitempty"`
+	Prompt          string `json:"prompt"`
+	Title           string `json:"title,omitempty"`
+}
+
 // WorkspaceSessionRef is one redacted local session reference discovered for
 // a bound workspace. Title never contains a host path or transcript content.
 type WorkspaceSessionRef struct {

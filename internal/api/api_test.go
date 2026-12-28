@@ -2085,3 +2085,126 @@ func TestTelemetryWorkspaceScopeFallsBackAndUsesLatestDiscoveredSession(t *testi
 		t.Fatalf("invalid workspace key telemetry status=%d, want 400", status)
 	}
 }
+
+func TestHandoffDispatchProposalFlowsThroughSnapshotMessagesAndApproval(t *testing.T) {
+	e := newAPIEnv(t)
+	ctx := context.Background()
+	if err := e.hub.EnsureDefaultRoles(ctx, []protocol.RoleProfile{
+		{
+			Slot: "executor", DisplayName: "执行官", ColorToken: "orange",
+			ProviderKind: "dsf", SortOrder: 0, Enabled: true,
+		},
+	}); err != nil {
+		t.Fatalf("seed roles: %v", err)
+	}
+	prompt := "请执行官实施施工单\n第二行保留完整正文"
+	gateID, err := e.hub.ProposeHandoffDispatch(ctx, protocol.HandoffDispatchProposal{
+		MissionID: e.mission.ID, RunID: e.run.ID,
+		SourceSessionID: e.attach.SessionID, SourceSlot: "orchestrator",
+		TargetSlot: "executor", SessionMode: "resume", PermissionTier: "elevated_once",
+		Prompt: prompt, Title: "跨角色提案",
+	})
+	if err != nil {
+		t.Fatalf("ProposeHandoffDispatch: %v", err)
+	}
+	snap := e.snapshot(e.macToken)
+	var snapshotGate *protocol.GateSnapshot
+	for i := range snap.Gates {
+		if snap.Gates[i].GateID == gateID {
+			snapshotGate = &snap.Gates[i]
+			break
+		}
+	}
+	if snapshotGate == nil {
+		t.Fatalf("pending handoff gate missing from snapshot: %+v", snap.Gates)
+	}
+	if snapshotGate.Kind != "handoff" || snapshotGate.State != "pending_human" ||
+		snapshotGate.Question != "跨角色提案" || snapshotGate.Reason != prompt ||
+		!strings.Contains(snapshotGate.ProposalRef, "target_slot=executor") ||
+		!strings.Contains(snapshotGate.ProposalRef, "target_provider=dsf") ||
+		!strings.Contains(snapshotGate.ProposalRef, "session_mode=resume") ||
+		!strings.Contains(snapshotGate.ProposalRef, "permission_tier=elevated_once") {
+		t.Fatalf("snapshot handoff gate = %+v", *snapshotGate)
+	}
+
+	messagesPath := "/v0/missions/" + e.mission.ID + "/messages?limit=100"
+	status, body := e.do("GET", messagesPath, e.macToken, nil)
+	if status != http.StatusOK {
+		t.Fatalf("message history status=%d body=%s", status, body)
+	}
+	var history protocol.MessageList
+	if err := json.Unmarshal(body, &history); err != nil {
+		t.Fatalf("decode message history: %v", err)
+	}
+	cardSeen := false
+	for _, message := range history.Messages {
+		if message.Kind != "gate.card" || message.EntityRef != gateID {
+			continue
+		}
+		var card core.GateView
+		if err := json.Unmarshal(message.Body, &card); err != nil {
+			t.Fatalf("decode gate.card: %v", err)
+		}
+		if card.Kind != "handoff" || card.Question != "跨角色提案" ||
+			card.Reason != prompt || card.ProposalRef != snapshotGate.ProposalRef {
+			t.Fatalf("gate.card handoff view = %+v", card)
+		}
+		cardSeen = true
+	}
+	if !cardSeen {
+		t.Fatal("handoff gate.card missing from message history")
+	}
+
+	status, body = e.do("POST", "/v0/commands", e.macToken, map[string]any{
+		"v": protocol.Version, "msg_id": "api_handoff_decide", "action": "decide",
+		"expected_rev": snapshotGate.Rev, "mission_id": e.mission.ID,
+		"gate_id": gateID, "subject": snapshotGate.Subject, "decision": "approve",
+	})
+	if status != http.StatusOK {
+		t.Fatalf("approve handoff status=%d body=%s", status, body)
+	}
+	var response protocol.CommandResponse
+	if err := json.Unmarshal(body, &response); err != nil {
+		t.Fatalf("decode approve response: %v", err)
+	}
+	if response.Status != protocol.StatusOK || response.Error != nil {
+		t.Fatalf("approve handoff response = %s", body)
+	}
+	var consumed core.GateView
+	if err := json.Unmarshal(response.Result, &consumed); err != nil ||
+		consumed.State != "consumed" || consumed.GateID != gateID {
+		t.Fatalf("consumed handoff gate = %+v err=%v result=%s", consumed, err, response.Result)
+	}
+
+	status, body = e.do("GET", messagesPath, e.macToken, nil)
+	if status != http.StatusOK {
+		t.Fatalf("message history after approve status=%d body=%s", status, body)
+	}
+	var after protocol.MessageList
+	if err := json.Unmarshal(body, &after); err != nil {
+		t.Fatalf("decode message history after approve: %v", err)
+	}
+	dispatchSeen := false
+	for _, message := range after.Messages {
+		if message.Kind != "command.dispatch" {
+			continue
+		}
+		var dispatchBody map[string]any
+		if err := json.Unmarshal(message.Body, &dispatchBody); err != nil {
+			t.Fatalf("decode command.dispatch: %v", err)
+		}
+		if dispatchBody["gate_id"] != gateID {
+			continue
+		}
+		if dispatchBody["slot"] != "executor" || dispatchBody["provider_kind"] != "dsf" ||
+			dispatchBody["permission_tier"] != "elevated_once" ||
+			dispatchBody["prompt"] != prompt || dispatchBody["run_id"] == "" ||
+			dispatchBody["run_id"] == e.run.ID {
+			t.Fatalf("command.dispatch body = %+v", dispatchBody)
+		}
+		dispatchSeen = true
+	}
+	if !dispatchSeen {
+		t.Fatal("approved handoff did not append command.dispatch over HTTP")
+	}
+}
