@@ -314,10 +314,6 @@ struct BindSessionSheet: View {
                             .disabled(!store.canWrite || store.isMutatingWorkspace)
                         }
                     }
-                    Text("关联仅挂载已有会话，不会派发任务或启动任何外部进程；开启新会话只解除当前挂载，群聊发出首条消息后才会启动。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
                 }
 
                 roleSection
@@ -412,14 +408,11 @@ struct BindSessionSheet: View {
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    Spacer(minLength: 0)
-                }
-                HStack(spacing: 8) {
+                    Spacer(minLength: 4)
                     Text("新会话权限")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: true, vertical: false)
-                    Spacer(minLength: 4)
                     Picker("新会话权限", selection: $newSessionPermission) {
                         ForEach(WorkspacePermissionTier.allCases, id: \.self) { tier in
                             Text(compactPermissionName(tier)).tag(tier)
@@ -466,14 +459,17 @@ struct BindSessionSheet: View {
         Section {
             if let selectedRole {
                 HStack(spacing: 8) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("\(HumanPresentation.roleDisplayName(slot: selectedRole.slot, roles: store.roles)) · \(bindEngineDisplayName(selectedRole.providerKind))")
-                            .font(.caption.weight(.semibold))
-                        if let current = currentNativeRef(for: selectedRole.slot) {
-                            Text("当前已关联：\(shortNativeSessionID(current))")
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.blue)
-                        }
+                    Text(HumanPresentation.roleDisplayName(slot: selectedRole.slot, roles: store.roles))
+                        .font(.caption.weight(.semibold))
+                    Text(bindEngineDisplayName(selectedRole.providerKind))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    if let current = currentNativeRef(for: selectedRole.slot) {
+                        Text("已关联 \(shortNativeSessionID(current))")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.blue)
+                            .lineLimit(1)
                     }
                     Spacer(minLength: 8)
                     Button {
@@ -532,7 +528,7 @@ struct BindSessionSheet: View {
         } header: {
             Text("该工作区已有会话")
         } footer: {
-            Text("只展示当前角色所绑定引擎在该工作区发现的会话；不读取或改写原始会话内容。点击任一条即可立即关联。桌面端会话可查看压缩次数与健康度；直接发消息时会自动改用可续接的 CLI 会话。")
+            Text("关联仅挂载已有会话，不会派发任务或启动任何外部进程。只展示当前角色所绑定引擎在该工作区发现的会话，不读取或改写原始会话内容；点击任一条即可立即关联。桌面端会话可查看压缩次数与健康度；直接发消息时会自动改用可续接的 CLI 会话。")
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
