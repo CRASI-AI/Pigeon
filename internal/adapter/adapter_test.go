@@ -801,7 +801,7 @@ printf '%s\n' '{"type":"final","sessionId":"session-prev-dsh","reason":{"kind":"
 	}
 	joined := strings.Join(argLines, " ")
 	for _, needle := range []string{
-		"--profile headless --json", "--permission-mode read-only --approval-policy never",
+		"--profile headless", "--json", "--permission-mode read-only --approval-policy never",
 		"--session-id session-prev-dsh",
 	} {
 		if !strings.Contains(joined, needle) {
@@ -1578,10 +1578,23 @@ done
 			if err != nil {
 				t.Fatalf("Arguments: %v", err)
 			}
+			jsonAt, patchAt := -1, -1
 			for _, arg := range args {
 				if arg == "--patch" {
 					t.Fatalf("pure Arguments must not depend on a temporary patch: %v", args)
 				}
+			}
+			patched := runner.argumentsWithCredentialPatch(args, "/tmp/pigeon-probe.yml")
+			for i, arg := range patched {
+				switch arg {
+				case "--json":
+					jsonAt = i
+				case "--patch":
+					patchAt = i
+				}
+			}
+			if patchAt < 0 || jsonAt < 0 || patchAt > jsonAt {
+				t.Fatalf("--patch must precede the headless app arguments: %v", patched)
 			}
 			sink := &recordingSink{}
 			_, runErr := runner.Run(context.Background(), spec, sink)

@@ -81,8 +81,11 @@ func (r *DSHRunner) Arguments(spec DispatchSpec) ([]string, error) {
 }
 
 // argumentsWithCredentialPatch attaches the temporary credential overlay as
-// a launcher flag after --json. Arguments itself stays pure and unchanged so
-// the verified headless argv layout remains directly testable.
+// a launcher flag before the headless app arguments. dsh parses launcher
+// flags such as --patch only before the first app argument (--json); placing
+// it after --json makes the headless app reject it as an unknown option.
+// Arguments itself stays pure and unchanged so the verified headless argv
+// layout remains directly testable.
 func (r *DSHRunner) argumentsWithCredentialPatch(args []string, patchPath string) []string {
 	if strings.TrimSpace(patchPath) == "" {
 		return args
@@ -90,7 +93,7 @@ func (r *DSHRunner) argumentsWithCredentialPatch(args []string, patchPath string
 	insertAt := len(args)
 	for i, arg := range args {
 		if arg == "--json" {
-			insertAt = i + 1
+			insertAt = i
 			break
 		}
 	}
