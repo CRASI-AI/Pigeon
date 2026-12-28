@@ -1115,8 +1115,9 @@ func TestWave4b1DiscoveryAndAdapterBoundaries(t *testing.T) {
 
 	mainSrc := mustReadFile(t, root, "cmd/pigeond/main.go")
 	for _, needle := range []string{
-		`"codex-bin"`, `"agy-bin"`, "adapter.NewManager", "adapter.NewCodexRunner",
-		"adapter.NewAgyRunner", "discovery.NewScanner", "runnerManager.Attach()", "Discovery: scanner",
+		`"codex-bin"`, `"agy-bin"`, `"dsh-bin"`, `"mcode-bin"`, "adapter.NewManager",
+		"adapter.NewCodexRunner", "adapter.NewAgyRunner", "adapter.NewDSHRunner",
+		"adapter.NewMCodeRunner", "discovery.NewScanner", "runnerManager.Attach()", "Discovery: scanner",
 	} {
 		if !strings.Contains(mainSrc, needle) {
 			t.Errorf("cmd/pigeond/main.go is missing Wave 4b-1 wiring %q", needle)

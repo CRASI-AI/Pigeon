@@ -41,18 +41,23 @@ enum ComposerRoutingError: Error, Equatable, Sendable, LocalizedError {
 /// never touches the network, store, or engine processes.
 enum ComposerRouting {
     static let engineNotReadyMentionMessage =
-        "该角色绑定的引擎将在 Wave 4b-2 接入执行器，可先点顶栏「+ 关联会话」观察其压缩次数"
+        "该角色引擎暂未接入执行器"
 
     static let engineNotReadyCapsuleHint =
-        "Wave 4b-2 即将支持直接派发，可先点顶栏「+ 关联会话」观察压缩次数"
+        "该角色引擎暂未接入执行器"
 
-    /// Only Codex and Antigravity have downlink executors in this wave.
-    /// DSF/DSH, M4/MiniMax and unknown or missing engines are not ready.
+    /// Codex, Antigravity, DSF/DSH and MiniMax/MCode all have downlink
+    /// executors. Unknown or missing engines stay disabled.
     static func isExecutionEngineReady(_ providerKind: String?) -> Bool {
         let value = (providerKind ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
-        return value == "codex" || value == "agy" || value == "antigravity"
+        switch value {
+        case "codex", "agy", "antigravity", "dsh", "dsf", "mcode", "m4":
+            return true
+        default:
+            return false
+        }
     }
 
     /// Resolve an explicit leading @mention before falling back to the target

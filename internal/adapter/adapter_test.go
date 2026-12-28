@@ -521,6 +521,570 @@ printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-new-cli","sta
 	}
 }
 
+func TestDSHArgumentsMapPermissionTierResumeAndAddDir(t *testing.T) {
+	runner := NewDSHRunner("")
+	if runner.ProviderKind() != "dsh" {
+		t.Fatalf("provider kind = %q", runner.ProviderKind())
+	}
+	caps := runner.Capabilities()
+	if !caps.SupportsResume || !caps.SupportsStreamJSON || !caps.SupportsAddDir {
+		t.Fatalf("dsh capabilities = %+v", caps)
+	}
+	if runner.binary() != "dsh" {
+		t.Fatalf("default dsh binary = %q", runner.binary())
+	}
+
+	baseDir := t.TempDir()
+	primary := filepath.Join(baseDir, "work")
+	extraA := filepath.Join(baseDir, "extra-a")
+	extraB := filepath.Join(baseDir, "extra-b")
+	base := DispatchSpec{
+		PrimaryPath: primary,
+		ExtraPaths:  []string{extraA, "", "   ", extraB},
+		Prompt:      "-inspect the repository",
+	}
+	cases := []struct {
+		permission PermissionTier
+		want       []string
+		absent     []string
+	}{
+		{
+			PermissionReadOnly,
+			[]string{"--profile headless --json", "--permission-mode read-only --approval-policy never"},
+			[]string{"--add-dir", extraA, extraB, "workspace-write", "danger-full-access"},
+		},
+		{
+			PermissionWorkspace,
+			[]string{
+				"--permission-mode workspace-write --approval-policy never",
+				"--add-dir " + extraA,
+				"--add-dir " + extraB,
+			},
+			[]string{"read-only", "danger-full-access"},
+		},
+		{
+			PermissionElevatedOnce,
+			[]string{"--permission-mode danger-full-access --approval-policy never"},
+			[]string{"--add-dir", extraA, extraB, "workspace-write", "read-only"},
+		},
+	}
+	for _, tc := range cases {
+		spec := base
+		spec.Permission = tc.permission
+		args, err := runner.Arguments(spec)
+		if err != nil {
+			t.Fatalf("%s: Arguments: %v", tc.permission, err)
+		}
+		if len(args) < 2 || args[len(args)-1] != "-" {
+			t.Fatalf("%s: trailing stdin marker missing: %v", tc.permission, args)
+		}
+		joined := strings.Join(args, " ")
+		if !strings.HasPrefix(joined, "--profile headless --json ") {
+			t.Fatalf("%s: fixed headless prefix missing: %v", tc.permission, args)
+		}
+		if strings.Contains(joined, "-inspect the repository") {
+			t.Fatalf("%s: prompt leaked into argv: %v", tc.permission, args)
+		}
+		for _, needle := range tc.want {
+			if !strings.Contains(joined, needle) {
+				t.Fatalf("%s: dsh args missing %q: %v", tc.permission, needle, args)
+			}
+		}
+		for _, needle := range tc.absent {
+			if strings.Contains(joined, needle) {
+				t.Fatalf("%s: dsh args unexpectedly include %q: %v", tc.permission, needle, args)
+			}
+		}
+	}
+
+	resume := base
+	resume.Permission = PermissionWorkspace
+	resume.NativeSessionID = "session-prev-123"
+	args, err := runner.Arguments(resume)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(args, " "), "--session-id session-prev-123") {
+		t.Fatalf("resume dsh args missing session id: %v", args)
+	}
+	if indexOfArg(args, "--session-id") > indexOfArg(args, "-") {
+		t.Fatalf("session id must precede stdin marker: %v", args)
+	}
+
+	invalid := []DispatchSpec{
+		{PrimaryPath: primary, Permission: PermissionReadOnly, Prompt: "   "},
+		{PrimaryPath: primary, Permission: "full", Prompt: "task"},
+		{PrimaryPath: "   ", Permission: PermissionReadOnly, Prompt: "task"},
+	}
+	for _, spec := range invalid {
+		if _, err := runner.Arguments(spec); err == nil {
+			t.Fatalf("invalid dsh spec accepted: %+v", spec)
+		}
+	}
+}
+
+func TestMCodeArgumentsMapPermissionTierResumeAndNoAddDir(t *testing.T) {
+	runner := NewMCodeRunner("")
+	if runner.ProviderKind() != "mcode" {
+		t.Fatalf("provider kind = %q", runner.ProviderKind())
+	}
+	caps := runner.Capabilities()
+	if !caps.SupportsResume || !caps.SupportsStreamJSON || caps.SupportsAddDir {
+		t.Fatalf("mcode capabilities = %+v", caps)
+	}
+
+	baseDir := t.TempDir()
+	primary := filepath.Join(baseDir, "work")
+	extra := filepath.Join(baseDir, "extra")
+	base := DispatchSpec{
+		PrimaryPath: primary,
+		ExtraPaths:  []string{extra},
+		Prompt:      "-inspect the repository",
+	}
+	cases := []struct {
+		permission PermissionTier
+		want       []string
+		absent     []string
+	}{
+		{
+			PermissionReadOnly,
+			[]string{"--permission smart --append-system-prompt " + mcodeReadOnlySystemPrompt},
+			[]string{"--permission full", "--permission off", "--add-dir", extra},
+		},
+		{
+			PermissionWorkspace,
+			[]string{"--permission smart"},
+			[]string{"--append-system-prompt", "--permission full", "--permission off", "--add-dir", extra},
+		},
+		{
+			PermissionElevatedOnce,
+			[]string{"--permission full"},
+			[]string{"--permission smart", "--permission off", "--append-system-prompt", "--add-dir", extra},
+		},
+	}
+	for _, tc := range cases {
+		spec := base
+		spec.Permission = tc.permission
+		args, err := runner.Arguments(spec)
+		if err != nil {
+			t.Fatalf("%s: Arguments: %v", tc.permission, err)
+		}
+		joined := strings.Join(args, " ")
+		if !strings.HasPrefix(joined, "exec --output-format stream-json --cwd "+primary) {
+			t.Fatalf("%s: fixed exec prefix missing: %v", tc.permission, args)
+		}
+		if len(args) < 2 || args[len(args)-2] != "--input" || args[len(args)-1] != "-" {
+			t.Fatalf("%s: trailing --input - missing: %v", tc.permission, args)
+		}
+		if strings.Contains(joined, "-inspect the repository") {
+			t.Fatalf("%s: prompt leaked into argv: %v", tc.permission, args)
+		}
+		for _, needle := range tc.want {
+			if !strings.Contains(joined, needle) {
+				t.Fatalf("%s: mcode args missing %q: %v", tc.permission, needle, args)
+			}
+		}
+		for _, needle := range tc.absent {
+			if strings.Contains(joined, needle) {
+				t.Fatalf("%s: mcode args unexpectedly include %q: %v", tc.permission, needle, args)
+			}
+		}
+	}
+
+	resume := base
+	resume.Permission = PermissionReadOnly
+	resume.NativeSessionID = "mvs-prev-456"
+	args, err := runner.Arguments(resume)
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "--session mvs-prev-456") ||
+		!strings.Contains(joined, "--append-system-prompt "+mcodeReadOnlySystemPrompt) {
+		t.Fatalf("resume mcode args missing session or readonly guard: %v", args)
+	}
+	if indexOfArg(args, "--session") > indexOfArg(args, "--input") {
+		t.Fatalf("session must precede --input: %v", args)
+	}
+	if strings.Contains(joined, "--permission off") {
+		t.Fatalf("mcode must never use the permission-off policy: %v", args)
+	}
+
+	invalid := []DispatchSpec{
+		{PrimaryPath: primary, Permission: PermissionReadOnly, Prompt: "   "},
+		{PrimaryPath: primary, Permission: "bypass", Prompt: "task"},
+		{PrimaryPath: "   ", Permission: PermissionReadOnly, Prompt: "task"},
+	}
+	for _, spec := range invalid {
+		if _, err := runner.Arguments(spec); err == nil {
+			t.Fatalf("invalid mcode spec accepted: %+v", spec)
+		}
+	}
+}
+
+func TestMCodeBinaryResolutionUsesPathThenDynamicHomeFallback(t *testing.T) {
+	base := t.TempDir()
+	pathDir := filepath.Join(base, "path-bin")
+	if err := os.MkdirAll(pathDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pathBinary := writeExecutable(t, pathDir, "mcode", "#!/bin/sh\nexit 0\n")
+	t.Setenv("PATH", pathDir)
+	if got := NewMCodeRunner("").binary(); got != pathBinary {
+		t.Fatalf("mcode PATH lookup = %q, want %q", got, pathBinary)
+	}
+
+	emptyPath := filepath.Join(base, "empty-bin")
+	if err := os.MkdirAll(emptyPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	home := filepath.Join(base, "home")
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", emptyPath)
+	t.Setenv("HOME", home)
+	wantFallback := filepath.Join(home, ".minimax-code", "bin", "mcode")
+	if got := NewMCodeRunner("").binary(); got != wantFallback {
+		t.Fatalf("mcode home fallback = %q, want %q", got, wantFallback)
+	}
+	if got := NewMCodeRunner(pathBinary).binary(); got != pathBinary {
+		t.Fatalf("explicit mcode binary override = %q", got)
+	}
+}
+
+func TestDSHFakeCLIStreamsSessionProgressAndFinalAnswer(t *testing.T) {
+	base := t.TempDir()
+	workspace := filepath.Join(base, "workspace")
+	if err := os.MkdirAll(workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	script := writeExecutable(t, base, "fake-dsh", `#!/bin/sh
+pwd -P > cwd.txt
+cat > stdin.txt
+printf '%s\n' "$@" > args.txt
+printf '%s\n' '{"type":"session","sessionId":"session-prev-dsh","cwd":"."}'
+printf '%s\n' '{"type":"status","phase":"turn_start","turn":1}'
+printf '%s\n' '{"type":"thinking","text":"internal reasoning should never leak"}'
+printf '%s\n' '{"type":"text","text":"working on the task"}'
+printf '%s\n' '{"type":"text","text":"final answer from dsh"}'
+printf '%s\n' '{"type":"status","phase":"turn_end","turn":1,"reason":{"kind":"completed"}}'
+printf '%s\n' '{"type":"final","sessionId":"session-prev-dsh","reason":{"kind":"completed"},"text":"working on the task\nfinal answer from dsh"}'
+`)
+	runner := NewDSHRunner(script)
+	prompt := "-flag-like prompt from stdin"
+	sink := &recordingSink{}
+	outcome, err := runner.Run(context.Background(), DispatchSpec{
+		PrimaryPath: workspace, Permission: PermissionReadOnly, Prompt: prompt,
+		NativeSessionID: "session-prev-dsh",
+	}, sink)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if outcome.SessionID != "session-prev-dsh" ||
+		outcome.Summary != "working on the task\nfinal answer from dsh" {
+		t.Fatalf("outcome = %+v", outcome)
+	}
+	if got := readTestFile(t, filepath.Join(workspace, "stdin.txt")); got != prompt {
+		t.Fatalf("dsh stdin = %q, want %q", got, prompt)
+	}
+	resolvedWorkspace, resolveErr := filepath.EvalSymlinks(workspace)
+	if resolveErr != nil {
+		t.Fatal(resolveErr)
+	}
+	if got := strings.TrimSpace(readTestFile(t, filepath.Join(workspace, "cwd.txt"))); got != resolvedWorkspace {
+		t.Fatalf("dsh cwd = %q, want %q", got, resolvedWorkspace)
+	}
+	argLines := strings.Split(strings.TrimRight(readTestFile(t, filepath.Join(workspace, "args.txt")), "\n"), "\n")
+	if len(argLines) == 0 || argLines[len(argLines)-1] != "-" {
+		t.Fatalf("dsh argv missing trailing stdin marker: %v", argLines)
+	}
+	joined := strings.Join(argLines, " ")
+	for _, needle := range []string{
+		"--profile headless --json", "--permission-mode read-only --approval-policy never",
+		"--session-id session-prev-dsh",
+	} {
+		if !strings.Contains(joined, needle) {
+			t.Fatalf("dsh argv missing %q: %v", needle, argLines)
+		}
+	}
+	if strings.Contains(joined, prompt) {
+		t.Fatalf("dsh prompt leaked into argv: %v", argLines)
+	}
+	refs, progress, done, failures := sink.counts()
+	if refs != 1 || progress < 2 || done != 1 || failures != 0 {
+		t.Fatalf("sink counts refs=%d progress=%d done=%d failures=%d", refs, progress, done, failures)
+	}
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	for _, line := range sink.progress {
+		if strings.Contains(line, "internal reasoning") {
+			t.Fatalf("dsh thinking leaked into progress: %q", line)
+		}
+	}
+	if len(sink.done) != 1 || sink.done[0] != outcome.Summary {
+		t.Fatalf("done = %v", sink.done)
+	}
+}
+
+func TestDSHFinalErrorReportsRunFailed(t *testing.T) {
+	base := t.TempDir()
+	workspace := filepath.Join(base, "workspace")
+	if err := os.MkdirAll(workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	script := writeExecutable(t, base, "fake-dsh-fail", `#!/bin/sh
+printf '%s\n' '{"type":"session","sessionId":"session-fail-dsh"}'
+printf '%s\n' '{"type":"status","phase":"turn_end","turn":1,"reason":{"kind":"error","error":{"message":"provider offline","code":"UNAVAILABLE"}}}'
+printf '%s\n' '{"type":"final","sessionId":"session-fail-dsh","reason":{"kind":"error","error":{"message":"provider offline","code":"UNAVAILABLE"}},"text":""}'
+exit 1
+`)
+	runner := NewDSHRunner(script)
+	sink := &recordingSink{}
+	outcome, err := runner.Run(context.Background(), DispatchSpec{
+		PrimaryPath: workspace, Permission: PermissionReadOnly, Prompt: "task",
+	}, sink)
+	if err == nil {
+		t.Fatal("expected dsh failure")
+	}
+	if outcome.SessionID != "session-fail-dsh" {
+		t.Fatalf("dsh failure outcome = %+v", outcome)
+	}
+	_, _, done, failures := sink.counts()
+	if done != 0 || failures != 1 {
+		t.Fatalf("sink counts done=%d failures=%d", done, failures)
+	}
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	if !strings.HasPrefix(sink.failures[0], "RUN_FAILED:") ||
+		!strings.Contains(sink.failures[0], "provider offline") {
+		t.Fatalf("dsh failure = %v", sink.failures)
+	}
+}
+
+func TestDSHTransientErrorThenCompletedReportsDone(t *testing.T) {
+	base := t.TempDir()
+	workspace := filepath.Join(base, "workspace")
+	if err := os.MkdirAll(workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	script := writeExecutable(t, base, "fake-dsh-reconnect", `#!/bin/sh
+printf '%s\n' '{"type":"session","sessionId":"session-retry-dsh"}'
+printf '%s\n' '{"type":"error","message":"Reconnecting... 1/5"}'
+printf '%s\n' '{"type":"text","text":"recovered answer"}'
+printf '%s\n' '{"type":"final","sessionId":"session-retry-dsh","reason":{"kind":"completed"},"text":"recovered answer"}'
+`)
+	runner := NewDSHRunner(script)
+	sink := &recordingSink{}
+	outcome, err := runner.Run(context.Background(), DispatchSpec{
+		PrimaryPath: workspace, Permission: PermissionReadOnly, Prompt: "task",
+	}, sink)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if outcome.Summary != "recovered answer" {
+		t.Fatalf("outcome = %+v", outcome)
+	}
+	_, _, done, failures := sink.counts()
+	if done != 1 || failures != 0 {
+		t.Fatalf("sink counts done=%d failures=%d", done, failures)
+	}
+}
+
+func TestMCodeFakeCLIStreamsSessionProgressAndFinalAnswer(t *testing.T) {
+	base := t.TempDir()
+	workspace := filepath.Join(base, "workspace")
+	if err := os.MkdirAll(workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	script := writeExecutable(t, base, "fake-mcode", `#!/bin/sh
+pwd -P > cwd.txt
+cat > stdin.txt
+printf '%s\n' "$@" > args.txt
+printf '%s\n' '{"schemaVersion":1,"sequence":1,"runId":"exec_fake","turnId":"turn_fake","type":"exec.started"}'
+printf '%s\n' '{"schemaVersion":1,"sequence":2,"sessionId":"mvs_fake_session","type":"session.started"}'
+printf '%s\n' '{"schemaVersion":1,"sequence":3,"sessionId":"mvs_fake_session","type":"turn.started"}'
+printf '%s\n' '{"schemaVersion":1,"sequence":4,"sessionId":"mvs_fake_session","type":"item.started","item":{"id":"r1","type":"reasoning","contentDelta":"private reasoning"}}'
+printf '%s\n' '{"schemaVersion":1,"sequence":5,"sessionId":"mvs_fake_session","type":"item.started","item":{"id":"m1","type":"agent_message","contentDelta":"working"}}'
+printf '%s\n' '{"schemaVersion":1,"sequence":6,"sessionId":"mvs_fake_session","type":"item.updated","item":{"id":"m1","type":"agent_message","contentDelta":" on it"}}'
+printf '%s\n' '{"schemaVersion":1,"sequence":7,"sessionId":"mvs_fake_session","type":"item.completed","item":{"id":"m1","type":"agent_message","content":"final answer from mcode"}}'
+printf '%s\n' '{"schemaVersion":1,"sequence":8,"sessionId":"mvs_fake_session","type":"turn.completed"}'
+printf '%s\n' '{"schemaVersion":1,"sequence":9,"sessionId":"mvs_fake_session","type":"exec.completed","result":{"type":"exec.result","sessionId":"mvs_fake_session","status":"succeeded","output":"final answer from mcode"}}'
+`)
+	runner := NewMCodeRunner(script)
+	prompt := "-flag-like prompt from stdin"
+	sink := &recordingSink{}
+	outcome, err := runner.Run(context.Background(), DispatchSpec{
+		PrimaryPath: workspace, Permission: PermissionReadOnly, Prompt: prompt,
+		NativeSessionID: "mvs-prev-session",
+	}, sink)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if outcome.SessionID != "mvs_fake_session" || outcome.Summary != "final answer from mcode" {
+		t.Fatalf("outcome = %+v", outcome)
+	}
+	if got := readTestFile(t, filepath.Join(workspace, "stdin.txt")); got != prompt {
+		t.Fatalf("mcode stdin = %q, want %q", got, prompt)
+	}
+	resolvedWorkspace, resolveErr := filepath.EvalSymlinks(workspace)
+	if resolveErr != nil {
+		t.Fatal(resolveErr)
+	}
+	if got := strings.TrimSpace(readTestFile(t, filepath.Join(workspace, "cwd.txt"))); got != resolvedWorkspace {
+		t.Fatalf("mcode cwd = %q, want %q", got, resolvedWorkspace)
+	}
+	argLines := strings.Split(strings.TrimRight(readTestFile(t, filepath.Join(workspace, "args.txt")), "\n"), "\n")
+	if len(argLines) < 2 || argLines[len(argLines)-2] != "--input" || argLines[len(argLines)-1] != "-" {
+		t.Fatalf("mcode argv missing trailing --input -: %v", argLines)
+	}
+	joined := strings.Join(argLines, " ")
+	for _, needle := range []string{
+		"exec --output-format stream-json --cwd " + workspace,
+		"--permission smart --append-system-prompt " + mcodeReadOnlySystemPrompt,
+		"--session mvs-prev-session",
+	} {
+		if !strings.Contains(joined, needle) {
+			t.Fatalf("mcode argv missing %q: %v", needle, argLines)
+		}
+	}
+	if strings.Contains(joined, prompt) || strings.Contains(joined, "--add-dir") {
+		t.Fatalf("mcode argv leaked prompt or add-dir: %v", argLines)
+	}
+	refs, progress, done, failures := sink.counts()
+	if refs != 1 || progress < 3 || done != 1 || failures != 0 {
+		t.Fatalf("sink counts refs=%d progress=%d done=%d failures=%d", refs, progress, done, failures)
+	}
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	for _, line := range sink.progress {
+		if strings.Contains(line, "private reasoning") {
+			t.Fatalf("mcode reasoning leaked into progress: %q", line)
+		}
+	}
+	if len(sink.done) != 1 || sink.done[0] != outcome.Summary {
+		t.Fatalf("done = %v", sink.done)
+	}
+}
+
+func TestMCodeFailureEventReportsRunFailed(t *testing.T) {
+	base := t.TempDir()
+	workspace := filepath.Join(base, "workspace")
+	if err := os.MkdirAll(workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	script := writeExecutable(t, base, "fake-mcode-fail", `#!/bin/sh
+printf '%s\n' '{"schemaVersion":1,"sequence":1,"type":"exec.started"}'
+printf '%s\n' '{"schemaVersion":1,"sequence":2,"sessionId":"mvs_fail_session","type":"session.started"}'
+printf '%s\n' '{"schemaVersion":1,"sequence":3,"sessionId":"mvs_fail_session","type":"item.completed","item":{"id":"m1","type":"agent_message","content":"partial answer"}}'
+printf '%s\n' '{"schemaVersion":1,"sequence":4,"sessionId":"mvs_fail_session","type":"turn.failed","status":"failed","error":{"message":"provider unavailable","code":"UNAVAILABLE"}}'
+printf '%s\n' '{"schemaVersion":1,"sequence":5,"sessionId":"mvs_fail_session","type":"exec.completed","result":{"type":"exec.result","sessionId":"mvs_fail_session","status":"failed","output":"","error":{"message":"provider unavailable","code":"UNAVAILABLE"}}}'
+exit 1
+`)
+	runner := NewMCodeRunner(script)
+	sink := &recordingSink{}
+	outcome, err := runner.Run(context.Background(), DispatchSpec{
+		PrimaryPath: workspace, Permission: PermissionReadOnly, Prompt: "task",
+	}, sink)
+	if err == nil {
+		t.Fatal("expected mcode failure")
+	}
+	if outcome.SessionID != "mvs_fail_session" {
+		t.Fatalf("mcode failure outcome = %+v", outcome)
+	}
+	_, _, done, failures := sink.counts()
+	if done != 0 || failures != 1 {
+		t.Fatalf("sink counts done=%d failures=%d", done, failures)
+	}
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	if !strings.HasPrefix(sink.failures[0], "RUN_FAILED:") ||
+		!strings.Contains(sink.failures[0], "provider unavailable") {
+		t.Fatalf("mcode failure = %v", sink.failures)
+	}
+}
+
+func TestDSHAndMCodeProcessGroupTerminationKillsChildren(t *testing.T) {
+	cases := []struct {
+		name      string
+		newRunner func(string) Runner
+	}{
+		{name: "dsh", newRunner: func(script string) Runner { return NewDSHRunner(script) }},
+		{name: "mcode", newRunner: func(script string) Runner { return NewMCodeRunner(script) }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			workspace := filepath.Join(base, "workspace")
+			if err := os.MkdirAll(workspace, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			script := writeExecutable(t, base, "fake-"+tc.name+"-group", `#!/bin/sh
+sleep 30 &
+child=$!
+echo "$child" > child.pid
+wait "$child"
+`)
+			runner := tc.newRunner(script)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() {
+				_, err := runner.Run(ctx, DispatchSpec{
+					PrimaryPath: workspace, Permission: PermissionReadOnly, Prompt: "wait",
+				}, &recordingSink{})
+				done <- err
+			}()
+			pidPath := filepath.Join(workspace, "child.pid")
+			waitForAdapter(t, 3*time.Second, "fake child pid file", func() bool {
+				_, err := os.Stat(pidPath)
+				return err == nil
+			})
+			pidText := strings.TrimSpace(readTestFile(t, pidPath))
+			childPID, err := strconv.Atoi(pidText)
+			if err != nil || childPID <= 0 {
+				t.Fatalf("invalid child pid %q", pidText)
+			}
+			start := time.Now()
+			cancel()
+			select {
+			case runErr := <-done:
+				if runErr == nil {
+					t.Fatal("cancelled run returned nil error")
+				}
+			case <-time.After(4 * time.Second):
+				t.Fatal("cancelled runner did not return after process-group SIGTERM")
+			}
+			if time.Since(start) > 4*time.Second {
+				t.Fatal("process-group termination exceeded the immediate cancel budget")
+			}
+			waitForAdapter(t, 2*time.Second, "background child exit", func() bool {
+				return errors.Is(syscall.Kill(childPID, 0), syscall.ESRCH)
+			})
+		})
+	}
+}
+
+func TestManagerResolvesDSFAndM4AliasesToNewRunners(t *testing.T) {
+	hub := newFakeHub(baseBinding(t))
+	manager := NewManager(hub, ManagerOptions{})
+	dsh := NewDSHRunner("dsh")
+	mcode := NewMCodeRunner("mcode")
+	manager.Register(dsh)
+	manager.Register(mcode)
+	for _, tc := range []struct {
+		kind   string
+		runner Runner
+	}{
+		{"dsh", dsh}, {"dsf", dsh}, {"mcode", mcode}, {"m4", mcode},
+	} {
+		got, ok := manager.runner(tc.kind)
+		if !ok || got != tc.runner {
+			t.Fatalf("manager runner %q = %v, ok=%v", tc.kind, got, ok)
+		}
+	}
+}
+
 func readTestFile(t *testing.T, path string) string {
 	t.Helper()
 	data, err := os.ReadFile(path)

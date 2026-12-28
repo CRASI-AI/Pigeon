@@ -146,6 +146,8 @@ optional native quota source settings. The quota cache is refreshed in the
 background and never blocks the control plane. Read-only local telemetry path
 overrides: --agy-brain-dir, --dsh-sessions-dir, --mcode-sessions-dir and
 --mcode-config-file (Codex reuses --codex-sessions-dir).
+External execution binary overrides: --codex-bin, --agy-bin, --dsh-bin and
+--mcode-bin.
 `)
 	dataDir := fs.String("data-dir", "", "private Hub data directory (required)")
 	httpAddr := fs.String("http-addr", "", "optional loopback/private unicast HTTP+WS address; empty disables HTTP")
@@ -163,6 +165,8 @@ overrides: --agy-brain-dir, --dsh-sessions-dir, --mcode-sessions-dir and
 	apnsProxy := fs.String("apns-proxy", "", "optional proxy URL set only on the APNs http.Transport.Proxy")
 	codexBin := fs.String("codex-bin", "", "optional Codex CLI executable override for external execution (default: codex on PATH)")
 	agyBin := fs.String("agy-bin", "", "optional Antigravity CLI executable override for external execution (default: agy on PATH)")
+	dshBin := fs.String("dsh-bin", "", "optional DSF/DSH CLI executable override for external execution (default: dsh on PATH)")
+	mcodeBin := fs.String("mcode-bin", "", "optional MiniMax Code CLI executable override for external execution (default: mcode on PATH, then a home-directory fallback)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -267,6 +271,8 @@ overrides: --agy-brain-dir, --dsh-sessions-dir, --mcode-sessions-dir and
 	})
 	runnerManager.Register(adapter.NewCodexRunner(*codexBin))
 	runnerManager.Register(adapter.NewAgyRunner(*agyBin))
+	runnerManager.Register(adapter.NewDSHRunner(*dshBin))
+	runnerManager.Register(adapter.NewMCodeRunner(*mcodeBin))
 	if !runnerManager.Attach() {
 		_ = st.Close()
 		_ = lock.Close()

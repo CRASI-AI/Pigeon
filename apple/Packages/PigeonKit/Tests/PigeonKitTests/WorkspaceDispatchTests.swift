@@ -493,7 +493,11 @@ final class WorkspaceDispatchTests: XCTestCase {
     }
 
     func testComposerRoutingEngineReadiness() {
-        for provider in ["codex", "agy", "antigravity", " Codex ", "ANTIGRAVITY"] {
+        let ready = [
+            "codex", "agy", "antigravity", "dsh", "dsf", "mcode", "m4",
+            " Codex ", "ANTIGRAVITY", "DSH", "DsF", " MCode ", "M4",
+        ]
+        for provider in ready {
             XCTAssertTrue(
                 isExecutionEngineReady(provider),
                 "expected ready engine for \(provider)"
@@ -501,17 +505,22 @@ final class WorkspaceDispatchTests: XCTestCase {
             XCTAssertTrue(ComposerRouting.isExecutionEngineReady(provider))
         }
         let unavailable: [String?] = [
-            "dsf", "dsh", "m4", "mcode", "minimax", "", "unknown", nil,
+            "minimax", "mystery", "", "   ", "unknown", nil,
         ]
         for provider in unavailable {
             XCTAssertFalse(
                 isExecutionEngineReady(provider),
                 "expected unavailable engine for \(provider ?? "nil")"
             )
+            XCTAssertFalse(ComposerRouting.isExecutionEngineReady(provider))
         }
         XCTAssertEqual(
             ComposerRouting.engineNotReadyCapsuleHint,
-            "Wave 4b-2 即将支持直接派发，可先点顶栏「+ 关联会话」观察压缩次数"
+            "该角色引擎暂未接入执行器"
+        )
+        XCTAssertEqual(
+            ComposerRouting.engineNotReadyMentionMessage,
+            "该角色引擎暂未接入执行器"
         )
     }
 
@@ -521,6 +530,16 @@ final class WorkspaceDispatchTests: XCTestCase {
             makeRole(slot: "reviewer", name: "评审", providerKind: "agy", sortOrder: 1),
             makeRole(slot: "executor", name: "执行官", providerKind: "dsf", sortOrder: 2),
             makeRole(slot: "mapper", name: "测绘", providerKind: "mcode", sortOrder: 3),
+            makeRole(slot: "dshAlias", name: "DSH助手", providerKind: "dsh", sortOrder: 4),
+            makeRole(slot: "m4Alias", name: "M4助手", providerKind: "m4", sortOrder: 5),
+            makeRole(
+                slot: "antigravitySeat", name: "引力", providerKind: "antigravity",
+                sortOrder: 6
+            ),
+            makeRole(
+                slot: "mystery", name: "未知", providerKind: "mystery-engine", sortOrder: 7
+            ),
+            makeRole(slot: "unbound", name: "未绑定", providerKind: nil, sortOrder: 8),
         ]
 
         let displayMention = try resolveSubmission(
@@ -587,6 +606,28 @@ final class WorkspaceDispatchTests: XCTestCase {
         XCTAssertEqual(nonBoundaryMention.target, .noteOnly)
         XCTAssertEqual(nonBoundaryMention.text, "@大脑洞 你好")
 
+        let readyFamilyMentions: [(raw: String, slot: String, text: String)] = [
+            ("@执行官 启动", "executor", "启动"),
+            ("@executor:启动", "executor", "启动"),
+            ("@测绘\n跑一下", "mapper", "跑一下"),
+            ("@mapper 规划", "mapper", "规划"),
+            ("@DSH助手 看看", "dshAlias", "看看"),
+            ("@m4Alias 检查", "m4Alias", "检查"),
+            ("@引力 调研", "antigravitySeat", "调研"),
+        ]
+        for readyMention in readyFamilyMentions {
+            let submission = try resolveSubmission(
+                rawText: readyMention.raw,
+                selectedTarget: .noteOnly,
+                roles: roles
+            )
+            XCTAssertEqual(
+                submission.target, .role(slot: readyMention.slot),
+                "unexpected target for \(readyMention.raw)"
+            )
+            XCTAssertEqual(submission.text, readyMention.text)
+        }
+
         for raw in ["@大脑", "@大脑：   ", "@reviewer\n"] {
             XCTAssertThrowsError(
                 try resolveSubmission(
@@ -606,7 +647,7 @@ final class WorkspaceDispatchTests: XCTestCase {
             XCTAssertEqual(error as? ComposerRoutingError, .emptyText)
         }
 
-        for raw in ["@执行官 启动", "@executor:启动", "@测绘\n跑一下"] {
+        for raw in ["@未知 启动", "@mystery:启动", "@未绑定\n跑一下", "@unbound：启动"] {
             XCTAssertThrowsError(
                 try resolveSubmission(
                     rawText: raw,
@@ -617,7 +658,7 @@ final class WorkspaceDispatchTests: XCTestCase {
                 XCTAssertEqual(error as? ComposerRoutingError, .engineNotReady)
                 XCTAssertEqual(
                     error.localizedDescription,
-                    "该角色绑定的引擎将在 Wave 4b-2 接入执行器，可先点顶栏「+ 关联会话」观察其压缩次数"
+                    "该角色引擎暂未接入执行器"
                 )
             }
         }
@@ -638,6 +679,11 @@ final class WorkspaceDispatchTests: XCTestCase {
             makeRole(
                 slot: "reviewer", name: "评审", providerKind: "antigravity", sortOrder: 1
             ),
+            makeRole(slot: "mapper", name: "测绘", providerKind: "mcode", sortOrder: 3),
+            makeRole(
+                slot: "unknownSeat", name: "未知", providerKind: "mystery-engine",
+                sortOrder: -2
+            ),
             makeRole(
                 slot: "disabled", name: "停用", providerKind: "codex",
                 sortOrder: -1, enabled: false
@@ -647,6 +693,8 @@ final class WorkspaceDispatchTests: XCTestCase {
             makeSession(slot: "orchestrator", nativeRef: "session-orch"),
             makeSession(slot: "reviewer", nativeRef: "session-rev"),
             makeSession(slot: "executor", nativeRef: "session-exec"),
+            makeSession(slot: "mapper", nativeRef: "session-map"),
+            makeSession(slot: "unknownSeat", nativeRef: "session-unknown"),
             makeSession(slot: "disabled", nativeRef: "session-disabled"),
         ]
 
@@ -655,14 +703,14 @@ final class WorkspaceDispatchTests: XCTestCase {
                 for: "mis_alpha", sessions: sessions, roles: roles,
                 workspaceBinding: binding()
             ),
-            .role(slot: "reviewer")
+            .role(slot: "executor")
         )
         XCTAssertEqual(
             ComposerRouting.defaultTarget(
                 for: "mis_alpha", sessions: sessions, roles: roles,
                 workspaceBinding: binding()
             ),
-            .role(slot: "reviewer")
+            .role(slot: "executor")
         )
         XCTAssertEqual(
             defaultTarget(
@@ -711,12 +759,38 @@ final class WorkspaceDispatchTests: XCTestCase {
                 for: "mis_alpha",
                 sessions: [
                     makeSession(slot: "disabled", nativeRef: "session-disabled"),
-                    makeSession(slot: "executor", nativeRef: "session-exec"),
+                    makeSession(slot: "unknownSeat", nativeRef: "session-unknown"),
                 ],
                 roles: roles,
                 workspaceBinding: binding()
             ),
             .noteOnly
+        )
+        XCTAssertEqual(
+            defaultTarget(
+                for: "mis_alpha",
+                sessions: [
+                    makeSession(slot: "mapper", nativeRef: "session-map"),
+                    makeSession(
+                        slot: "executor", active: false, nativeRef: "session-exec"
+                    ),
+                ],
+                roles: roles,
+                workspaceBinding: binding()
+            ),
+            .role(slot: "mapper")
+        )
+        XCTAssertEqual(
+            defaultTarget(
+                for: "mis_alpha",
+                sessions: [
+                    makeSession(slot: "disabled", nativeRef: "session-disabled"),
+                    makeSession(slot: "executor", nativeRef: "session-exec"),
+                ],
+                roles: roles,
+                workspaceBinding: binding()
+            ),
+            .role(slot: "executor")
         )
     }
 
