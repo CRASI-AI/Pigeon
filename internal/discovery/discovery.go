@@ -36,6 +36,7 @@ const (
 	maxSQLiteRows      = 5000
 	maxCodexTitleLines = 40
 	maxCodexTitleBytes = 256 << 10
+	maxCodexIndexBytes = 4 << 20
 	maxDSHTitleLines   = 30
 	maxDSHTitleBytes   = 32 << 10
 
@@ -405,6 +406,7 @@ func (s *Scanner) discoverCodex(ctx context.Context, match workspaceMatcher) []p
 	candidates := walkCandidates(root, func(name string) bool {
 		return strings.HasPrefix(name, "rollout-") && strings.HasSuffix(name, ".jsonl")
 	})
+	threadNames := readCodexSessionIndex(root)
 	out := make([]protocol.WorkspaceSessionRef, 0, maxPerProvider)
 	for _, candidate := range candidates {
 		if ctx.Err() != nil {
@@ -421,7 +423,10 @@ func (s *Scanner) discoverCodex(ctx context.Context, match workspaceMatcher) []p
 		if !valid || !match.matchesPath(cwd) {
 			continue
 		}
-		title := safeTitle(readCodexTitle(candidate.path), "Codex 会话")
+		title := safeTitle(strings.TrimSpace(threadNames[sessionID]), "")
+		if title == "" {
+			title = safeTitle(readCodexTitle(candidate.path), "Codex 会话")
+		}
 		out = append(out, protocol.WorkspaceSessionRef{
 			Provider: "codex", SessionID: sessionID, ShortRef: shortSessionRef(sessionID),
 			Title: title, UpdatedAt: formatTimestamp(candidate.mod),
@@ -467,6 +472,58 @@ func readCodexFirstLine(path string) (cwd, id string, ok bool) {
 		}
 	}
 	return strings.TrimSpace(cwd), strings.TrimSpace(id), strings.TrimSpace(cwd) != "" && strings.TrimSpace(id) != ""
+}
+
+// readCodexSessionIndex loads the user-visible thread names from the bounded
+// JSONL index kept next to the Codex sessions directory. Missing, malformed
+// or oversized indexes degrade to an empty map; only id and thread_name are
+// decoded and no prompt or transcript content is read here.
+func readCodexSessionIndex(sessionsRoot string) map[string]string {
+	names := make(map[string]string)
+	if strings.TrimSpace(sessionsRoot) == "" {
+		return names
+	}
+	candidates := []string{
+		filepath.Join(filepath.Dir(sessionsRoot), "session_index.jsonl"),
+		filepath.Join(sessionsRoot, "session_index.jsonl"),
+	}
+	for _, path := range candidates {
+		f, err := os.Open(path)
+		if err != nil {
+			continue
+		}
+		info, err := f.Stat()
+		if err != nil || !info.Mode().IsRegular() {
+			_ = f.Close()
+			continue
+		}
+		reader := bufio.NewReaderSize(io.LimitReader(f, maxCodexIndexBytes), 64*1024)
+		found := false
+		for {
+			line, readErr := reader.ReadBytes('\n')
+			if len(line) > 0 {
+				var record struct {
+					ID         string `json:"id"`
+					ThreadName string `json:"thread_name"`
+				}
+				if json.Unmarshal(line, &record) == nil {
+					name := strings.TrimSpace(record.ThreadName)
+					if id, ok := validSessionID(record.ID); ok && name != "" {
+						names[id] = name
+						found = true
+					}
+				}
+			}
+			if readErr != nil {
+				break
+			}
+		}
+		_ = f.Close()
+		if found {
+			break
+		}
+	}
+	return names
 }
 
 // readCodexTitle scans only the first forty records after the session meta

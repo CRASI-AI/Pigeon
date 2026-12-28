@@ -526,7 +526,7 @@ func TestDiscoverAgySkipsSubagentSessions(t *testing.T) {
 	}
 }
 
-func TestDiscoverCodexExtractsFirstRealUserTextWithinBounds(t *testing.T) {
+func TestDiscoverCodexExtractsRealTitlesAndFallsBackWithinBounds(t *testing.T) {
 	base := t.TempDir()
 	workspace := filepath.Join(base, "workspace")
 	if err := os.MkdirAll(workspace, 0o700); err != nil {
@@ -539,6 +539,7 @@ func TestDiscoverCodexExtractsFirstRealUserTextWithinBounds(t *testing.T) {
 		"22222222-2222-4222-8222-222222222222",
 		"33333333-3333-4333-8333-333333333333",
 		"44444444-4444-4444-8444-444444444444",
+		"55555555-5555-4555-8555-555555555555",
 	}
 	meta := func(id string) string {
 		return discoveryJSONLine(t, map[string]any{
@@ -594,6 +595,23 @@ func TestDiscoverCodexExtractsFirstRealUserTextWithinBounds(t *testing.T) {
 		filepath.Join(codexRoot, "2026", "12", "28", "rollout-"+ids[3]+".jsonl"),
 		meta(ids[3])+userItem("<environment_context>only</environment_context>"),
 		baseTime.Add(time.Minute))
+	writeDiscoveryFile(t,
+		filepath.Join(codexRoot, "2026", "12", "28", "rollout-"+ids[4]+".jsonl"),
+		meta(ids[4])+discoveryJSONLine(t, map[string]any{
+			"type":    "response_item",
+			"payload": map[string]any{"type": "compaction", "encrypted_content": "bounded"},
+		}),
+		baseTime)
+	writeDiscoveryFile(t, filepath.Join(base, "session_index.jsonl"),
+		discoveryJSONLine(t, map[string]any{
+			"id": ids[0], "thread_name": "索引真实标题",
+			"updated_at": "2026-12-28T12:05:00Z",
+		})+
+			discoveryJSONLine(t, map[string]any{
+				"id": ids[4], "thread_name": "Guardian review",
+				"updated_at": "2026-12-28T12:00:00Z",
+			}),
+		baseTime)
 
 	scanner := NewScanner(Options{
 		CodexSessionsDir: codexRoot,
@@ -612,10 +630,11 @@ func TestDiscoverCodexExtractsFirstRealUserTextWithinBounds(t *testing.T) {
 		byID[ref.SessionID] = ref
 	}
 	want := map[string]string{
-		ids[0]: "请修复登录问题并更新测试",
+		ids[0]: "索引真实标题",
 		ids[1]: "分析这次构建失败的原因",
 		ids[2]: "Codex 会话",
 		ids[3]: "Codex 会话",
+		ids[4]: "Guardian review",
 	}
 	for id, title := range want {
 		if got := byID[id].Title; got != title {
