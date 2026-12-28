@@ -727,6 +727,7 @@ public enum CommandAction {
     public static let upsertWorkspace = "upsert_workspace"
     public static let deleteWorkspace = "delete_workspace"
     public static let bindSession = "bind_session"
+    public static let unbindSession = "unbind_session"
 }
 
 /// Receipt result and `mission.deleted` event projection for a permanently
@@ -739,6 +740,27 @@ public struct MissionDeletedResult: Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case missionID = "mission_id"
         case rev, deleted
+    }
+}
+
+/// Receipt result and `session.detached` event projection for a control-plane
+/// session detach. `rev` is the new mission revision after the detach.
+public struct SessionDetachedResult: Codable, Equatable, Sendable {
+    public let missionID: String
+    public let slot: String
+    public let detached: Bool
+    public let rev: Int64
+
+    public init(missionID: String, slot: String, detached: Bool, rev: Int64) {
+        self.missionID = missionID
+        self.slot = slot
+        self.detached = detached
+        self.rev = rev
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case missionID = "mission_id"
+        case slot, detached, rev
     }
 }
 

@@ -15,6 +15,7 @@ struct MissionChatView: View {
     @State private var showingBindSession = false
     @State private var showingWorkspaceBinding = false
     @State private var telemetryPopoverTarget: MissionSessionTelemetryTarget?
+    @State private var sessionFeedback: String?
     @State private var selectedTarget: ComposerTarget = .noteOnly
     @State private var composerSessionPreference: ComposerSessionPreference = .resumeBound
     @State private var selectedPermission: WorkspacePermissionTier = .readonly
@@ -60,6 +61,9 @@ struct MissionChatView: View {
             if let mission {
                 VStack(spacing: 0) {
                     statusBar(mission)
+                    if let sessionFeedback {
+                        sessionFeedbackBanner(sessionFeedback)
+                    }
                     if mission.state == "archived" {
                         archivedBanner
                     }
@@ -78,7 +82,15 @@ struct MissionChatView: View {
                 .toolbar(.hidden, for: .tabBar)
                 #endif
                 .toolbar {
-                    ToolbarItem(placement: .primaryAction) {
+                    ToolbarItemGroup(placement: .primaryAction) {
+                        Button {
+                            showingBindSession = true
+                        } label: {
+                            Image(systemName: "link.badge.plus")
+                        }
+                        .disabled(mission.state == "archived" || store.connectionState != .online)
+                        .accessibilityLabel("关联或新建会话")
+                        .help("关联或新建会话")
                         missionManagementMenu(mission)
                     }
                 }
@@ -107,7 +119,16 @@ struct MissionChatView: View {
                     Text("将永久删除 Pigeon 中的群聊记录及独占产物副本，无法恢复。不会触碰代码仓库或原始 AI 会话文件。")
                 }
                 .sheet(isPresented: $showingBindSession) {
-                    BindSessionSheet(store: store, missionID: missionID)
+                    BindSessionSheet(
+                        store: store,
+                        missionID: missionID,
+                        onPreparedNewSession: { slot, permission in
+                            applyPreparedNewSession(slot: slot, permission: permission)
+                        },
+                        onBoundSession: { slot in
+                            applyBoundSession(slot: slot)
+                        }
+                    )
                 }
                 .sheet(isPresented: $showingWorkspaceBinding) {
                     NavigationStack {
@@ -168,6 +189,21 @@ struct MissionChatView: View {
     private func missionManagementMenu(_ mission: MissionSnapshot) -> some View {
         Menu {
             Button {
+                showingBindSession = true
+            } label: {
+                Label("关联或新建会话", systemImage: "link.badge.plus")
+            }
+            .disabled(mission.state == "archived" || store.connectionState != .online)
+
+            Button {
+                Task { await store.refreshMissionTelemetry(missionID: mission.id) }
+            } label: {
+                Label("刷新会话健康度", systemImage: "arrow.clockwise")
+            }
+
+            Divider()
+
+            Button {
                 confirmingArchive = true
             } label: {
                 Label("归档群聊", systemImage: "archivebox")
@@ -190,52 +226,50 @@ struct MissionChatView: View {
     // MARK: Thin persistent status bar
 
     private func statusBar(_ mission: MissionSnapshot) -> some View {
-        HStack(spacing: 10) {
+        let sessions = store.sessions(for: mission.id)
+        return HStack(spacing: 8) {
             ConnectionLight(state: store.connectionState)
-            Text(store.connectionLabel)
-                .font(.caption.weight(.semibold))
-                .lineLimit(1)
-            Divider().frame(height: 16)
+                .help(store.connectionLabel)
+                .accessibilityLabel(store.connectionLabel)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
-                    let sessions = store.sessions(for: mission.id)
                     if sessions.isEmpty {
-                        Text("暂无活动席位")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    ForEach(sessions) { session in
-                        sessionTelemetryCapsule(session, missionID: mission.id)
+                        Button {
+                            showingBindSession = true
+                        } label: {
+                            Text("+ 关联会话")
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .foregroundStyle(
+                                    store.connectionState == .online && !isArchived
+                                        ? Color.blue : Color.secondary
+                                )
+                                .background(Color.blue.opacity(0.10), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(store.connectionState != .online || isArchived)
+                        .accessibilityLabel("关联或新建会话")
+                        .help("关联或新建会话")
+                    } else {
+                        ForEach(sessions) { session in
+                            sessionTelemetryCapsule(session, missionID: mission.id)
+                        }
                     }
                 }
+                .padding(.vertical, 1)
             }
-            Button {
-                showingBindSession = true
-            } label: {
-                Label("+ 关联会话", systemImage: "link.badge.plus")
-                    .font(.caption.weight(.semibold))
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
-            .tint(.blue)
-            .disabled(store.connectionState != .online || isArchived)
-            .accessibilityLabel("关联已有会话")
-            .help("把本地已有对话只读关联到某个角色席位，查看上下文占用与压缩次数")
-            Spacer(minLength: 4)
-            Button {
-                Task { await store.refreshMissionTelemetry(missionID: mission.id) }
-            } label: {
-                Image(systemName: "arrow.clockwise")
-                    .font(.caption.weight(.semibold))
-            }
-            .buttonStyle(.borderless)
-            .help("刷新当前群聊会话遥测")
-            .accessibilityLabel("刷新当前群聊会话遥测")
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .layoutPriority(1)
             Button {
                 confirmingKill = true
             } label: {
                 Label("急停", systemImage: "hand.raised.fill")
                     .font(.caption.weight(.bold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
             }
             .buttonStyle(.borderedProminent)
             .tint(.red)
@@ -247,6 +281,31 @@ struct MissionChatView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
         .background(Color.secondary.opacity(0.04))
+    }
+
+    private func sessionFeedbackBanner(_ text: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "checkmark.circle.fill")
+            Text(text)
+                .font(.callout.weight(.semibold))
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            Button {
+                sessionFeedback = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.bold))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("关闭提示")
+        }
+        .foregroundStyle(.green)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.green.opacity(0.12))
+        .overlay(alignment: .bottom) { Divider() }
+        .accessibilityElement(children: .combine)
     }
 
     @ViewBuilder
@@ -752,7 +811,7 @@ struct MissionChatView: View {
         .disabled(isArchived || !store.canWrite)
         .help(desktopOnly
             ? "当前绑定的是桌面端只读会话；发送时会自动开启可续接的 CLI 会话"
-            : (resuming ? "本次派发会续接当前席位已关联的原生会话" : "本次派发会新开一个干净会话"))
+            : (resuming ? "本次派发会续接当前角色已关联的原生会话" : "本次派发会新开一个干净会话"))
         .accessibilityLabel("会话模式 \(title)")
     }
 
@@ -804,6 +863,37 @@ struct MissionChatView: View {
         draft = trimmed
     }
 
+    /// Called after the bind sheet successfully detaches a role. The composer
+    /// moves to that role, adopts the chosen permission tier, and explicitly
+    /// asks for a fresh session; no dispatch happens until the user sends.
+    private func applyPreparedNewSession(slot: String, permission: WorkspacePermissionTier) {
+        composerSessionPreference = .newSession
+        selectedPermission = permission
+        if let role = enabledRoles.first(where: { candidate in candidate.slot == slot }),
+           ComposerRouting.isExecutionEngineReady(role.providerKind) {
+            selectedTarget = .role(slot: slot)
+            didChooseTarget = true
+        }
+        engineHint = nil
+        composerError = nil
+        sessionFeedback = "已准备好新会话（发送首条消息即启动）"
+    }
+
+    /// Called after a discovered session mounts successfully. The composer
+    /// follows the fresh mount and the top health capsule is refreshed.
+    private func applyBoundSession(slot: String) {
+        composerSessionPreference = .resumeBound
+        if let role = enabledRoles.first(where: { candidate in candidate.slot == slot }),
+           ComposerRouting.isExecutionEngineReady(role.providerKind) {
+            selectedTarget = .role(slot: slot)
+            didChooseTarget = true
+        }
+        engineHint = nil
+        composerError = nil
+        sessionFeedback = "已关联到此会话"
+        Task { await store.refreshMissionTelemetry(missionID: missionID) }
+    }
+
     private func synchronizeComposerContext(reset: Bool = false) {
         if reset {
             draft = ""
@@ -813,6 +903,7 @@ struct MissionChatView: View {
             composerSessionPreference = .resumeBound
             didChooseTarget = false
             appliedPermissionContext = ""
+            sessionFeedback = nil
         }
         let binding = workspaceBinding
         let permissionContext =

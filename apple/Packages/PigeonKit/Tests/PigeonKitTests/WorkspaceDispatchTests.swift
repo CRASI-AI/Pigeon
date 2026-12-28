@@ -201,6 +201,7 @@ final class WorkspaceDispatchTests: XCTestCase {
         XCTAssertEqual(dispatchObject["native_ref"] as? String, "session-alpha")
         XCTAssertEqual(CommandAction.deleteWorkspace, "delete_workspace")
         XCTAssertEqual(CommandAction.bindSession, "bind_session")
+        XCTAssertEqual(CommandAction.unbindSession, "unbind_session")
 
         let sessionJSON = """
         {"id":"ses_1","mission_id":"mis_alpha","slot":"reviewer","generation":1,
@@ -227,6 +228,23 @@ final class WorkspaceDispatchTests: XCTestCase {
         XCTAssertEqual(bindObject["action"] as? String, "bind_session")
         XCTAssertEqual(bindObject["slot"] as? String, "reviewer")
         XCTAssertEqual(bindObject["native_ref"] as? String, "session-alpha")
+
+        let unbind = DeviceCommand(
+            msgID: "cmd_unbind", action: CommandAction.unbindSession, expectedRev: 6,
+            missionID: "mis_alpha", slot: "reviewer"
+        )
+        let unbindObject = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(unbind)) as? [String: Any]
+        )
+        XCTAssertEqual(unbindObject["action"] as? String, "unbind_session")
+        XCTAssertEqual(unbindObject["mission_id"] as? String, "mis_alpha")
+        XCTAssertEqual(unbindObject["slot"] as? String, "reviewer")
+        let detached = try JSONDecoder().decode(SessionDetachedResult.self, from: Data("""
+        {"mission_id":"mis_alpha","slot":"reviewer","detached":true,"rev":6}
+        """.utf8))
+        XCTAssertEqual(detached, SessionDetachedResult(
+            missionID: "mis_alpha", slot: "reviewer", detached: true, rev: 6
+        ))
     }
 
     func testSessionUpdatedRequestsSnapshotRefreshForNativeRefWriteback() {
@@ -270,7 +288,7 @@ final class WorkspaceDispatchTests: XCTestCase {
                 workspaceKey: key, generatedAt: "2026-12-27T08:00:00Z",
                 sessions: [WorkspaceSessionRef(
                     provider: "codex", sessionID: "session-alpha", shortRef: "session",
-                    title: "Codex 会话", updatedAt: "2026-12-27T08:00:00Z", source: "fixture"
+                    title: "真实会话标题", updatedAt: "2026-12-27T08:00:00Z", source: "fixture"
                 )]
             )
         }
@@ -372,7 +390,7 @@ final class WorkspaceDispatchTests: XCTestCase {
         store.unpairLocal()
     }
 
-    func testBindSessionReplacesSeatSessionAndRefreshesTelemetry() async throws {
+    func testBindSessionReplacesRoleSessionAndRefreshesTelemetry() async throws {
         let http = FakeHTTPTransport()
         http.snapshotHandler = { Fixtures.snapshot() }
         http.messagesHandler = { _, _ in Fixtures.emptyMessageList() }
@@ -447,7 +465,7 @@ final class WorkspaceDispatchTests: XCTestCase {
         XCTAssertEqual(telemetry.contextUsedPercent, 85)
         XCTAssertEqual(telemetry.sessionID, "ses_reviewer")
 
-        // A second mount for the same seat replaces the previous local
+        // A second mount for the same role replaces the previous local
         // generation instead of leaving two active capsules behind.
         var state = PigeonState()
         _ = PigeonReducer.apply(snapshot: Fixtures.snapshot(), to: &state)
@@ -465,6 +483,115 @@ final class WorkspaceDispatchTests: XCTestCase {
         XCTAssertEqual(reviewer.map(\.id), ["ses_reviewer"])
         XCTAssertEqual(reviewer.first?.nativeRef, "session-alpha")
         XCTAssertTrue(state.sessions.contains { session in session.slot == "executor" })
+
+        continuation.finish()
+        store.unpairLocal()
+    }
+
+    func testUnbindSessionClearsRoleProjectionAndRefreshesTelemetry() async throws {
+        let http = FakeHTTPTransport()
+        http.snapshotHandler = { Fixtures.snapshot() }
+        http.messagesHandler = { _, _ in Fixtures.emptyMessageList() }
+        http.eventsHandler = { after, _ in Fixtures.emptyEvents(after: after) }
+        http.quotasHandler = { Fixtures.emptyQuotaList() }
+        let mounted = SessionSnapshot(
+            id: "ses_reviewer", missionID: "mis_alpha", slot: "reviewer",
+            generation: 1, active: true, actorID: "runner:reviewer:mis_alpha",
+            state: "idle", runID: nil, activeTurnID: nil, rev: 1,
+            updatedAt: "2026-12-27T08:00:00Z", nativeRef: "session-alpha"
+        )
+        var bound: DeviceCommand?
+        var unbound: DeviceCommand?
+        http.commandHandler = { command in
+            switch command.action {
+            case CommandAction.bindSession:
+                bound = command
+                return CommandResponse(
+                    v: "0.1", msgID: command.msgID, status: "ok",
+                    result: Fixtures.jsonValue(mounted), error: nil, eventSeq: 120, replay: false
+                )
+            case CommandAction.unbindSession:
+                unbound = command
+                return CommandResponse(
+                    v: "0.1", msgID: command.msgID, status: "ok",
+                    result: Fixtures.jsonValue(SessionDetachedResult(
+                        missionID: "mis_alpha", slot: "reviewer", detached: true, rev: 6
+                    )),
+                    error: nil, eventSeq: 121, replay: false
+                )
+            default:
+                throw PigeonClientError.commandFailed(
+                    code: "UNEXPECTED", message: command.action, retryable: false
+                )
+            }
+        }
+
+        let ws = FakeWSStreaming()
+        let (stream, continuation) = AsyncThrowingStream<PigeonWSFrame, Error>.makeStream()
+        continuation.yield(helloFrame())
+        ws.queued = [stream]
+        let store = PigeonStore(
+            http: http, ws: ws, tokenStore: InMemoryTokenStore(initial: "token-unbind"),
+            profileStore: InMemoryProfileStore(baseURL: baseURL, device: device())
+        )
+        await store.restore()
+        let online = await waitFor { store.connectionState == .online }
+        XCTAssertTrue(online)
+
+        let bindOK = await store.bindSession(
+            missionID: "mis_alpha", slot: "reviewer", nativeRef: "session-alpha"
+        )
+        XCTAssertTrue(bindOK, store.lastCommandErrorMessage ?? "")
+        XCTAssertEqual(try XCTUnwrap(bound).action, CommandAction.bindSession)
+        XCTAssertTrue(store.sessions(for: "mis_alpha").contains { session in
+            session.slot == "reviewer" && session.active
+        })
+
+        let unbindOK = await store.unbindSession(missionID: "mis_alpha", slot: "reviewer")
+        XCTAssertTrue(unbindOK, store.lastCommandErrorMessage ?? "")
+        let command = try XCTUnwrap(unbound)
+        XCTAssertEqual(command.action, CommandAction.unbindSession)
+        XCTAssertEqual(command.expectedRev, 5)
+        XCTAssertEqual(command.missionID, "mis_alpha")
+        XCTAssertEqual(command.slot, "reviewer")
+        XCTAssertEqual(command.nativeRef, nil)
+        XCTAssertTrue(store.sessions(for: "mis_alpha").filter { session in
+            session.slot == "reviewer"
+        }.isEmpty)
+        XCTAssertTrue(store.sessions(for: "mis_alpha").contains { session in
+            session.slot == "executor"
+        })
+        XCTAssertEqual(store.missions.first { mission in
+            mission.id == "mis_alpha"
+        }?.rev, 6)
+        XCTAssertEqual(http.missionTelemetryCalls, ["mis_alpha", "mis_alpha"])
+
+        // A session.detached event clears the local role projection even
+        // before the snapshot refresh lands, and still requests that refresh.
+        var state = PigeonState()
+        _ = PigeonReducer.apply(snapshot: Fixtures.snapshot(), to: &state)
+        PigeonReducer.apply(attachedSession: mounted, to: &state)
+        let event = EventView(
+            seq: 122, missionID: "mis_alpha", kind: "session.detached",
+            entityRef: "mis_alpha", entityRev: 6, opID: nil,
+            projection: .object([
+                "mission_id": .string("mis_alpha"),
+                "slot": .string("reviewer"),
+                "detached": .bool(true),
+                "rev": .number(6),
+            ]),
+            at: "2026-12-27T08:00:00Z"
+        )
+        let effects = PigeonReducer.apply(
+            events: [event], streamID: "stream-alpha", highWater: event.seq, to: &state
+        )
+        XCTAssertTrue(effects.snapshotRefresh)
+        XCTAssertTrue(state.sessions.filter { session in
+            session.missionID == "mis_alpha" && session.slot == "reviewer" && session.active
+        }.isEmpty)
+        XCTAssertEqual(state.missions.first { mission in
+            mission.id == "mis_alpha"
+        }?.rev, 6)
 
         continuation.finish()
         store.unpairLocal()

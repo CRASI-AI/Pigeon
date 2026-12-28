@@ -1973,6 +1973,118 @@ func TestBindSessionSnapshotAndMissionTelemetryLinkage(t *testing.T) {
 	}
 }
 
+func TestUnbindSessionRouteDetachesActiveRoleAndReplays(t *testing.T) {
+	ctx := context.Background()
+	e := newAPIEnv(t)
+	snap, err := e.hub.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("snapshot before bind: %v", err)
+	}
+	var missionRev int64
+	for _, mission := range snap.Missions {
+		if mission.ID == e.mission.ID {
+			missionRev = mission.Rev
+		}
+	}
+	if missionRev == 0 {
+		t.Fatalf("mission missing from snapshot: %+v", snap.Missions)
+	}
+	bind := protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "cmd_api_unbind_bind", Action: protocol.CommandBindSession,
+		ExpectedRev: missionRev, MissionID: e.mission.ID, Slot: "reviewer",
+		NativeRef: "session-api-unbind",
+	}
+	status, body := e.do("POST", "/v0/commands", e.macToken, bind)
+	if status != http.StatusOK {
+		t.Fatalf("bind_session status=%d body=%s", status, body)
+	}
+
+	snap, err = e.hub.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("snapshot after bind: %v", err)
+	}
+	var boundRev int64
+	for _, mission := range snap.Missions {
+		if mission.ID == e.mission.ID {
+			boundRev = mission.Rev
+		}
+	}
+	if boundRev != missionRev+1 {
+		t.Fatalf("mission rev after bind = %d, want %d", boundRev, missionRev+1)
+	}
+	unbind := protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "cmd_api_unbind_session", Action: protocol.CommandUnbindSession,
+		ExpectedRev: boundRev, MissionID: e.mission.ID, Slot: "reviewer",
+	}
+	status, body = e.do("POST", "/v0/commands", e.macToken, unbind)
+	if status != http.StatusOK {
+		t.Fatalf("unbind_session status=%d body=%s", status, body)
+	}
+	var resp protocol.CommandResponse
+	if err := json.Unmarshal(body, &resp); err != nil {
+		t.Fatalf("decode unbind response: %v", err)
+	}
+	if resp.Status != protocol.StatusOK || resp.Replay || resp.EventSeq == 0 {
+		t.Fatalf("unbind response envelope = %+v", resp)
+	}
+	var result struct {
+		MissionID string `json:"mission_id"`
+		Slot      string `json:"slot"`
+		Detached  bool   `json:"detached"`
+		Rev       int64  `json:"rev"`
+	}
+	if err := json.Unmarshal(resp.Result, &result); err != nil {
+		t.Fatalf("decode unbind result: %v", err)
+	}
+	if result.MissionID != e.mission.ID || result.Slot != "reviewer" ||
+		!result.Detached || result.Rev != boundRev+1 {
+		t.Fatalf("unbind result = %+v", result)
+	}
+
+	status, body = e.do("POST", "/v0/commands", e.macToken, unbind)
+	if status != http.StatusOK {
+		t.Fatalf("unbind replay status=%d body=%s", status, body)
+	}
+	var replay protocol.CommandResponse
+	if err := json.Unmarshal(body, &replay); err != nil {
+		t.Fatalf("decode unbind replay: %v", err)
+	}
+	if !replay.Replay || replay.EventSeq != resp.EventSeq ||
+		string(replay.Result) != string(resp.Result) {
+		t.Fatalf("unbind replay = %+v", replay)
+	}
+
+	status, body = e.do("GET", "/v0/snapshot", e.macToken, nil)
+	if status != http.StatusOK {
+		t.Fatalf("snapshot after unbind status=%d body=%s", status, body)
+	}
+	var after protocol.Snapshot
+	if err := json.Unmarshal(body, &after); err != nil {
+		t.Fatalf("decode snapshot after unbind: %v", err)
+	}
+	foundMissionRev := int64(0)
+	for _, mission := range after.Missions {
+		if mission.ID == e.mission.ID {
+			foundMissionRev = mission.Rev
+		}
+	}
+	if foundMissionRev != boundRev+1 {
+		t.Fatalf("mission rev after unbind = %d, want %d", foundMissionRev, boundRev+1)
+	}
+	sawExecutor := false
+	for _, session := range after.Sessions {
+		if session.Slot == "reviewer" && session.Active {
+			t.Fatalf("reviewer session remained active after unbind: %+v", session)
+		}
+		if session.Slot == "executor" && session.Active {
+			sawExecutor = true
+		}
+	}
+	if !sawExecutor {
+		t.Fatalf("executor session was affected by reviewer unbind: %+v", after.Sessions)
+	}
+}
+
 func apiWorkspaceDiscoveryFixture(t *testing.T) (string, *discovery.Scanner, string) {
 	t.Helper()
 	workspace := t.TempDir()

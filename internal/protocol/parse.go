@@ -16,6 +16,10 @@ var (
 	workspaceKeyRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
 )
 
+// ValidSlot reports whether s is a safe capability-slot identifier. The
+// grammar is shared by command handlers and handoff proposals.
+func ValidSlot(s string) bool { return slotRE.MatchString(s) }
+
 // ValidWorkspaceKey reports whether s is a safe workspace binding key.
 func ValidWorkspaceKey(s string) bool { return workspaceKeyRE.MatchString(s) }
 

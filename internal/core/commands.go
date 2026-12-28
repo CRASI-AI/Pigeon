@@ -127,6 +127,8 @@ func (h *Hub) HandleDeviceCommand(ctx context.Context, deviceID string, cmd prot
 		resp, cerr = h.commandDeleteWorkspace(ctx, deviceID, cmd)
 	case protocol.CommandBindSession:
 		resp, cerr = h.commandBindSession(ctx, deviceID, cmd)
+	case protocol.CommandUnbindSession:
+		resp, cerr = h.commandUnbindSession(ctx, deviceID, cmd)
 	default:
 		return protocol.CommandResponse{}, protocol.E(protocol.CodeUnsupported, "unsupported command action")
 	}
@@ -213,7 +215,7 @@ func (h *Hub) commandBindSession(ctx context.Context, deviceID string, cmd proto
 	if !protocol.IsSafeRef(cmd.MissionID, 128) {
 		return protocol.CommandResponse{}, protocol.E(protocol.CodeInvalidArgument, "mission_id is required")
 	}
-	if !localSlotRE.MatchString(cmd.Slot) {
+	if !protocol.ValidSlot(cmd.Slot) {
 		return protocol.CommandResponse{}, protocol.E(protocol.CodeInvalidArgument, "slot is invalid")
 	}
 	if !protocol.ValidNativeSessionRef(cmd.NativeRef) {
@@ -308,6 +310,83 @@ func (h *Hub) commandBindSession(ctx context.Context, deviceID string, cmd proto
 			return err
 		}
 		resp := commandOK(cmd, view, evt.Seq, false)
+		if err := h.insertCommandOpTx(ctx, q, principal, cmd, hash, ctrl.Epoch, resp, now); err != nil {
+			return err
+		}
+		out = resp
+		return nil
+	})
+	if err != nil {
+		return protocol.CommandResponse{}, err
+	}
+	h.notify.Broadcast()
+	return out, nil
+}
+
+// commandUnbindSession is a pure control-plane detach: it retires the active
+// session of one mission role so the next dispatch starts a fresh native
+// session. It is engine-neutral, never fires a dispatch hook, never starts a
+// process, and never sends anything to an engine.
+func (h *Hub) commandUnbindSession(ctx context.Context, deviceID string, cmd protocol.DeviceCommand) (protocol.CommandResponse, error) {
+	if !protocol.IsSafeRef(cmd.MissionID, 128) {
+		return protocol.CommandResponse{}, protocol.E(protocol.CodeInvalidArgument, "mission_id is required")
+	}
+	if !protocol.ValidSlot(cmd.Slot) {
+		return protocol.CommandResponse{}, protocol.E(protocol.CodeInvalidArgument, "slot is invalid")
+	}
+	hash, pe := commandRequestHash(cmd)
+	if pe != nil {
+		return protocol.CommandResponse{}, pe
+	}
+	principal := "device:" + deviceID
+	var out protocol.CommandResponse
+	err := h.st.Write(ctx, func(q *store.Queries) error {
+		ctrl, err := q.GetControl(ctx)
+		if err != nil {
+			return protocol.E(protocol.CodeUnavailable, "control state unavailable")
+		}
+		if ctrl.Stopped {
+			return protocol.E(protocol.CodeStopped, "hub is stopped")
+		}
+		if r, ok, pe := h.commandReplayTx(ctx, q, principal, cmd, hash); pe != nil {
+			return pe
+		} else if ok {
+			out = r
+			return nil
+		}
+		m, err := q.GetMission(ctx, cmd.MissionID)
+		if errors.Is(err, store.ErrNotFound) {
+			return protocol.E(protocol.CodeNotFound, "mission not found")
+		}
+		if err != nil {
+			return err
+		}
+		if m.State == "archived" {
+			return protocol.E(protocol.CodeDenied, "mission is archived")
+		}
+		if m.Rev != cmd.ExpectedRev {
+			return protocol.E(protocol.CodeStaleRev, "mission revision is stale")
+		}
+		now := h.nowMS()
+		if err := q.DeactivateSlotSessions(ctx, m.ID, cmd.Slot, now); err != nil {
+			return err
+		}
+		m.Rev++
+		m.UpdatedAt = now
+		if err := q.SaveMission(ctx, m); err != nil {
+			return err
+		}
+		projection := map[string]any{
+			"mission_id": m.ID, "slot": cmd.Slot, "detached": true, "rev": m.Rev,
+		}
+		evt := &store.Event{
+			MissionID: m.ID, Kind: "session.detached", EntityRef: m.ID, EntityRev: m.Rev,
+			ProjectionJSON: string(marshalRaw(projection)), At: now,
+		}
+		if err := q.AppendEvent(ctx, evt); err != nil {
+			return err
+		}
+		resp := commandOK(cmd, projection, evt.Seq, false)
 		if err := h.insertCommandOpTx(ctx, q, principal, cmd, hash, ctrl.Epoch, resp, now); err != nil {
 			return err
 		}

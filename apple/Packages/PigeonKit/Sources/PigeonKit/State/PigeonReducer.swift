@@ -231,6 +231,11 @@ public enum PigeonReducer {
             }
         case "session.attached", "session.updated", "run.created", "dispatch.recorded":
             effects.snapshotRefresh = true
+        case "session.detached":
+            if let detached = event.projection?.decoded(SessionDetachedResult.self) {
+                apply(detachedSession: detached, to: &state)
+            }
+            effects.snapshotRefresh = true
         case "role.upserted":
             if let role = event.projection?.decoded(RoleProfile.self) {
                 apply(upsertedRole: role, to: &state)
@@ -328,6 +333,28 @@ public enum PigeonReducer {
         if session.active {
             state.sessions.append(session)
         }
+    }
+
+    /// Apply the authoritative `unbind_session` receipt or the matching
+    /// `session.detached` event projection. The role's active session
+    /// projection is retired immediately and the mission revision advances so
+    /// the next command does not race the event-driven snapshot refresh.
+    public static func apply(detachedSession result: SessionDetachedResult, to state: inout PigeonState) {
+        guard !result.missionID.isEmpty else { return }
+        state.sessions.removeAll { existing in
+            existing.missionID == result.missionID &&
+                existing.slot == result.slot && existing.active
+        }
+        guard let index = state.missions.firstIndex(where: { mission in
+            mission.id == result.missionID
+        }) else { return }
+        let current = state.missions[index]
+        guard result.rev > current.rev else { return }
+        state.missions[index] = MissionSnapshot(
+            id: current.id, title: current.title, workspaceKey: current.workspaceKey,
+            templateRef: current.templateRef, ledgerRev: current.ledgerRev, state: current.state,
+            rev: result.rev, createdAt: current.createdAt, updatedAt: current.updatedAt
+        )
     }
 
     public static func apply(postResult result: PostMessageResult, to state: inout PigeonState) {

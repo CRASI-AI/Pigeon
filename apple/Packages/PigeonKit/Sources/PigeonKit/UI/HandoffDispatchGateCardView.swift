@@ -135,7 +135,7 @@ struct HandoffDispatchGateCardView: View {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Image(systemName: "person.2.fill")
                         .foregroundStyle(Color.indigo)
-                    Text("目标席位")
+                    Text("目标角色")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Text(HandoffDispatchPresentation.targetLabel(
@@ -163,7 +163,7 @@ struct HandoffDispatchGateCardView: View {
                 }
 
                 if !sourceSlot.isEmpty {
-                    Text("来源席位：\(HumanPresentation.roleDisplayName(slot: sourceSlot, roles: store.roles))")
+                    Text("来源角色：\(HumanPresentation.roleDisplayName(slot: sourceSlot, roles: store.roles))")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

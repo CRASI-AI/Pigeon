@@ -1,12 +1,15 @@
 package discovery
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -46,6 +49,30 @@ func createDiscoveryDB(t *testing.T, path string, statements ...string) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func discoveryJSONLine(t *testing.T, value any) string {
+	t.Helper()
+	body, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(body) + "\n"
+}
+
+func writeZstdDiscoveryFile(t *testing.T, path, body string, mod time.Time) {
+	t.Helper()
+	zstdPath, err := exec.LookPath("zstd")
+	if err != nil {
+		t.Skip("zstd is not installed")
+	}
+	cmd := exec.Command(zstdPath, "-q", "-c")
+	cmd.Stdin = bytes.NewBufferString(body)
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("compress zstd fixture: %v", err)
+	}
+	writeDiscoveryFile(t, path, string(out), mod)
 }
 
 func TestDiscoverMatchesFourProvidersReadOnlyAndRedactsTitles(t *testing.T) {
@@ -358,5 +385,369 @@ func TestDSHBucketEncodingAndTitleRedaction(t *testing.T) {
 	}
 	if got := safeTitle("正常标题 · 会话续接", "fallback"); got != "正常标题 · 会话续接" {
 		t.Fatalf("normal title changed: %q", got)
+	}
+}
+
+func TestDiscoverAgyPrefersTitleAndFallsBackToSanitizedPreview(t *testing.T) {
+	base := t.TempDir()
+	workspace := filepath.Join(base, "workspace")
+	if err := os.MkdirAll(workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(base, "agy", "conversation_summaries.db")
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	uris, _ := json.Marshal([]string{(&url.URL{Scheme: "file", Path: workspace}).String()})
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	ids := []string{
+		"11111111-1111-4111-8111-111111111111",
+		"22222222-2222-4222-8222-222222222222",
+		"33333333-3333-4333-8333-333333333333",
+		"44444444-4444-4444-8444-444444444444",
+		"55555555-5555-4555-8555-555555555555",
+		"66666666-6666-4666-8666-666666666666",
+	}
+	longPreview := "/plan " + strings.Repeat("很长", 40)
+	insert := func(id, title, preview string, minute int) {
+		t.Helper()
+		preview = strings.ReplaceAll(preview, "'", "''")
+		title = strings.ReplaceAll(title, "'", "''")
+		stmt := fmt.Sprintf(`INSERT INTO conversation_summaries
+			(conversation_id, title, preview, last_modified_time, workspace_uris,
+			 project_id, app_data_dir, source)
+			VALUES ('%s','%s','%s','%s','%s','','antigravity','')`,
+			id, title, preview, now.Add(time.Duration(minute)*time.Minute).Format("2006-01-02 15:04:05+00:00"),
+			strings.ReplaceAll(string(uris), "'", "''"))
+		createDiscoveryDB(t, dbPath,
+			`CREATE TABLE IF NOT EXISTS conversation_summaries (
+			 conversation_id TEXT, title TEXT, preview TEXT, last_modified_time TEXT,
+			 workspace_uris TEXT, project_id TEXT, app_data_dir TEXT, source TEXT
+			)`, stmt)
+	}
+	createDiscoveryDB(t, dbPath,
+		`CREATE TABLE conversation_summaries (
+		 conversation_id TEXT, title TEXT, preview TEXT, last_modified_time TEXT,
+		 workspace_uris TEXT, project_id TEXT, app_data_dir TEXT, source TEXT
+		)`)
+	insert(ids[0], "真实标题优先", "不会采用的预览", 6)
+	insert(ids[1], "", "/plan 请只回复这一句话：只读测试通过。", 5)
+	insert(ids[2], "", "  # 清理 Markdown 前缀  ", 4)
+	insert(ids[3], "", "<USER_REQUEST>回退请求</USER_REQUEST>", 3)
+	insert(ids[4], "", "", 2)
+	insert(ids[5], "", longPreview, 1)
+
+	scanner := NewScanner(Options{
+		CodexSessionsDir: filepath.Join(base, "missing-codex"),
+		DSHSessionsDir:   filepath.Join(base, "missing-dsh"),
+		MCodeSQLitePath:  filepath.Join(base, "missing-mcode.sqlite"),
+		AgySQLitePath:    dbPath,
+	})
+	list, err := scanner.Discover(context.Background(), protocol.WorkspaceBinding{
+		WorkspaceKey: "repo:agy-title", PrimaryPath: workspace,
+	})
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	byID := map[string]protocol.WorkspaceSessionRef{}
+	for _, ref := range list.Sessions {
+		byID[ref.SessionID] = ref
+	}
+	if got := byID[ids[0]].Title; got != "真实标题优先" {
+		t.Fatalf("title-first result = %q", got)
+	}
+	if got := byID[ids[1]].Title; got != "请只回复这一句话：只读测试通过。" {
+		t.Fatalf("preview /plan fallback = %q", got)
+	}
+	if got := byID[ids[2]].Title; got != "清理 Markdown 前缀" {
+		t.Fatalf("preview markdown fallback = %q", got)
+	}
+	if got := byID[ids[3]].Title; got != "回退请求" {
+		t.Fatalf("preview tag fallback = %q", got)
+	}
+	if got := byID[ids[4]].Title; got != "Antigravity 会话" {
+		t.Fatalf("empty fallback = %q", got)
+	}
+	if got := byID[ids[5]].Title; utf8.RuneCountInString(got) != maxAgyTitleRunes ||
+		!strings.HasSuffix(got, "…") {
+		t.Fatalf("long preview title = %q (%d runes)", got, utf8.RuneCountInString(got))
+	}
+}
+
+func TestDiscoverAgySkipsSubagentSessions(t *testing.T) {
+	base := t.TempDir()
+	workspace := filepath.Join(base, "workspace")
+	if err := os.MkdirAll(workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(base, "agy", "conversation_summaries.db")
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	uris, _ := json.Marshal([]string{(&url.URL{Scheme: "file", Path: workspace}).String()})
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	rootID := "11111111-1111-4111-8111-111111111111"
+	childID := "22222222-2222-4222-8222-222222222222"
+	createDiscoveryDB(t, dbPath,
+		`CREATE TABLE conversation_summaries (
+		 conversation_id TEXT, title TEXT, preview TEXT, last_modified_time TEXT,
+		 workspace_uris TEXT, project_id TEXT, app_data_dir TEXT, source TEXT,
+		 parent_conversation_id TEXT
+		)`,
+		fmt.Sprintf(`INSERT INTO conversation_summaries VALUES ('%s','主会话','','%s','%s','','antigravity','',NULL)`,
+			rootID, now.Format("2006-01-02 15:04:05+00:00"),
+			strings.ReplaceAll(string(uris), "'", "''")),
+		fmt.Sprintf(`INSERT INTO conversation_summaries VALUES ('%s','临时生图子代理','','%s','%s','','antigravity','','%s')`,
+			childID, now.Add(time.Minute).Format("2006-01-02 15:04:05+00:00"),
+			strings.ReplaceAll(string(uris), "'", "''"), rootID),
+	)
+	scanner := NewScanner(Options{
+		CodexSessionsDir: filepath.Join(base, "missing-codex"),
+		DSHSessionsDir:   filepath.Join(base, "missing-dsh"),
+		MCodeSQLitePath:  filepath.Join(base, "missing-mcode.sqlite"),
+		AgySQLitePath:    dbPath,
+	})
+	list, err := scanner.Discover(context.Background(), protocol.WorkspaceBinding{
+		WorkspaceKey: "repo:agy-subagent", PrimaryPath: workspace,
+	})
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	if len(list.Sessions) != 1 {
+		t.Fatalf("agy sessions = %+v, want only the top-level conversation", list.Sessions)
+	}
+	if ref := list.Sessions[0]; ref.SessionID != rootID || ref.Title != "主会话" {
+		t.Fatalf("agy top-level session = %+v, want id=%s title=主会话", ref, rootID)
+	}
+	for _, ref := range list.Sessions {
+		if ref.SessionID == childID {
+			t.Fatalf("subagent session %s leaked into workspace sessions", childID)
+		}
+	}
+}
+
+func TestDiscoverCodexExtractsFirstRealUserTextWithinBounds(t *testing.T) {
+	base := t.TempDir()
+	workspace := filepath.Join(base, "workspace")
+	if err := os.MkdirAll(workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	codexRoot := filepath.Join(base, "codex")
+	baseTime := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	ids := []string{
+		"11111111-1111-4111-8111-111111111111",
+		"22222222-2222-4222-8222-222222222222",
+		"33333333-3333-4333-8333-333333333333",
+		"44444444-4444-4444-8444-444444444444",
+	}
+	meta := func(id string) string {
+		return discoveryJSONLine(t, map[string]any{
+			"type":    "session_meta",
+			"payload": map[string]any{"id": id, "cwd": workspace},
+		})
+	}
+	userItem := func(text string) string {
+		return discoveryJSONLine(t, map[string]any{
+			"type": "response_item",
+			"payload": map[string]any{
+				"type": "message", "role": "user",
+				"content": []map[string]any{{"type": "input_text", "text": text}},
+			},
+		})
+	}
+	event := func(text string) string {
+		return discoveryJSONLine(t, map[string]any{
+			"type":    "event_msg",
+			"payload": map[string]any{"type": "user_message", "message": text},
+		})
+	}
+	systemFiller := discoveryJSONLine(t, map[string]any{
+		"type": "response_item",
+		"payload": map[string]any{
+			"type": "message", "role": "developer",
+			"content": []map[string]any{{"type": "input_text", "text": "system noise"}},
+		},
+	})
+	writeDiscoveryFile(t,
+		filepath.Join(codexRoot, "2026", "12", "28", "rollout-"+ids[0]+".jsonl"),
+		meta(ids[0])+
+			userItem("# AGENTS.md instructions for "+workspace)+
+			userItem("<environment_context>cwd</environment_context>")+
+			event("请修复登录问题并更新测试"),
+		baseTime.Add(4*time.Minute))
+	writeDiscoveryFile(t,
+		filepath.Join(codexRoot, "2026", "12", "28", "rollout-"+ids[1]+".jsonl"),
+		meta(ids[1])+
+			userItem("# AGENTS.md instructions")+
+			userItem("分析这次构建失败的原因")+
+			event("第二条消息不应成为标题"),
+		baseTime.Add(3*time.Minute))
+	late := meta(ids[2])
+	for i := 0; i < maxCodexTitleLines; i++ {
+		late += systemFiller
+	}
+	late += userItem("第四十一行才出现的真实消息")
+	writeDiscoveryFile(t,
+		filepath.Join(codexRoot, "2026", "12", "28", "rollout-"+ids[2]+".jsonl"),
+		late, baseTime.Add(2*time.Minute))
+	writeDiscoveryFile(t,
+		filepath.Join(codexRoot, "2026", "12", "28", "rollout-"+ids[3]+".jsonl"),
+		meta(ids[3])+userItem("<environment_context>only</environment_context>"),
+		baseTime.Add(time.Minute))
+
+	scanner := NewScanner(Options{
+		CodexSessionsDir: codexRoot,
+		DSHSessionsDir:   filepath.Join(base, "missing-dsh"),
+		MCodeSQLitePath:  filepath.Join(base, "missing-mcode.sqlite"),
+		AgySQLitePath:    filepath.Join(base, "missing-agy.sqlite"),
+	})
+	list, err := scanner.Discover(context.Background(), protocol.WorkspaceBinding{
+		WorkspaceKey: "repo:codex-title", PrimaryPath: workspace,
+	})
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	byID := map[string]protocol.WorkspaceSessionRef{}
+	for _, ref := range list.Sessions {
+		byID[ref.SessionID] = ref
+	}
+	want := map[string]string{
+		ids[0]: "请修复登录问题并更新测试",
+		ids[1]: "分析这次构建失败的原因",
+		ids[2]: "Codex 会话",
+		ids[3]: "Codex 会话",
+	}
+	for id, title := range want {
+		if got := byID[id].Title; got != title {
+			t.Fatalf("codex title for %s = %q, want %q", id, got, title)
+		}
+	}
+}
+
+func TestDiscoverDSHTitlesFromZstdSkipSystemEntriesAndRespectLineBound(t *testing.T) {
+	base := t.TempDir()
+	workspace := filepath.Join(base, "workspace")
+	if err := os.MkdirAll(workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dshRoot := filepath.Join(base, "dsh")
+	bucket := "--" + encodeDSHPath(workspace) + "--"
+	baseTime := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	ids := []string{
+		"11111111-1111-4111-8111-111111111111",
+		"22222222-2222-4222-8222-222222222222",
+		"33333333-3333-4333-8333-333333333333",
+	}
+	record := func(value map[string]any) string {
+		return discoveryJSONLine(t, value)
+	}
+	spliced := func(kind, role, text string) string {
+		return record(map[string]any{
+			"type": "agent/inbox/spliced",
+			"data": map[string]any{
+				"inserted": []map[string]any{{
+					"role": role, "source": map[string]any{"kind": kind},
+					"content": []map[string]any{{"type": "text", "text": text}},
+				}},
+			},
+		})
+	}
+	userMessage := func(kind, text string) string {
+		return record(map[string]any{
+			"type": "user/message",
+			"data": map[string]any{
+				"role": "user", "source": map[string]any{"kind": kind},
+				"content": []map[string]any{{"type": "text", "text": text}},
+			},
+		})
+	}
+	approvalText := `The user changed the approval policy from "ask" to "never ask"`
+	first := record(map[string]any{"type": "session"}) +
+		spliced("user-approval", "user", approvalText) +
+		userMessage("agent-instructions", "<system-reminder>injected</system-reminder>") +
+		userMessage("time-context", "Time sampled while preparing turn 1") +
+		spliced("user", "user", "# 真实标题：修复群聊顶栏")
+	writeZstdDiscoveryFile(t,
+		filepath.Join(dshRoot, bucket, ids[0], "session.v4.jsonl.zstd"),
+		first, baseTime.Add(3*time.Minute))
+	second := record(map[string]any{"type": "session"}) +
+		spliced("user-approval", "user", approvalText)
+	writeZstdDiscoveryFile(t,
+		filepath.Join(dshRoot, bucket, ids[1], "session.v4.jsonl.zstd"),
+		second, baseTime.Add(2*time.Minute))
+	late := record(map[string]any{"type": "session"})
+	for i := 0; i < maxDSHTitleLines-1; i++ {
+		late += record(map[string]any{"type": "step/start", "seq": i})
+	}
+	late += spliced("user", "user", "第三十一行才出现的真实消息")
+	writeZstdDiscoveryFile(t,
+		filepath.Join(dshRoot, bucket, ids[2], "session.v4.jsonl.zstd"),
+		late, baseTime.Add(time.Minute))
+
+	scanner := NewScanner(Options{
+		CodexSessionsDir: filepath.Join(base, "missing-codex"),
+		DSHSessionsDir:   dshRoot,
+		MCodeSQLitePath:  filepath.Join(base, "missing-mcode.sqlite"),
+		AgySQLitePath:    filepath.Join(base, "missing-agy.sqlite"),
+	})
+	list, err := scanner.Discover(context.Background(), protocol.WorkspaceBinding{
+		WorkspaceKey: "repo:dsh-title", PrimaryPath: workspace,
+	})
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	byID := map[string]protocol.WorkspaceSessionRef{}
+	for _, ref := range list.Sessions {
+		byID[ref.SessionID] = ref
+	}
+	if got := byID[ids[0]].Title; got != "真实标题：修复群聊顶栏" {
+		t.Fatalf("dsh real title = %q", got)
+	}
+	if got := byID[ids[1]].Title; got != "DSF 会话" {
+		t.Fatalf("dsh approval-only fallback = %q", got)
+	}
+	if got := byID[ids[2]].Title; got != "DSF 会话" {
+		t.Fatalf("dsh line-bound fallback = %q", got)
+	}
+}
+
+func TestExtractDSHTitleHonorsByteBoundAndMissingZstdFallsBack(t *testing.T) {
+	hugeMessage := discoveryJSONLine(t, map[string]any{
+		"type": "user/message",
+		"data": map[string]any{
+			"role": "user", "source": map[string]any{"kind": "user"},
+			"content": []map[string]any{{"type": "text", "text": strings.Repeat("长", maxDSHTitleBytes)}},
+		},
+	})
+	if got := extractDSHTitle(io.LimitReader(strings.NewReader(hugeMessage), maxDSHTitleBytes)); got != "" {
+		t.Fatalf("oversized single line was not bounded: %q", got)
+	}
+
+	base := t.TempDir()
+	workspace := filepath.Join(base, "workspace")
+	if err := os.MkdirAll(workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dshRoot := filepath.Join(base, "dsh")
+	bucket := "--" + encodeDSHPath(workspace) + "--"
+	id := "11111111-1111-4111-8111-111111111111"
+	writeDiscoveryFile(t,
+		filepath.Join(dshRoot, bucket, id, "session.v4.jsonl.zstd"),
+		"not-needed-when-zstd-is-missing", time.Now())
+	t.Setenv("PATH", t.TempDir())
+	scanner := NewScanner(Options{
+		CodexSessionsDir: filepath.Join(base, "missing-codex"),
+		DSHSessionsDir:   dshRoot,
+		MCodeSQLitePath:  filepath.Join(base, "missing-mcode.sqlite"),
+		AgySQLitePath:    filepath.Join(base, "missing-agy.sqlite"),
+	})
+	list, err := scanner.Discover(context.Background(), protocol.WorkspaceBinding{
+		WorkspaceKey: "repo:dsh-no-zstd", PrimaryPath: workspace,
+	})
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	if len(list.Sessions) != 1 || list.Sessions[0].Title != "DSF 会话" {
+		t.Fatalf("missing zstd fallback sessions = %+v", list.Sessions)
 	}
 }

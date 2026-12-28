@@ -242,6 +242,7 @@ const (
 	CommandUpsertWorkspace = "upsert_workspace"
 	CommandDeleteWorkspace = "delete_workspace"
 	CommandBindSession     = "bind_session"
+	CommandUnbindSession   = "unbind_session"
 )
 
 var CommandActions = []string{
@@ -249,7 +250,7 @@ var CommandActions = []string{
 	CommandArchiveMission, CommandDeleteMission,
 	CommandUpsertRole, CommandDeleteRole,
 	CommandUpsertWorkspace, CommandDeleteWorkspace,
-	CommandBindSession,
+	CommandBindSession, CommandUnbindSession,
 }
 
 func ValidCommandAction(action string) bool {

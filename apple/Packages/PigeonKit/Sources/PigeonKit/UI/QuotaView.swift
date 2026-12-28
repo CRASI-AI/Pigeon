@@ -30,7 +30,7 @@ struct QuotaView: View {
     var body: some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 14) {
-                Text("下方按席位展示各绑定引擎的云端订阅额度。百分比表示剩余额度，进度条与重置倒计时来自云端额度窗口。")
+                Text("下方按角色展示各绑定引擎的云端订阅额度。百分比表示剩余额度，进度条与重置倒计时来自云端额度窗口。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                 if let quotaError = store.quotaError {

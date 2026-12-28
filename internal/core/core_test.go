@@ -729,6 +729,227 @@ func TestBindSessionIsNeutralIdempotentAndOptimistic(t *testing.T) {
 	}
 }
 
+func TestUnbindSessionIsNeutralIdempotentAndOptimistic(t *testing.T) {
+	e := newTestEnv(t, nil, nil)
+	ctx := context.Background()
+	dev, _ := pairTestDevice(t, e, "mac", "macos")
+	jobs := make(chan protocol.DispatchJob, 4)
+	e.h.SetDispatchHook(func(job protocol.DispatchJob) { jobs <- job })
+	messagesBefore := len(e.messages())
+
+	missionRev := func() int64 {
+		t.Helper()
+		snap, err := e.h.Snapshot(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, mission := range snap.Missions {
+			if mission.ID == e.mission.ID {
+				return mission.Rev
+			}
+		}
+		t.Fatalf("mission %s missing from snapshot", e.mission.ID)
+		return 0
+	}
+
+	// Mount one reviewer session first so unbind has a real active row to
+	// retire. The executor session from AttachObserve must stay untouched.
+	bind := protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "cmd_unbind_bind", Action: protocol.CommandBindSession,
+		ExpectedRev: missionRev(), MissionID: e.mission.ID, Slot: "reviewer",
+		NativeRef: "session-reviewer-unbind",
+	}
+	if _, err := e.h.HandleDeviceCommand(ctx, dev.ID, bind); err != nil {
+		t.Fatalf("bind_session for unbind setup: %v", err)
+	}
+	if !protocol.ValidCommandAction(protocol.CommandUnbindSession) {
+		t.Fatal("unbind_session is not a valid command action")
+	}
+
+	revBefore := missionRev()
+	unbind := protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "cmd_unbind_1", Action: protocol.CommandUnbindSession,
+		ExpectedRev: revBefore, MissionID: e.mission.ID, Slot: "reviewer",
+	}
+	resp, err := e.h.HandleDeviceCommand(ctx, dev.ID, unbind)
+	if err != nil {
+		t.Fatalf("unbind_session: %v", err)
+	}
+	var result struct {
+		MissionID string `json:"mission_id"`
+		Slot      string `json:"slot"`
+		Detached  bool   `json:"detached"`
+		Rev       int64  `json:"rev"`
+	}
+	if err := json.Unmarshal(resp.Result, &result); err != nil {
+		t.Fatalf("decode unbind result %s: %v", resp.Result, err)
+	}
+	if result.MissionID != e.mission.ID || result.Slot != "reviewer" ||
+		!result.Detached || result.Rev != revBefore+1 ||
+		resp.EventSeq == 0 || resp.Replay {
+		t.Fatalf("unbind result = %+v resp=%+v", result, resp)
+	}
+	if got := missionRev(); got != revBefore+1 {
+		t.Fatalf("mission rev after unbind = %d, want %d", got, revBefore+1)
+	}
+
+	snap, err := e.h.Snapshot(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	activeReviewer := 0
+	sawExecutor := false
+	for _, session := range snap.Sessions {
+		if session.Slot == "reviewer" && session.Active {
+			activeReviewer++
+		}
+		if session.Slot == "executor" && session.Active {
+			sawExecutor = true
+		}
+	}
+	if activeReviewer != 0 || !sawExecutor {
+		t.Fatalf("active sessions after unbind = %+v", snap.Sessions)
+	}
+
+	var detachedEvents []store.Event
+	var reviewerRows []store.Session
+	if err := e.st.Read(ctx, func(q *store.Queries) error {
+		events, readErr := q.ListEvents(ctx, 0, 500)
+		if readErr != nil {
+			return readErr
+		}
+		for _, ev := range events {
+			if ev.Kind == "session.detached" {
+				detachedEvents = append(detachedEvents, ev)
+			}
+		}
+		rows, readErr := q.ListSessionsByMission(ctx, e.mission.ID)
+		if readErr != nil {
+			return readErr
+		}
+		for _, row := range rows {
+			if row.Slot == "reviewer" {
+				reviewerRows = append(reviewerRows, row)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(detachedEvents) != 1 {
+		t.Fatalf("session.detached events = %+v", detachedEvents)
+	}
+	event := detachedEvents[0]
+	if event.MissionID != e.mission.ID || event.EntityRef != e.mission.ID ||
+		event.EntityRev != revBefore+1 {
+		t.Fatalf("session.detached event envelope = %+v", event)
+	}
+	var projected struct {
+		MissionID string `json:"mission_id"`
+		Slot      string `json:"slot"`
+		Detached  bool   `json:"detached"`
+		Rev       int64  `json:"rev"`
+	}
+	if err := json.Unmarshal([]byte(event.ProjectionJSON), &projected); err != nil {
+		t.Fatalf("decode session.detached projection: %v", err)
+	}
+	if projected.MissionID != e.mission.ID || projected.Slot != "reviewer" ||
+		!projected.Detached || projected.Rev != revBefore+1 {
+		t.Fatalf("session.detached projection = %+v", projected)
+	}
+	if len(reviewerRows) != 1 || reviewerRows[0].Active ||
+		reviewerRows[0].NativeRef != "session-reviewer-unbind" {
+		t.Fatalf("reviewer rows after unbind = %+v", reviewerRows)
+	}
+
+	// The same device principal + msg_id replays the receipt without a second
+	// revision bump, event or state change.
+	replay, err := e.h.HandleDeviceCommand(ctx, dev.ID, unbind)
+	if err != nil || !replay.Replay || replay.EventSeq != resp.EventSeq ||
+		string(replay.Result) != string(resp.Result) {
+		t.Fatalf("unbind replay = %+v err=%v", replay, err)
+	}
+	if got := missionRev(); got != revBefore+1 {
+		t.Fatalf("mission rev after replay = %d, want %d", got, revBefore+1)
+	}
+	conflict := unbind
+	conflict.Slot = "executor"
+	if _, err := e.h.HandleDeviceCommand(ctx, dev.ID, conflict); err == nil {
+		t.Fatal("reusing msg_id with a different unbind payload was accepted")
+	} else {
+		requireProtocolCode(t, err, protocol.CodeIDConflict)
+	}
+	stale := unbind
+	stale.MsgID = "cmd_unbind_stale"
+	stale.ExpectedRev = revBefore
+	if _, err := e.h.HandleDeviceCommand(ctx, dev.ID, stale); err == nil {
+		t.Fatal("stale unbind_session was accepted")
+	} else {
+		requireProtocolCode(t, err, protocol.CodeStaleRev)
+	}
+
+	// Detaching an already-empty role succeeds and still advances revision so
+	// the client can safely reset its composer to "new session".
+	emptyRev := missionRev()
+	empty := protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "cmd_unbind_empty", Action: protocol.CommandUnbindSession,
+		ExpectedRev: emptyRev, MissionID: e.mission.ID, Slot: "reviewer",
+	}
+	if _, err := e.h.HandleDeviceCommand(ctx, dev.ID, empty); err != nil {
+		t.Fatalf("unbind already-empty slot: %v", err)
+	}
+	if got := missionRev(); got != emptyRev+1 {
+		t.Fatalf("mission rev after empty unbind = %d, want %d", got, emptyRev+1)
+	}
+
+	invalidCommands := []protocol.DeviceCommand{
+		{V: protocol.Version, MsgID: "cmd_unbind_bad_slot", Action: protocol.CommandUnbindSession,
+			ExpectedRev: missionRev(), MissionID: e.mission.ID, Slot: "Bad Slot"},
+		{V: protocol.Version, MsgID: "cmd_unbind_no_mission", Action: protocol.CommandUnbindSession,
+			ExpectedRev: 0, MissionID: "", Slot: "reviewer"},
+		{V: protocol.Version, MsgID: "cmd_unbind_missing", Action: protocol.CommandUnbindSession,
+			ExpectedRev: 0, MissionID: "mis_missing", Slot: "reviewer"},
+	}
+	for _, cmd := range invalidCommands {
+		_, err := e.h.HandleDeviceCommand(ctx, dev.ID, cmd)
+		if err == nil {
+			t.Fatalf("invalid unbind_session was accepted: %+v", cmd)
+		}
+		if cmd.MissionID == "" || cmd.Slot == "Bad Slot" {
+			requireProtocolCode(t, err, protocol.CodeInvalidArgument)
+		} else {
+			requireProtocolCode(t, err, protocol.CodeNotFound)
+		}
+	}
+
+	// A pure detach never triggers the execution manager and never appends a
+	// dispatch message or run.
+	select {
+	case job := <-jobs:
+		t.Fatalf("unbind_session triggered dispatch hook: %+v", job)
+	case <-time.After(150 * time.Millisecond):
+	}
+	if got := len(e.messages()); got != messagesBefore {
+		t.Fatalf("unbind_session appended messages: got %d want %d", got, messagesBefore)
+	}
+
+	archiveRev := missionRev()
+	if _, err := e.h.HandleDeviceCommand(ctx, dev.ID, protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "cmd_unbind_archive", Action: protocol.CommandArchiveMission,
+		ExpectedRev: archiveRev, MissionID: e.mission.ID,
+	}); err != nil {
+		t.Fatalf("archive mission: %v", err)
+	}
+	if _, err := e.h.HandleDeviceCommand(ctx, dev.ID, protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "cmd_unbind_archived", Action: protocol.CommandUnbindSession,
+		ExpectedRev: missionRev(), MissionID: e.mission.ID, Slot: "reviewer",
+	}); err == nil {
+		t.Fatal("unbind_session on archived mission was accepted")
+	} else {
+		requireProtocolCode(t, err, protocol.CodeDenied)
+	}
+}
+
 func TestDispatchHooksAndElevatedOnceGateApprovalConsumesExactlyOnce(t *testing.T) {
 	e := newTestEnv(t, nil, nil)
 	ctx := context.Background()

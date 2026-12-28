@@ -1107,7 +1107,7 @@ public final class PigeonStore: ObservableObject {
         let trimmedRef = nativeRef.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedSlot = slot.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedRef.isEmpty, !trimmedSlot.isEmpty else {
-            lastCommandErrorMessage = "请选择一个角色席位和要关联的已有会话"
+            lastCommandErrorMessage = "请选择一个角色和要关联的已有会话"
             return false
         }
         do { try requireWritable() } catch { lastCommandErrorMessage = Self.message(for: error); return false }
@@ -1134,6 +1134,49 @@ public final class PigeonStore: ObservableObject {
                 return false
             }
             PigeonReducer.apply(attachedSession: session, to: &state)
+            lastSyncedAt = Date()
+            await refreshMissionTelemetry(missionID: missionID)
+            return true
+        } catch {
+            return handleCommandError(error, missionID: missionID)
+        }
+    }
+
+    /// Release the active native session of one mission role without
+    /// dispatching anything. The next explicit user message starts a fresh
+    /// session with the composer's selected permission tier.
+    @discardableResult
+    public func unbindSession(missionID: String, slot: String) async -> Bool {
+        lastCommandErrorMessage = nil
+        let trimmedMissionID = missionID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedSlot = slot.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedMissionID.isEmpty, !trimmedSlot.isEmpty else {
+            lastCommandErrorMessage = "请选择一个角色后再开启新会话"
+            return false
+        }
+        do { try requireWritable() } catch { lastCommandErrorMessage = Self.message(for: error); return false }
+        guard let mission = state.missions.first(where: { candidate in candidate.id == trimmedMissionID }) else {
+            lastCommandErrorMessage = "群不存在或快照尚未加载"
+            return false
+        }
+        guard mission.state != "archived" else {
+            lastCommandErrorMessage = "已归档的群不能开启新会话"
+            return false
+        }
+        guard !isBindingSession else { return false }
+        isBindingSession = true
+        defer { isBindingSession = false }
+        let command = DeviceCommand(
+            msgID: newMessageID("cmd"), action: CommandAction.unbindSession,
+            expectedRev: mission.rev, missionID: trimmedMissionID, slot: trimmedSlot
+        )
+        do {
+            let response = try await http.command(command)
+            guard let result = response.result?.decoded(SessionDetachedResult.self) else {
+                lastCommandErrorMessage = "unbind_session 回执无法解析"
+                return false
+            }
+            PigeonReducer.apply(detachedSession: result, to: &state)
             lastSyncedAt = Date()
             await refreshMissionTelemetry(missionID: missionID)
             return true

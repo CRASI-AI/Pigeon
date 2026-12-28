@@ -27,12 +27,17 @@ import (
 )
 
 const (
-	discoveryTimeout = 5 * time.Second
-	maxPerProvider   = 10
-	maxTitleRunes    = 80
-	maxSessionIDLen  = 256
-	maxFirstLine     = 1 << 20
-	maxSQLiteRows    = 5000
+	discoveryTimeout   = 5 * time.Second
+	maxPerProvider     = 10
+	maxTitleRunes      = 80
+	maxAgyTitleRunes   = 48
+	maxSessionIDLen    = 256
+	maxFirstLine       = 1 << 20
+	maxSQLiteRows      = 5000
+	maxCodexTitleLines = 40
+	maxCodexTitleBytes = 256 << 10
+	maxDSHTitleLines   = 30
+	maxDSHTitleBytes   = 32 << 10
 
 	readOnlySQLiteSuffix = "mode=ro&immutable=1"
 	sqliteDriverName     = "sqlite"
@@ -289,6 +294,10 @@ func shortSessionRef(sessionID string) string {
 }
 
 func safeTitle(raw, fallback string) string {
+	return safeTitleLimited(raw, fallback, maxTitleRunes)
+}
+
+func safeTitleLimited(raw, fallback string, limit int) string {
 	value := strings.TrimSpace(strings.Join(strings.Fields(raw), " "))
 	if value == "" {
 		return fallback
@@ -308,11 +317,30 @@ func safeTitle(raw, fallback string) string {
 	if value == "" {
 		return fallback
 	}
-	if utf8.RuneCountInString(value) > maxTitleRunes {
+	if limit > 0 && utf8.RuneCountInString(value) > limit {
 		runes := []rune(value)
-		value = string(runes[:maxTitleRunes-1]) + "…"
+		value = string(runes[:limit-1]) + "…"
 	}
 	return value
+}
+
+// stripLeadingTitleNoise removes the small set of machine prefixes that the
+// local session stores prepend to a real user request before it is redacted.
+func stripLeadingTitleNoise(raw string) string {
+	value := strings.TrimSpace(raw)
+	for {
+		switch {
+		case strings.HasPrefix(value, "<USER_REQUEST>"):
+			value = strings.TrimSpace(strings.TrimPrefix(value, "<USER_REQUEST>"))
+			value = strings.TrimSpace(strings.TrimSuffix(value, "</USER_REQUEST>"))
+		case strings.HasPrefix(value, "# "):
+			value = strings.TrimSpace(strings.TrimPrefix(value, "# "))
+		case strings.HasPrefix(value, "/plan "):
+			value = strings.TrimSpace(strings.TrimPrefix(value, "/plan "))
+		default:
+			return value
+		}
+	}
 }
 
 func formatTimestamp(t time.Time) string {
@@ -393,9 +421,10 @@ func (s *Scanner) discoverCodex(ctx context.Context, match workspaceMatcher) []p
 		if !valid || !match.matchesPath(cwd) {
 			continue
 		}
+		title := safeTitle(readCodexTitle(candidate.path), "Codex 会话")
 		out = append(out, protocol.WorkspaceSessionRef{
 			Provider: "codex", SessionID: sessionID, ShortRef: shortSessionRef(sessionID),
-			Title: "Codex 会话", UpdatedAt: formatTimestamp(candidate.mod),
+			Title: title, UpdatedAt: formatTimestamp(candidate.mod),
 			Source: "codex rollout first line", Resumable: true, Origin: "cli",
 		})
 	}
@@ -438,6 +467,73 @@ func readCodexFirstLine(path string) (cwd, id string, ok bool) {
 		}
 	}
 	return strings.TrimSpace(cwd), strings.TrimSpace(id), strings.TrimSpace(cwd) != "" && strings.TrimSpace(id) != ""
+}
+
+// readCodexTitle scans only the first forty records after the session meta
+// line, bounded to 256 KiB, and returns the first real user text. System
+// injections (AGENTS instructions and environment tags) are skipped.
+func readCodexTitle(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	reader := bufio.NewReaderSize(f, 64*1024)
+	if _, err := reader.ReadBytes('\n'); err != nil {
+		return ""
+	}
+	limited := bufio.NewReaderSize(
+		io.LimitReader(reader, maxCodexTitleBytes), 64*1024,
+	)
+	for i := 0; i < maxCodexTitleLines; i++ {
+		line, err := limited.ReadBytes('\n')
+		if len(line) > 0 {
+			if text := codexUserText(line); text != "" {
+				return text
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	return ""
+}
+
+func codexUserText(line []byte) string {
+	var record struct {
+		Type    string `json:"type"`
+		Payload struct {
+			Type    string `json:"type"`
+			Role    string `json:"role"`
+			Message string `json:"message"`
+			Content []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"payload"`
+	}
+	if json.Unmarshal(line, &record) != nil {
+		return ""
+	}
+	switch {
+	case record.Type == "event_msg" && record.Payload.Type == "user_message":
+		return strings.TrimSpace(record.Payload.Message)
+	case record.Type == "response_item" && record.Payload.Type == "message" &&
+		record.Payload.Role == "user":
+		parts := make([]string, 0, len(record.Payload.Content))
+		for _, content := range record.Payload.Content {
+			if text := strings.TrimSpace(content.Text); text != "" {
+				parts = append(parts, text)
+			}
+		}
+		text := strings.TrimSpace(strings.Join(parts, " "))
+		if text == "" || strings.HasPrefix(text, "<") ||
+			strings.HasPrefix(text, "# AGENTS") {
+			return ""
+		}
+		return text
+	}
+	return ""
 }
 
 // --- DSH session directory discovery --------------------------------------
@@ -505,8 +601,9 @@ func (s *Scanner) discoverDSH(ctx context.Context, match workspaceMatcher, bindi
 	buckets := dshBucketNames(binding)
 	out := make([]protocol.WorkspaceSessionRef, 0, maxPerProvider)
 	type found struct {
-		ref protocol.WorkspaceSessionRef
-		mod time.Time
+		ref  protocol.WorkspaceSessionRef
+		mod  time.Time
+		path string
 	}
 	matches := make([]found, 0)
 	for _, bucket := range entries {
@@ -543,7 +640,8 @@ func (s *Scanner) discoverDSH(ctx context.Context, match workspaceMatcher, bindi
 					Title: "DSF 会话", UpdatedAt: formatTimestamp(info.ModTime()),
 					Source: "dsh session.v4 directory", Resumable: true, Origin: "cli",
 				},
-				mod: info.ModTime(),
+				mod:  info.ModTime(),
+				path: sessionFile,
 			})
 		}
 	}
@@ -557,10 +655,189 @@ func (s *Scanner) discoverDSH(ctx context.Context, match workspaceMatcher, bindi
 		if len(out) >= maxPerProvider {
 			break
 		}
-		out = append(out, item.ref)
+		ref := item.ref
+		ref.Title = readDSHTitle(ctx, item.path)
+		out = append(out, ref)
 	}
 	_ = match
 	return out
+}
+
+// lookPathZstd mirrors exec.LookPath without importing os/exec, which the
+// immutable discovery leaf deliberately forbids. It only scans PATH for an
+// executable regular file.
+func lookPathZstd() (string, bool) {
+	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+		if dir == "" {
+			dir = "."
+		}
+		candidate := filepath.Join(dir, "zstd")
+		info, err := os.Stat(candidate)
+		if err != nil || info.IsDir() || info.Mode()&0o111 == 0 {
+			continue
+		}
+		return candidate, true
+	}
+	return "", false
+}
+
+// readDSHTitle decompresses at most the first 32 KiB / 30 lines of one DSH
+// session and reaps the zstd child immediately after the first user text is
+// found. A missing zstd binary degrades to the static, redacted fallback.
+func readDSHTitle(ctx context.Context, path string) string {
+	zstdPath, ok := lookPathZstd()
+	if !ok {
+		return "DSF 会话"
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return "DSF 会话"
+	}
+	readEnd, writeEnd, err := os.Pipe()
+	if err != nil {
+		return "DSF 会话"
+	}
+	proc, err := os.StartProcess(zstdPath, []string{zstdPath, "-dc", path}, &os.ProcAttr{
+		Files: []*os.File{nil, writeEnd, nil},
+	})
+	_ = writeEnd.Close()
+	if err != nil {
+		_ = readEnd.Close()
+		return "DSF 会话"
+	}
+	contextDone := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = proc.Kill()
+		case <-contextDone:
+		}
+	}()
+	title := extractDSHTitle(io.LimitReader(readEnd, maxDSHTitleBytes))
+	close(contextDone)
+	if proc != nil {
+		_ = proc.Kill()
+	}
+	_, _ = proc.Wait()
+	_ = readEnd.Close()
+	if title == "" {
+		return "DSF 会话"
+	}
+	return safeTitle(title, "DSF 会话")
+}
+
+func extractDSHTitle(reader io.Reader) string {
+	buffered := bufio.NewReaderSize(reader, 32*1024)
+	for i := 0; i < maxDSHTitleLines; i++ {
+		line, err := buffered.ReadBytes('\n')
+		if len(line) > 0 {
+			if text := dshUserText(line); text != "" {
+				if cleaned := stripLeadingTitleNoise(text); cleaned != "" {
+					return cleaned
+				}
+			}
+		}
+		if err != nil {
+			break
+		}
+	}
+	return ""
+}
+
+// dshUserText accepts only records whose source kind is a real user message.
+// DSH also emits approval changes, skill catalogs and runtime context as
+// user-role inbox inserts; those must never become a session title.
+func dshUserText(line []byte) string {
+	var record struct {
+		Type string          `json:"type"`
+		Data json.RawMessage `json:"data"`
+	}
+	if json.Unmarshal(line, &record) != nil {
+		return ""
+	}
+	switch record.Type {
+	case "agent/inbox/spliced":
+		var data struct {
+			Inserted []struct {
+				Role    string          `json:"role"`
+				Source  json.RawMessage `json:"source"`
+				Content []struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"inserted"`
+		}
+		if json.Unmarshal(record.Data, &data) != nil {
+			return ""
+		}
+		for _, item := range data.Inserted {
+			if item.Role != "" && item.Role != "user" {
+				continue
+			}
+			if !dshSourceIsUser(item.Source) {
+				continue
+			}
+			if text := joinTextContent(item.Content); text != "" {
+				return text
+			}
+		}
+	case "user/message":
+		var data struct {
+			Role    string          `json:"role"`
+			Source  json.RawMessage `json:"source"`
+			Content []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+			Text string `json:"text"`
+		}
+		if json.Unmarshal(record.Data, &data) != nil {
+			return ""
+		}
+		if data.Role != "" && data.Role != "user" {
+			return ""
+		}
+		if !dshSourceIsUser(data.Source) {
+			return ""
+		}
+		if text := joinTextContent(data.Content); text != "" {
+			return text
+		}
+		return strings.TrimSpace(data.Text)
+	}
+	return ""
+}
+
+func joinTextContent(content []struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}) string {
+	parts := make([]string, 0, len(content))
+	for _, item := range content {
+		if text := strings.TrimSpace(item.Text); text != "" {
+			parts = append(parts, text)
+		}
+	}
+	return strings.TrimSpace(strings.Join(parts, " "))
+}
+
+func dshSourceIsUser(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return true
+	}
+	var source struct {
+		Kind string `json:"kind"`
+	}
+	if json.Unmarshal(raw, &source) == nil {
+		return source.Kind == "" || source.Kind == "user"
+	}
+	var kind string
+	if json.Unmarshal(raw, &kind) == nil {
+		return kind == "" || kind == "user"
+	}
+	return true
 }
 
 // --- Immutable SQLite helpers ---------------------------------------------
@@ -869,11 +1146,13 @@ func (s *Scanner) discoverAgy(ctx context.Context, match workspaceMatcher) []pro
 	query := `SELECT ` + strings.Join([]string{
 		selectColumn(cols, "conversation_id", "''"),
 		selectColumn(cols, "title", "''"),
+		selectColumn(cols, "preview", "''"),
 		selectColumn(cols, "last_modified_time", "NULL"),
 		selectColumn(cols, "workspace_uris", "''"),
 		selectColumn(cols, "project_id", "''"),
 		selectColumn(cols, "app_data_dir", "''"),
 		selectColumn(cols, "source", "''"),
+		selectColumn(cols, "parent_conversation_id", "''"),
 	}, ", ") + ` FROM conversation_summaries`
 	if cols["last_modified_time"] {
 		query += ` ORDER BY last_modified_time DESC`
@@ -894,9 +1173,15 @@ func (s *Scanner) discoverAgy(ctx context.Context, match workspaceMatcher) []pro
 		if ctx.Err() != nil {
 			break
 		}
-		var id, title, workspaceURIs, projectID, appDataDir, source sql.NullString
+		var id, title, preview, workspaceURIs, projectID, appDataDir, source, parentID sql.NullString
 		var rawTime any
-		if err := rows.Scan(&id, &title, &rawTime, &workspaceURIs, &projectID, &appDataDir, &source); err != nil {
+		if err := rows.Scan(&id, &title, &preview, &rawTime, &workspaceURIs, &projectID, &appDataDir, &source, &parentID); err != nil {
+			continue
+		}
+		// Antigravity stores ephemeral subagent conversations (image generation,
+		// delegated tasks) in the same table. Only top-level conversations belong
+		// in the workspace session list.
+		if strings.TrimSpace(parentID.String) != "" {
 			continue
 		}
 		matched := false
@@ -918,10 +1203,16 @@ func (s *Scanner) discoverAgy(ctx context.Context, match workspaceMatcher) []pro
 		}
 		mod := parseSQLiteTime(rawTime)
 		resumable, origin := agySessionOrigin(appDataDir.String, source.String)
+		sessionTitle := safeTitleLimited(title.String, "", maxAgyTitleRunes)
+		if sessionTitle == "" {
+			sessionTitle = safeTitleLimited(
+				stripLeadingTitleNoise(preview.String), "Antigravity 会话", maxAgyTitleRunes,
+			)
+		}
 		items = append(items, item{
 			ref: protocol.WorkspaceSessionRef{
 				Provider: "agy", SessionID: sessionID, ShortRef: shortSessionRef(sessionID),
-				Title: safeTitle(title.String, "Antigravity 会话"), UpdatedAt: formatTimestamp(mod),
+				Title: sessionTitle, UpdatedAt: formatTimestamp(mod),
 				Source: "agy immutable sqlite", Resumable: resumable, Origin: origin,
 			},
 			mod: mod,

@@ -16,6 +16,17 @@ private func bindEngineDisplayName(_ raw: String?) -> String {
     return HumanPresentation.quotaProviderDisplayName(value)
 }
 
+private func bindEngineToolName(_ raw: String?) -> String {
+    switch canonicalBindEngine(raw) {
+    case "agy": return "Antigravity CLI"
+    case "codex": return "Codex CLI"
+    case "dsh": return "DSF (dsh)"
+    case "mcode": return "MiniMax (mcode)"
+    case "": return "未绑定引擎"
+    default: return bindEngineDisplayName(raw)
+    }
+}
+
 private func shortNativeSessionID(_ raw: String?) -> String {
     let value = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     guard !value.isEmpty else { return "" }
@@ -24,18 +35,57 @@ private func shortNativeSessionID(_ raw: String?) -> String {
     return String(withoutPrefix.prefix(12))
 }
 
-/// Explicit, read-only session mounting sheet shared by macOS and iOS. It lets
-/// any enabled seat observe a discovered native session's context usage and
-/// compaction count without dispatching a task or touching the engine.
+private func compactPermissionName(_ tier: WorkspacePermissionTier) -> String {
+    switch tier {
+    case .readonly: return "只读"
+    case .workspace: return "工作区读写"
+    case .elevatedOnce: return "单次提权"
+    }
+}
+
+private enum BindSessionFeedback: Equatable {
+    case bound
+    case preparedNew
+
+    var text: String {
+        switch self {
+        case .bound: return "已关联到此会话"
+        case .preparedNew: return "已准备好新会话（发送首条消息即启动）"
+        }
+    }
+}
+
+/// Explicit session sheet shared by macOS and iOS. Any enabled role can click
+/// an existing discovered session to mount it immediately, or prepare a fresh
+/// session by detaching the role's current mount and selecting a permission
+/// tier. The sheet never dispatches and never starts an external process.
 struct BindSessionSheet: View {
     @ObservedObject var store: PigeonStore
     let missionID: String
+    let onPreparedNewSession: ((String, WorkspacePermissionTier) -> Void)?
+    let onBoundSession: ((String) -> Void)?
     @Environment(\.dismiss) private var dismiss
 
     @State private var selectedSlot = ""
-    @State private var selectedSessionID: String?
     @State private var showingWorkspaceBinding = false
     @State private var didInitialize = false
+    @State private var newSessionPermission: WorkspacePermissionTier = .readonly
+    @State private var appliedDefaultPermission = ""
+    @State private var pendingSessionID: String?
+    @State private var pendingNewSession = false
+    @State private var feedback: BindSessionFeedback?
+
+    init(
+        store: PigeonStore,
+        missionID: String,
+        onPreparedNewSession: ((String, WorkspacePermissionTier) -> Void)? = nil,
+        onBoundSession: ((String) -> Void)? = nil
+    ) {
+        self.store = store
+        self.missionID = missionID
+        self.onPreparedNewSession = onPreparedNewSession
+        self.onBoundSession = onBoundSession
+    }
 
     private var mission: MissionSnapshot? {
         store.missions.first { candidate in candidate.id == missionID }
@@ -77,10 +127,21 @@ struct BindSessionSheet: View {
         !workspaceKey.isEmpty && store.workspaceSessionsLoadingKey == workspaceKey
     }
 
-    private var canSubmit: Bool {
+    private var sessionBusy: Bool {
+        pendingSessionID != nil || pendingNewSession || store.isBindingSession
+    }
+
+    private var canPrepareNewSession: Bool {
         guard let mission, mission.state != "archived", binding != nil,
-              selectedRole != nil, let selectedSessionID, !selectedSessionID.isEmpty,
-              store.canWrite, !store.isBindingSession else {
+              selectedRole != nil, store.canWrite, !sessionBusy else {
+            return false
+        }
+        return true
+    }
+
+    private var canBindSession: Bool {
+        guard let mission, mission.state != "archived", binding != nil,
+              selectedRole != nil, store.canWrite, !sessionBusy else {
             return false
         }
         return true
@@ -101,15 +162,15 @@ struct BindSessionSheet: View {
                     )
                 }
             }
-            .navigationTitle("关联已有会话")
+            .navigationTitle("关联或新建会话")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
+                    Button("完成") { dismiss() }
                 }
             }
         }
         #if os(macOS)
-        .frame(minWidth: 620, minHeight: 560)
+        .frame(minWidth: 660, minHeight: 700)
         #endif
         .sheet(isPresented: $showingWorkspaceBinding) {
             NavigationStack {
@@ -121,14 +182,18 @@ struct BindSessionSheet: View {
             }
         }
         .onAppear(perform: initializeSelection)
-        .onChange(of: selectedSlot) { _, slot in
-            selectedSessionID = nil
-            guard !slot.isEmpty else { return }
+        .onChange(of: selectedSlot) { _, _ in
+            feedback = nil
+            guard !selectedSlot.isEmpty else { return }
             loadSessions()
         }
         .onChange(of: binding?.rev) { _, _ in
             guard binding != nil else { return }
+            synchronizeDefaultPermission()
             loadSessions()
+        }
+        .onChange(of: binding?.defaultPermission) { _, _ in
+            synchronizeDefaultPermission()
         }
     }
 
@@ -144,7 +209,16 @@ struct BindSessionSheet: View {
                 selectedSlot = first.slot
             }
         }
+        synchronizeDefaultPermission()
         if binding != nil { loadSessions() }
+    }
+
+    private func synchronizeDefaultPermission() {
+        let raw = binding?.defaultPermission ?? "readonly"
+        guard appliedDefaultPermission != raw else { return }
+        appliedDefaultPermission = raw
+        let tier = WorkspacePermissionTier(rawValue: raw) ?? .readonly
+        newSessionPermission = tier == .elevatedOnce ? .readonly : tier
     }
 
     private func currentActiveSession(for slot: String) -> SessionSnapshot? {
@@ -191,52 +265,66 @@ struct BindSessionSheet: View {
 
     @ViewBuilder
     private func formContent(mission: MissionSnapshot) -> some View {
-        Form {
-            Section("当前群") {
-                HStack(spacing: 8) {
-                    Image(systemName: "bubble.left.and.bubble.right.fill")
-                        .foregroundStyle(.blue)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(mission.title).font(.headline)
-                        Text(mission.workspaceKey)
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer(minLength: 8)
-                    if mission.state == "archived" {
-                        StatusPill(text: "已归档", color: .secondary)
-                    }
-                }
-                if let binding {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("当前绑定工作区目录")
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                        Text(binding.primaryPath)
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.primary)
-                            .lineLimit(2)
-                            .textSelection(.enabled)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                Button {
-                    showingWorkspaceBinding = true
-                } label: {
-                    Label("修改工作区目录", systemImage: "folder.badge.gearshape")
-                        .font(.caption.weight(.semibold))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(!store.canWrite || store.isMutatingWorkspace)
-                Text("关联只读挂载：不会派发任务、启动任何外部进程或向目标引擎发送消息。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+        VStack(spacing: 0) {
+            if let feedback {
+                feedbackBanner(feedback)
             }
+            if let error = store.lastCommandErrorMessage, !error.isEmpty {
+                ErrorLine(text: error)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+            }
+            Form {
+                Section("当前群") {
+                    HStack(spacing: 8) {
+                        Image(systemName: "bubble.left.and.bubble.right.fill")
+                            .foregroundStyle(.blue)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(mission.title)
+                                .font(.headline)
+                                .lineLimit(1)
+                            Text(mission.workspaceKey)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 8)
+                        if mission.state == "archived" {
+                            StatusPill(text: "已归档", color: .secondary)
+                        }
+                    }
+                    if let binding {
+                        HStack(alignment: .center, spacing: 8) {
+                            Image(systemName: "folder")
+                                .foregroundStyle(.secondary)
+                            Text(binding.primaryPath)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.primary)
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                            Button {
+                                showingWorkspaceBinding = true
+                            } label: {
+                                Label("修改工作区目录", systemImage: "folder.badge.gearshape")
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(!store.canWrite || store.isMutatingWorkspace)
+                        }
+                    }
+                    Text("关联仅挂载已有会话，不会派发任务或启动任何外部进程；开启新会话只解除当前挂载，群聊发出首条消息后才会启动。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
 
-            roleSection
-            sessionSection
-            submitSection
+                roleSection
+                newSessionSection
+                sessionSection
+            }
+            .formStyle(.grouped)
         }
     }
 
@@ -244,51 +332,132 @@ struct BindSessionSheet: View {
     private var roleSection: some View {
         Section {
             if enabledRoles.isEmpty {
-                Text("还没有启用的角色。请先在角色管理中创建角色，再回来关联已有会话。")
+                Text("还没有启用的角色。请先在角色管理中创建角色，再回来关联或新建会话。")
                     .font(.callout)
                     .foregroundStyle(.secondary)
-            }
-            ForEach(enabledRoles) { role in
-                Button {
-                    selectedSlot = role.slot
-                } label: {
-                    HStack(alignment: .top, spacing: 10) {
-                        RoleAvatar(slot: role.slot, roles: store.roles)
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 6) {
-                                Text(HumanPresentation.roleDisplayName(slot: role.slot, roles: store.roles))
-                                    .font(.callout.weight(.semibold))
-                                Text(bindEngineDisplayName(role.providerKind))
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Color.secondary.opacity(0.10), in: Capsule())
-                            }
-                            if let ref = currentNativeRef(for: role.slot) {
-                                Text("当前已关联：\(shortNativeSessionID(ref))")
-                                    .font(.caption2.monospacedDigit())
-                                    .foregroundStyle(.blue)
-                            } else {
-                                Text("尚未关联会话")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        Spacer(minLength: 8)
-                        if selectedSlot == role.slot {
-                            Image(systemName: "checkmark.circle.fill")
-                                .foregroundStyle(.green)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(enabledRoles) { role in
+                            roleChooserButton(role)
                         }
                     }
-                    .contentShape(Rectangle())
+                    .padding(.vertical, 1)
                 }
-                .buttonStyle(.plain)
             }
         } header: {
-            Text("角色席位")
+            Text("选择角色")
         } footer: {
-            Text("大脑、评审、执行官、测绘全部四个席位都可以关联已有会话来观察压缩次数与上下文健康度，不受任务执行器支持范围限制。")
+            Text("所有启用角色都可以关联已有会话来观察压缩次数与上下文健康度，不受任务执行器支持范围限制。")
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func roleChooserButton(_ role: RoleProfile) -> some View {
+        let selected = selectedSlot == role.slot
+        let linked = currentNativeRef(for: role.slot)
+        let name = HumanPresentation.roleDisplayName(slot: role.slot, roles: store.roles)
+        return Button {
+            selectedSlot = role.slot
+        } label: {
+            HStack(spacing: 6) {
+                RoleAvatar(slot: role.slot, roles: store.roles)
+                Text(name)
+                    .font(.callout.weight(.semibold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                if linked != nil {
+                    Image(systemName: "link")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.blue)
+                        .accessibilityHidden(true)
+                }
+                if selected {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.green)
+                        .accessibilityHidden(true)
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .background(
+                selected ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.08),
+                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .stroke(selected ? Color.accentColor.opacity(0.45) : Color.clear, lineWidth: 1)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(name)
+        .accessibilityValue(selected ? "已选择" : (linked != nil ? "当前已关联会话" : "尚未关联会话"))
+        .help("Harness 工具 · \(bindEngineToolName(role.providerKind))")
+    }
+
+    @ViewBuilder
+    private var newSessionSection: some View {
+        Section {
+            if let selectedRole {
+                HStack(alignment: .center, spacing: 8) {
+                    RoleAvatar(slot: selectedRole.slot, roles: store.roles)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(HumanPresentation.roleDisplayName(slot: selectedRole.slot, roles: store.roles))
+                            .font(.callout.weight(.semibold))
+                        Text("Harness 工具 · \(bindEngineToolName(selectedRole.providerKind))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 0)
+                }
+                HStack(spacing: 8) {
+                    Text("新会话权限")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: 4)
+                    Picker("新会话权限", selection: $newSessionPermission) {
+                        ForEach(WorkspacePermissionTier.allCases, id: \.self) { tier in
+                            Text(compactPermissionName(tier)).tag(tier)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .disabled(sessionBusy || !store.canWrite)
+                }
+                Text(newSessionPermission.explanation)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button {
+                    prepareNewSession(role: selectedRole)
+                } label: {
+                    HStack(spacing: 6) {
+                        if pendingNewSession {
+                            ProgressView().controlSize(.small)
+                        }
+                        Label("开启新会话", systemImage: "plus.bubble")
+                    }
+                    .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!canPrepareNewSession)
+            } else {
+                Text("请先选择一个角色，再开启新会话。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        } header: {
+            Text("开启新会话")
+        } footer: {
+            Text("只会解除当前角色已挂载的活跃会话，不会删除会话或派发任务；在群聊发送首条消息后按所选权限启动全新的原生会话。")
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -323,126 +492,152 @@ struct BindSessionSheet: View {
                         Text("正在读取该工作区下的已有会话…")
                             .font(.callout)
                             .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 } else if canonicalBindEngine(selectedRole.providerKind).isEmpty {
-                    Text("该席位尚未绑定引擎，暂时无法按引擎筛选已有会话。请先到角色管理绑定引擎。")
+                    Text("该角色尚未绑定引擎，暂时无法按引擎筛选已有会话。请先到角色管理绑定引擎。")
                         .font(.callout)
                         .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
                 } else if filteredSessions.isEmpty {
                     Text("该工作区下暂未发现与「\(bindEngineDisplayName(selectedRole.providerKind))」匹配的已有会话，可点击刷新列表重试。")
                         .font(.callout)
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 } else {
                     ForEach(filteredSessions) { session in
-                        Button {
-                            selectedSessionID = session.sessionID
-                        } label: {
-                            HStack(alignment: .top, spacing: 8) {
-                                Image(systemName: selectedSessionID == session.sessionID
-                                      ? "largecircle.fill.circle" : "circle")
-                                    .foregroundStyle(selectedSessionID == session.sessionID ? .blue : .secondary)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 6) {
-                                        Text(session.title.isEmpty ? "未命名会话" : session.title)
-                                            .font(.callout.weight(.semibold))
-                                            .lineLimit(1)
-                                        Text(session.resumable ? "CLI · 可续接" : "桌面端 · 仅观察")
-                                            .font(.caption2.weight(.semibold))
-                                            .foregroundStyle(session.resumable ? Color.blue : Color.gray)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(
-                                                (session.resumable ? Color.blue : Color.gray).opacity(0.12),
-                                                in: Capsule()
-                                            )
-                                            .fixedSize(horizontal: true, vertical: false)
-                                    }
-                                    Text("短 ID \(session.shortRef.isEmpty ? shortNativeSessionID(session.sessionID) : session.shortRef) · \(HumanPresentation.shortTimestamp(session.updatedAt))")
-                                        .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                    if !session.resumable {
-                                        Text("可查看压缩次数与健康度；直接发消息时会自动改用可续接的 CLI 会话")
-                                            .font(.caption2)
-                                            .foregroundStyle(.secondary)
-                                            .fixedSize(horizontal: false, vertical: true)
-                                    }
-                                    if let current = currentNativeRef(for: selectedRole.slot),
-                                       current == session.sessionID {
-                                        Text("当前已关联到此席位")
-                                            .font(.caption2.weight(.semibold))
-                                            .foregroundStyle(.blue)
-                                    }
-                                }
-                                Spacer(minLength: 0)
-                            }
-                            .padding(.vertical, 2)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
+                        sessionRow(session, role: selectedRole)
                     }
                 }
                 if let error = store.workspaceSessionsError, !error.isEmpty {
                     ErrorLine(text: error)
                 }
+                if let mission, mission.state == "archived" {
+                    Text("已归档的群只能查看，不能关联或新建会话。")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if !store.canWrite {
+                    Text("离线、急停中或尚未连接时不能修改关联；恢复在线后可重试。")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             } else {
-                Text("请先选择一个角色席位，再挑选要关联的已有会话。")
+                Text("请先选择一个角色，再挑选要关联的已有会话。")
                     .font(.callout)
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         } header: {
             Text("该工作区已有会话")
         } footer: {
-            Text("只展示当前席位所绑定引擎在该工作区发现的会话；不读取或改写原始会话内容。")
+            Text("只展示当前角色所绑定引擎在该工作区发现的会话；不读取或改写原始会话内容。点击任一条即可立即关联。桌面端会话可查看压缩次数与健康度；直接发消息时会自动改用可续接的 CLI 会话。")
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
-    @ViewBuilder
-    private var submitSection: some View {
-        Section {
-            Button {
-                submit()
-            } label: {
-                HStack(spacing: 6) {
-                    if store.isBindingSession {
-                        ProgressView().controlSize(.small)
+    private func sessionRow(_ session: WorkspaceSessionRef, role: RoleProfile) -> some View {
+        let current = currentNativeRef(for: role.slot) == session.sessionID
+        let pending = pendingSessionID == session.sessionID
+        let tagColor: Color = session.resumable ? .blue : .gray
+        let shortID = session.shortRef.isEmpty
+            ? shortNativeSessionID(session.sessionID) : session.shortRef
+        return Button {
+            bind(session: session, role: role, alreadyCurrent: current)
+        } label: {
+            HStack(alignment: .center, spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(session.title.isEmpty ? "未命名会话" : session.title)
+                            .font(.callout.weight(.semibold))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .layoutPriority(1)
+                        Text(session.resumable ? "CLI · 可续接" : "桌面端 · 仅观察")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(tagColor)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(tagColor.opacity(0.12), in: Capsule())
+                            .fixedSize(horizontal: true, vertical: false)
+                        Spacer(minLength: 0)
                     }
-                    Label("关联到此席位", systemImage: "link")
+                    HStack(spacing: 6) {
+                        Text("短 ID \(shortID) · \(HumanPresentation.shortTimestamp(session.updatedAt))")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        if current {
+                            Label("已关联", systemImage: "checkmark.circle.fill")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.blue)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        Spacer(minLength: 0)
+                    }
                 }
-                .frame(maxWidth: .infinity)
+                if pending {
+                    ProgressView().controlSize(.small)
+                }
             }
-            .buttonStyle(.borderedProminent)
-            .disabled(!canSubmit)
-            if let selectedSessionID, !selectedSessionID.isEmpty {
-                Text("将把 \(shortNativeSessionID(selectedSessionID)) 挂载到所选席位；原活跃会话会被停用，但不会被删除。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else {
-                Text("选中一个已有会话后，才能关联到当前席位。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            if let mission, mission.state == "archived" {
-                Text("已归档的群只能查看，不能关联会话。")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-            } else if !store.canWrite {
-                Text("离线、急停中或尚未连接时不能修改关联；恢复在线后可重试。")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-            }
-            if let error = store.lastCommandErrorMessage, !error.isEmpty {
-                ErrorLine(text: error)
-            }
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .disabled(!canBindSession || pending)
+        .accessibilityLabel(session.title.isEmpty ? "未命名会话" : session.title)
+        .accessibilityValue(current ? "当前已关联" : (session.resumable ? "CLI 可续接" : "桌面端仅观察"))
+        .help(session.title.isEmpty ? "未命名会话" : session.title)
     }
 
-    private func submit() {
-        guard canSubmit, let role = selectedRole, let nativeRef = selectedSessionID else { return }
+    private func feedbackBanner(_ feedback: BindSessionFeedback) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "checkmark.circle.fill")
+            Text(feedback.text)
+                .font(.callout.weight(.semibold))
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+        }
+        .foregroundStyle(.green)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.green.opacity(0.14))
+        .overlay(alignment: .bottom) { Divider() }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func bind(session: WorkspaceSessionRef, role: RoleProfile, alreadyCurrent: Bool) {
+        guard canBindSession, !alreadyCurrent, pendingSessionID == nil else { return }
+        pendingSessionID = session.sessionID
         Task {
             let ok = await store.bindSession(
-                missionID: missionID, slot: role.slot, nativeRef: nativeRef
+                missionID: missionID, slot: role.slot, nativeRef: session.sessionID
             )
-            if ok { dismiss() }
+            pendingSessionID = nil
+            if ok {
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    feedback = .bound
+                }
+                onBoundSession?(role.slot)
+            }
+        }
+    }
+
+    private func prepareNewSession(role: RoleProfile) {
+        guard canPrepareNewSession else { return }
+        pendingNewSession = true
+        let permission = newSessionPermission
+        Task {
+            let ok = await store.unbindSession(missionID: missionID, slot: role.slot)
+            pendingNewSession = false
+            if ok {
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    feedback = .preparedNew
+                }
+                onPreparedNewSession?(role.slot, permission)
+            }
         }
     }
 }

@@ -264,6 +264,7 @@ private struct WorkspaceEditorSheet: View {
                     Text("群聊通过这个标签找到项目目录；已有绑定不能改名。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Section("目录") {
                     TextField("主目录", text: $primaryPath, prompt: Text("项目主目录的绝对路径"))
@@ -286,6 +287,7 @@ private struct WorkspaceEditorSheet: View {
                     Text("通常只需填写主目录路径，系统会自动匹配四家会话；仅当明确知道原生 Project ID 时再填写。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Section("默认权限档位") {
                     Picker("默认权限", selection: $defaultPermission) {
@@ -298,6 +300,7 @@ private struct WorkspaceEditorSheet: View {
                     Text("派发面板会以此作为初始档位；单次提权永远需要逐次审批。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 if let error = store.lastCommandErrorMessage, !error.isEmpty {
                     Section {
@@ -320,6 +323,7 @@ private struct WorkspaceEditorSheet: View {
                     .disabled(!canSubmit)
                 }
             }
+            .formStyle(.grouped)
             .navigationTitle(existing == nil ? "新建工作区绑定" : "编辑工作区绑定")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

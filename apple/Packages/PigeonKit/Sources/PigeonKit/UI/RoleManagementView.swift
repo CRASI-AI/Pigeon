@@ -142,7 +142,7 @@ struct RoleManagementView: View {
     private var header: some View {
         HStack(alignment: .top, spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("自定义每个席位的展示与额度来源")
+                Text("自定义每个角色的展示与额度来源")
                     .font(.title3.weight(.semibold))
                 Text("角色名、色标和绑定引擎会同步到群聊与额度页，保存后立即生效。")
                     .font(.callout)
@@ -345,7 +345,7 @@ private struct RoleEditorSheet: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(title)
                     .font(.title2.weight(.semibold))
-                Text(original == nil ? "为新席位设定展示方式与额度来源。" : "保存后双端立即更新，席位标识保持不变。")
+                Text(original == nil ? "为新角色设定展示方式与额度来源。" : "保存后双端立即更新，角色标识保持不变。")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
