@@ -1015,6 +1015,8 @@ struct MissionChatView: View {
             )
             .fixedSize(horizontal: true, vertical: false)
         }
+        .menuIndicator(.hidden)
+        .fixedSize(horizontal: true, vertical: false)
         .accessibilityLabel("模型选择")
     }
 
@@ -1064,6 +1066,8 @@ struct MissionChatView: View {
             )
             .fixedSize(horizontal: true, vertical: false)
         }
+        .menuIndicator(.hidden)
+        .fixedSize(horizontal: true, vertical: false)
         .accessibilityLabel("推理强度选择")
     }
 
@@ -1112,6 +1116,8 @@ struct MissionChatView: View {
         } label: {
             imageInputLabel
         }
+        .menuIndicator(.hidden)
+        .fixedSize(horizontal: true, vertical: false)
         .disabled(!canAddImages)
         .accessibilityLabel("添加图片")
     }
