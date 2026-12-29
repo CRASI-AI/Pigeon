@@ -283,6 +283,19 @@ struct MissionChatView: View {
 
             Button {
                 dismissKeyboard()
+                Task { @MainActor in
+                    await syncExternalSessions()
+                }
+            } label: {
+                Label("同步各角色最新进展", systemImage: "arrow.triangle.2.circlepath")
+            }
+            .disabled(
+                mission.state == "archived" || !store.canWrite ||
+                store.isSyncingExternalSessions
+            )
+
+            Button {
+                dismissKeyboard()
                 renameMissionTitle = mission.title
                 showingRenameMission = true
             } label: {
@@ -995,6 +1008,24 @@ struct MissionChatView: View {
 
     /// Called after a discovered session mounts successfully. The composer
     /// follows the fresh mount and the top health capsule is refreshed.
+    @MainActor
+    private func syncExternalSessions() async {
+        sessionFeedback = nil
+        guard let synced = await store.syncExternalSessions(missionID: missionID) else {
+            if let error = store.lastCommandErrorMessage, !error.isEmpty {
+                sessionFeedback = "同步失败：\(error)"
+            } else {
+                sessionFeedback = "当前无法同步最新进展"
+            }
+            return
+        }
+        if synced > 0 {
+            sessionFeedback = "已同步 \(synced) 条各角色最新进展"
+        } else {
+            sessionFeedback = "各角色已是最新进展"
+        }
+    }
+
     private func applyBoundSession(slot: String) {
         composerSessionPreference = .resumeBound
         if let role = enabledRoles.first(where: { candidate in candidate.slot == slot }),

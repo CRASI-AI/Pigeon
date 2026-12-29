@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // AgyRunner executes the Antigravity CLI with zero writes to its global
@@ -20,10 +21,20 @@ type AgyRunner struct {
 	// Production leaves it empty; tests point it at a private fixture so no
 	// real host conversation store is consulted.
 	CLIStoreDir string
+	// DesktopBrainDir overrides the default desktop Antigravity brain root.
+	// It is only ever read from; tests point it at a private fixture instead
+	// of the host's real desktop store.
+	DesktopBrainDir string
 }
 
 const (
-	agyDesktopFallbackNotice = "当前挂载的是桌面端只读会话，已自动开启可续接的 CLI 会话执行本次指令"
+	agyDesktopFallbackNotice      = "当前挂载的是桌面端只读会话，已自动开启可续接的 CLI 会话执行本次指令"
+	agyReadOnlyConstraintPrefix   = "只读约束：禁止修改、创建、删除文件或执行任何写操作；仅允许只读检查与只读命令。\n\n"
+	agyDesktopContextHeader       = "【已关联桌面会话的近期上下文摘要（只读衔接）】\n"
+	agyDesktopCurrentPromptHeader = "\n【当前新指令】\n"
+	agyDesktopMaxContextBytes     = 3000
+	agyDesktopMaxRounds           = 4
+	agyProgressMinInterval        = 1500 * time.Millisecond
 )
 
 type agyResumeFallback int
@@ -54,8 +65,22 @@ func (r *AgyRunner) binary() string {
 // store first. A desktop session ID is never forwarded to --conversation;
 // doing so makes agy fail with "trajectory not found".
 func (r *AgyRunner) Arguments(spec DispatchSpec) ([]string, error) {
-	resumeID, _ := r.resolveResume(spec.NativeSessionID)
-	return r.arguments(spec, resumeID)
+	args, _, err := r.prepare(spec)
+	return args, err
+}
+
+func (r *AgyRunner) prepare(spec DispatchSpec) ([]string, agyResumeFallback, error) {
+	resumeID, fallback := r.resolveResume(spec.NativeSessionID)
+	if fallback == agyResumeDesktopOnly {
+		if summary := r.desktopContextSummary(spec.NativeSessionID); summary != "" {
+			original := strings.TrimSpace(spec.Prompt)
+			if original != "" {
+				spec.Prompt = agyDesktopContextHeader + summary + agyDesktopCurrentPromptHeader + original
+			}
+		}
+	}
+	args, err := r.arguments(spec, resumeID)
+	return args, fallback, err
 }
 
 func (r *AgyRunner) arguments(spec DispatchSpec, resumeID string) ([]string, error) {
@@ -73,9 +98,10 @@ func (r *AgyRunner) arguments(spec DispatchSpec, resumeID string) ([]string, err
 	args := []string{"--output-format", "stream-json", "--no-server"}
 	switch permission {
 	case PermissionReadOnly:
-		args = append(args, "--mode", "plan", "--sandbox")
+		args = append(args, "--mode", "auto", "--sandbox")
+		prompt = agyReadOnlyConstraintPrefix + prompt
 	case PermissionWorkspace:
-		args = append(args, "--mode", "accept-edits", "--sandbox")
+		args = append(args, "--mode", "auto", "--sandbox")
 	case PermissionElevatedOnce:
 		args = append(args, "--mode", "auto")
 	}
@@ -98,8 +124,7 @@ func (r *AgyRunner) arguments(spec DispatchSpec, resumeID string) ([]string, err
 
 func (r *AgyRunner) Run(ctx context.Context, spec DispatchSpec, sink EventSink) (RunOutcome, error) {
 	outcome := RunOutcome{}
-	resumeID, fallback := r.resolveResume(spec.NativeSessionID)
-	args, err := r.arguments(spec, resumeID)
+	args, fallback, err := r.prepare(spec)
 	if err != nil {
 		sink.OnFailed("INVALID_SPEC", err.Error())
 		return outcome, err
@@ -126,6 +151,22 @@ func (r *AgyRunner) Run(ctx context.Context, spec DispatchSpec, sink EventSink) 
 	lastAssistant := ""
 	var streamed strings.Builder
 	failureMessage := ""
+	stepErrorMessage := ""
+	permissionDenied := false
+	permissionMessage := ""
+	lastProgressAt := time.Time{}
+	emitProgress := func(text string) {
+		text = strings.TrimSpace(text)
+		if text == "" {
+			return
+		}
+		now := time.Now()
+		if !lastProgressAt.IsZero() && now.Sub(lastProgressAt) < agyProgressMinInterval {
+			return
+		}
+		lastProgressAt = now
+		sink.OnProgress(text)
+	}
 	scanner := bufio.NewScanner(proc.stdout)
 	scanner.Buffer(make([]byte, 64*1024), maxJSONLineBytes)
 	for scanner.Scan() {
@@ -142,9 +183,27 @@ func (r *AgyRunner) Run(ctx context.Context, spec DispatchSpec, sink EventSink) 
 			sink.OnSessionRef(id)
 		}
 		eventType := agyEventType(object)
+		if problem := agyStepUpdateProblem(object, eventType); problem != nil {
+			if problem.permissionDenied {
+				permissionDenied = true
+				if problem.message != "" {
+					permissionMessage = problem.message
+				}
+			}
+			if problem.message != "" {
+				stepErrorMessage = problem.message
+			} else {
+				stepErrorMessage = "Antigravity 步骤执行失败"
+			}
+			continue
+		}
 		if agyFailureEvent(eventType) {
 			if message := agyFailureMessage(object); message != "" {
 				failureMessage = message
+				if agyIsPermissionDenied(message) {
+					permissionDenied = true
+					permissionMessage = message
+				}
 			}
 			continue
 		}
@@ -153,6 +212,10 @@ func (r *AgyRunner) Run(ctx context.Context, spec DispatchSpec, sink EventSink) 
 				failureMessage = message
 			} else {
 				failureMessage = "Antigravity 执行失败"
+			}
+			if agyIsPermissionDenied(failureMessage) {
+				permissionDenied = true
+				permissionMessage = failureMessage
 			}
 			continue
 		}
@@ -164,23 +227,23 @@ func (r *AgyRunner) Run(ctx context.Context, spec DispatchSpec, sink EventSink) 
 			finalAnswer = text
 		} else if agyEventIsDelta(object, eventType) {
 			streamed.WriteString(text)
+			// Coalesce fine-grained text deltas into a throttled stage notice;
+			// the complete answer is delivered once via OnDone.
+			emitProgress("Antigravity 正在生成答复…")
 		} else {
 			lastAssistant = text
+			emitProgress(text)
 		}
-		sink.OnProgress(text)
 	}
 	scanErr := scanner.Err()
 	_ = proc.stdout.Close()
 	waitErr := proc.Wait()
-	summary := finalAnswer
+	summary := strings.TrimSpace(finalAnswer)
 	if summary == "" {
-		summary = streamed.String()
+		summary = strings.TrimSpace(streamed.String())
 	}
-	if strings.TrimSpace(summary) == "" {
-		summary = lastAssistant
-	}
-	if strings.TrimSpace(summary) == "" {
-		summary = "执行完成（未返回文本答复）"
+	if summary == "" {
+		summary = strings.TrimSpace(lastAssistant)
 	}
 	outcome.SessionID = conversationID
 	outcome.Summary = summary
@@ -195,6 +258,38 @@ func (r *AgyRunner) Run(ctx context.Context, spec DispatchSpec, sink EventSink) 
 	if ctx.Err() != nil {
 		sink.OnFailed("CANCELLED", "执行已取消")
 		return outcome, ctx.Err()
+	}
+	if permissionDenied {
+		detail := strings.TrimSpace(permissionMessage)
+		if detail == "" {
+			detail = strings.TrimSpace(stepErrorMessage)
+		}
+		if detail == "" {
+			detail = strings.TrimSpace(failureMessage)
+		}
+		if detail == "" {
+			detail = "Antigravity 权限检查未通过，已拒绝执行"
+		}
+		sink.OnFailed("PERMISSION_DENIED", detail)
+		return outcome, errors.New(detail)
+	}
+	if stepErrorMessage != "" {
+		sink.OnFailed("RUN_FAILED", stepErrorMessage)
+		return outcome, errors.New(stepErrorMessage)
+	}
+	if summary == "" {
+		if failureMessage != "" {
+			sink.OnFailed("RUN_FAILED", failureMessage)
+			return outcome, errors.New(failureMessage)
+		}
+		if waitErr != nil {
+			message := childFailure(waitErr, proc.stderrSummary())
+			sink.OnFailed("PROCESS_FAILED", message)
+			return outcome, waitErr
+		}
+		message := "Antigravity 未返回有效答复"
+		sink.OnFailed("EMPTY_RESPONSE", message)
+		return outcome, errors.New(message)
 	}
 	if failureMessage != "" {
 		sink.OnFailed("RUN_FAILED", failureMessage)
@@ -252,6 +347,251 @@ func validAgyConversationID(id string) bool {
 		}
 	}
 	return true
+}
+
+func (r *AgyRunner) desktopBrainDir() string {
+	if value := strings.TrimSpace(r.DesktopBrainDir); value != "" {
+		return value
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".gemini", "antigravity", "brain")
+}
+
+type agyDesktopRound struct {
+	user      string
+	assistant string
+}
+
+type agyDesktopTranscriptRecord struct {
+	Type    string `json:"type"`
+	Source  string `json:"source"`
+	Status  string `json:"status"`
+	Content string `json:"content"`
+}
+
+// desktopContextSummary reads the desktop session's read-only transcript and
+// returns a bounded summary of the most recent completed rounds. Any missing
+// or unreadable transcript degrades to an empty summary.
+func (r *AgyRunner) desktopContextSummary(rawID string) string {
+	id := strings.TrimSpace(rawID)
+	if !validAgyConversationID(id) {
+		return ""
+	}
+	root := r.desktopBrainDir()
+	if root == "" {
+		return ""
+	}
+	path := filepath.Join(root, id, ".system_generated", "logs", "transcript.jsonl")
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 {
+		return ""
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	rounds := make([]agyDesktopRound, 0, agyDesktopMaxRounds+1)
+	current := agyDesktopRound{}
+	flush := func() {
+		if current.user != "" && current.assistant != "" {
+			rounds = append(rounds, current)
+		}
+		current = agyDesktopRound{}
+	}
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 64*1024), maxJSONLineBytes)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var record agyDesktopTranscriptRecord
+		if json.Unmarshal([]byte(line), &record) != nil {
+			continue
+		}
+		kind := strings.ToUpper(strings.TrimSpace(record.Type))
+		switch {
+		case kind == "USER_INPUT" || strings.EqualFold(strings.TrimSpace(record.Source), "USER_INPUT"):
+			text := cleanAgyDesktopText(record.Content)
+			if text == "" {
+				continue
+			}
+			if current.user != "" || current.assistant != "" {
+				flush()
+			}
+			current.user = text
+		case kind == "PLANNER_RESPONSE" && strings.EqualFold(strings.TrimSpace(record.Status), "DONE"):
+			text := cleanAgyDesktopText(record.Content)
+			if text == "" {
+				continue
+			}
+			current.assistant = text
+		}
+	}
+	flush()
+	if len(rounds) == 0 {
+		return ""
+	}
+	if len(rounds) > agyDesktopMaxRounds {
+		rounds = rounds[len(rounds)-agyDesktopMaxRounds:]
+	}
+	blocks := make([]string, 0, len(rounds))
+	used := 0
+	for i := len(rounds) - 1; i >= 0 && len(blocks) < agyDesktopMaxRounds; i-- {
+		block := "用户：" + rounds[i].user + "\n助手：" + rounds[i].assistant
+		separator := 0
+		if len(blocks) > 0 {
+			separator = 2
+		}
+		if used+separator+len(block) > agyDesktopMaxContextBytes {
+			remaining := agyDesktopMaxContextBytes - used - separator
+			if remaining > 0 {
+				blocks = append(blocks, truncateUTF8Bytes(block, remaining))
+			} else if len(blocks) == 0 {
+				blocks = append(blocks, truncateUTF8Bytes(block, agyDesktopMaxContextBytes))
+			}
+			break
+		}
+		blocks = append(blocks, block)
+		used += separator + len(block)
+	}
+	for left, right := 0, len(blocks)-1; left < right; left, right = left+1, right-1 {
+		blocks[left], blocks[right] = blocks[right], blocks[left]
+	}
+	return strings.Join(blocks, "\n\n")
+}
+
+func cleanAgyDesktopText(raw string) string {
+	value := stripAgyDesktopBlock(raw, "ADDITIONAL_METADATA")
+	value = stripAgyDesktopBlock(value, "USER_SETTINGS_CHANGE")
+	replacer := strings.NewReplacer(
+		"<USER_REQUEST>", "", "</USER_REQUEST>", "",
+		"<ADDITIONAL_METADATA>", "", "</ADDITIONAL_METADATA>", "",
+		"<USER_SETTINGS_CHANGE>", "", "</USER_SETTINGS_CHANGE>", "",
+	)
+	return strings.TrimSpace(replacer.Replace(value))
+}
+
+func stripAgyDesktopBlock(value, tag string) string {
+	open := "<" + tag + ">"
+	closeTag := "</" + tag + ">"
+	for {
+		start := strings.Index(value, open)
+		if start < 0 {
+			return value
+		}
+		rest := value[start+len(open):]
+		end := strings.Index(rest, closeTag)
+		if end < 0 {
+			return value[:start]
+		}
+		value = value[:start] + rest[end+len(closeTag):]
+	}
+}
+
+func agyIsPermissionDenied(text string) bool {
+	lower := strings.ToLower(text)
+	if lower == "" {
+		return false
+	}
+	for _, needle := range []string{
+		"permission check failed", "user denied permission",
+		"permission denied", "permission_denied", "denied permission",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return strings.Contains(lower, "permission") &&
+		(strings.Contains(lower, "denied") || strings.Contains(lower, "failed"))
+}
+
+type agyStepProblem struct {
+	message          string
+	permissionDenied bool
+}
+
+func agyStepUpdateProblem(object map[string]json.RawMessage, eventType string) *agyStepProblem {
+	if eventType != "step_update" {
+		return nil
+	}
+	update := objectMap(object, "step_update")
+	if update == nil {
+		if nested := objectMap(object, "step"); nested != nil {
+			update = nested
+		} else {
+			update = object
+		}
+	}
+	state := strings.ToUpper(strings.TrimSpace(objectString(update, "state")))
+	switch state {
+	case "ERROR", "CANCELED", "CANCELLED", "FAILED":
+	default:
+		return nil
+	}
+	detail := ""
+	for _, key := range []string{
+		"error_message", "errorMessage", "message", "error", "reason",
+		"detail", "details", "description",
+	} {
+		if raw, ok := update[key]; ok {
+			if text := agyStepDetailText(raw); text != "" {
+				detail = text
+				break
+			}
+		}
+	}
+	permission := agyIsPermissionDenied(detail)
+	if detail == "" {
+		if permission {
+			detail = "Antigravity 权限检查未通过，已拒绝执行"
+		} else {
+			detail = "Antigravity 步骤执行失败：" + state
+		}
+	}
+	return &agyStepProblem{message: detail, permissionDenied: permission}
+}
+
+func agyStepDetailText(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	if text := agyValueText(raw); text != "" {
+		return text
+	}
+	var value any
+	if json.Unmarshal(raw, &value) != nil {
+		return ""
+	}
+	parts := make([]string, 0, 2)
+	var walk func(any)
+	walk = func(item any) {
+		switch typed := item.(type) {
+		case string:
+			if trimmed := strings.TrimSpace(typed); trimmed != "" {
+				parts = append(parts, trimmed)
+			}
+		case []any:
+			for _, child := range typed {
+				walk(child)
+			}
+		case map[string]any:
+			for _, key := range []string{
+				"message", "error", "reason", "detail", "details",
+				"description", "text", "error_message",
+			} {
+				if child, ok := typed[key]; ok {
+					walk(child)
+				}
+			}
+		}
+	}
+	walk(value)
+	return strings.Join(parts, " ")
 }
 
 func agyEventType(object map[string]json.RawMessage) string {

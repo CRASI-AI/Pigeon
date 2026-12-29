@@ -55,6 +55,7 @@ public protocol PigeonHTTPTransport: AnyObject {
     func stop(reason: String, msgID: String) async throws -> StopResponse
     func pairComplete(code: String, name: String, platform: String) async throws -> PairCompleteResponse
     func updateAPNSToken(_ token: String) async throws
+    func syncMissionExternal(missionID: String) async throws -> Int
 }
 
 public extension PigeonHTTPTransport {
@@ -103,6 +104,14 @@ public extension PigeonHTTPTransport {
     /// `POST /v0/devices/apns` request.
     func updateAPNSToken(_ token: String) async throws {
         throw PigeonClientError.invalidConfiguration("APNs token upload is not supported by this transport")
+    }
+
+    /// Test transports that do not model external-session sync inherit a
+    /// no-op that reports zero newly synced turns. Production
+    /// `PigeonHTTPClient` overrides it with the real authenticated
+    /// `POST /v0/missions/{id}/sync-external` request.
+    func syncMissionExternal(missionID: String) async throws -> Int {
+        0
     }
 }
 
@@ -248,6 +257,26 @@ public final class PigeonHTTPClient: PigeonHTTPTransport {
         )
     }
 
+    /// Ask the server to immediately sync the latest completed external reply
+    /// of every bound role in this mission. Returns the number of newly
+    /// published replies; repeated calls for the same turn return 0.
+    public func syncMissionExternal(missionID: String) async throws -> Int {
+        let id = missionID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty else {
+            throw PigeonClientError.invalidConfiguration("群聊标识不能为空")
+        }
+        let response: SyncExternalResponse = try await send(
+            method: "POST", path: "/v0/missions/\(escape(id))/sync-external",
+            bodyData: nil, authenticated: true
+        )
+        guard response.ok else {
+            throw PigeonClientError.http(
+                status: 200, code: "SYNC_REJECTED", message: "同步请求未被服务端接受"
+            )
+        }
+        return response.synced
+    }
+
     // MARK: Request plumbing
 
     private func escape(_ component: String) -> String {
@@ -333,4 +362,9 @@ private struct UpdateAPNSRequest: Encodable {
     enum CodingKeys: String, CodingKey {
         case apnsToken = "apns_token"
     }
+}
+
+private struct SyncExternalResponse: Decodable {
+    let ok: Bool
+    let synced: Int
 }

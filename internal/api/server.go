@@ -38,11 +38,20 @@ const (
 
 var tailscaleCGNAT = &net.IPNet{IP: net.IPv4(100, 64, 0, 0), Mask: net.CIDRMask(10, 32)}
 
+// ExternalSessionSyncer performs an immediate read-only observation sync for
+// one mission (or one slot). The observer package implements it; the API only
+// knows this narrow neutral surface.
+type ExternalSessionSyncer interface {
+	SyncMissionNow(ctx context.Context, missionID string, onlySlot string) (int, error)
+}
+
 // Options tunes the optional sync API. Zero values select safe defaults.
 type Options struct {
 	Quota        *quota.Aggregator
 	Telemetry    *telemetry.Aggregator
 	Discovery    *discovery.Scanner
+	Observer     ExternalSessionSyncer
+	ExternalSync ExternalSessionSyncer
 	Logger       *log.Logger
 	Heartbeat    time.Duration
 	PollInterval time.Duration
@@ -99,20 +108,21 @@ func (c *wsConn) closeNow() {
 
 // Server wraps the TCP listener and the live WebSocket connection registry.
 type Server struct {
-	hub       *core.Hub
-	quota     *quota.Aggregator
-	telemetry *telemetry.Aggregator
-	discovery *discovery.Scanner
-	logger    *log.Logger
-	ln        net.Listener
-	httpSrv   *http.Server
-	heartbeat time.Duration
-	pollEvery time.Duration
-	ctx       context.Context
-	cancel    context.CancelFunc
-	wg        sync.WaitGroup
-	closeOnce sync.Once
-	closeErr  error
+	hub          *core.Hub
+	quota        *quota.Aggregator
+	telemetry    *telemetry.Aggregator
+	discovery    *discovery.Scanner
+	externalSync ExternalSessionSyncer
+	logger       *log.Logger
+	ln           net.Listener
+	httpSrv      *http.Server
+	heartbeat    time.Duration
+	pollEvery    time.Duration
+	ctx          context.Context
+	cancel       context.CancelFunc
+	wg           sync.WaitGroup
+	closeOnce    sync.Once
+	closeErr     error
 
 	connMu sync.Mutex
 	conns  map[string]map[*wsConn]struct{}
@@ -140,9 +150,14 @@ func Listen(addr string, hub *core.Hub, opts Options) (*Server, error) {
 	if pollEvery <= 0 {
 		pollEvery = defaultPollInterval
 	}
+	externalSync := opts.Observer
+	if externalSync == nil {
+		externalSync = opts.ExternalSync
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
-		hub: hub, quota: opts.Quota, telemetry: opts.Telemetry, discovery: opts.Discovery, logger: opts.Logger, ln: ln,
+		hub: hub, quota: opts.Quota, telemetry: opts.Telemetry, discovery: opts.Discovery,
+		externalSync: externalSync, logger: opts.Logger, ln: ln,
 		heartbeat: heartbeat, pollEvery: pollEvery, ctx: ctx, cancel: cancel,
 		conns: make(map[string]map[*wsConn]struct{}), wakeCh: make(chan struct{}),
 	}
@@ -285,6 +300,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /v0/events/ws", s.authed(s.handleWS))
 	mux.HandleFunc("GET /v0/missions/{id}/messages", s.authed(s.handleMissionMessages))
 	mux.HandleFunc("GET /v0/missions/{id}/telemetry", s.authed(s.handleMissionTelemetry))
+	mux.HandleFunc("POST /v0/missions/{id}/sync-external", s.authed(s.handleMissionSyncExternal))
 	mux.HandleFunc("GET /v0/workspaces/{key}/sessions", s.authed(s.handleWorkspaceSessions))
 	mux.HandleFunc("GET /v0/discovery/projects", s.authed(s.handleDiscoveredProjects))
 	mux.HandleFunc("GET /v0/artifacts/{id}", s.authed(s.handleArtifact))
@@ -669,6 +685,37 @@ func (s *Server) handleCommands(w http.ResponseWriter, r *http.Request, device p
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
+	s.broadcast()
+	if s.externalSync != nil && cmd.Action == protocol.CommandBindSession &&
+		resp.Status == protocol.StatusOK {
+		missionID, slot := cmd.MissionID, cmd.Slot
+		go func() {
+			bgCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			_, _ = s.externalSync.SyncMissionNow(bgCtx, missionID, slot)
+			s.broadcast()
+		}()
+	}
+}
+
+// handleMissionSyncExternal lets a paired client immediately pull the latest
+// completed external reply of every bound role without waiting for the poll.
+func (s *Server) handleMissionSyncExternal(w http.ResponseWriter, r *http.Request, _ protocol.DeviceView) {
+	missionID := strings.TrimSpace(r.PathValue("id"))
+	if !protocol.IsSafeRef(missionID, 128) {
+		writeProtocolError(w, protocol.E(protocol.CodeInvalidArgument, "mission_id is invalid"))
+		return
+	}
+	synced := 0
+	if s.externalSync != nil {
+		n, err := s.externalSync.SyncMissionNow(r.Context(), missionID, "")
+		if err != nil {
+			writeProtocolError(w, err)
+			return
+		}
+		synced = n
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "synced": synced})
 	s.broadcast()
 }
 

@@ -151,10 +151,11 @@ func TestAgyArgumentsMapPermissionTierAndOptionalFlags(t *testing.T) {
 		permission PermissionTier
 		want       []string
 		absent     []string
+		readOnly   bool
 	}{
-		{PermissionReadOnly, []string{"--mode plan", "--sandbox", "--conversation conv-42", "--add-dir " + extra}, []string{"--project"}},
-		{PermissionWorkspace, []string{"--mode accept-edits", "--sandbox"}, []string{"--project"}},
-		{PermissionElevatedOnce, []string{"--mode auto"}, []string{"--sandbox", "--dangerously-skip-permissions", "--project"}},
+		{PermissionReadOnly, []string{"--mode auto", "--sandbox", "--conversation conv-42", "--add-dir " + extra}, []string{"--project", "--mode plan"}, true},
+		{PermissionWorkspace, []string{"--mode auto", "--sandbox"}, []string{"--project", "--mode accept-edits"}, false},
+		{PermissionElevatedOnce, []string{"--mode auto"}, []string{"--sandbox", "--dangerously-skip-permissions", "--project"}, false},
 	}
 	for _, tc := range cases {
 		spec := base
@@ -169,8 +170,8 @@ func TestAgyArgumentsMapPermissionTierAndOptionalFlags(t *testing.T) {
 		}
 		outputFormat := indexOfArg(args, "--output-format")
 		streamJSON := indexOfArg(args, "stream-json")
-		printArg := indexOfArg(args, "--print=inspect")
-		if outputFormat < 0 || streamJSON != outputFormat+1 || printArg < 0 || outputFormat >= printArg {
+		printIndex := findPrintArgIndex(args)
+		if outputFormat < 0 || streamJSON != outputFormat+1 || printIndex < 0 || outputFormat >= printIndex {
 			t.Fatalf("%s: --output-format stream-json must precede --print=<prompt>: %v", tc.permission, args)
 		}
 		for _, needle := range tc.want {
@@ -183,8 +184,21 @@ func TestAgyArgumentsMapPermissionTierAndOptionalFlags(t *testing.T) {
 				t.Fatalf("%s: agy args unexpectedly include %q: %v", tc.permission, needle, args)
 			}
 		}
-		if args[len(args)-1] != "--print=inspect" {
+		printArg := args[len(args)-1]
+		if !strings.HasPrefix(printArg, "--print=") || !strings.HasSuffix(printArg, "inspect") {
 			t.Fatalf("%s: --print=<prompt> is not last: %v", tc.permission, args)
+		}
+		if tc.readOnly {
+			if !strings.HasPrefix(printArg, "--print="+agyReadOnlyConstraintPrefix) {
+				t.Fatalf("%s: read-only prompt prefix missing: %q", tc.permission, printArg)
+			}
+			for _, needle := range []string{"禁止修改", "创建", "删除", "只读"} {
+				if !strings.Contains(printArg, needle) {
+					t.Fatalf("%s: read-only prompt prefix missing %q: %q", tc.permission, needle, printArg)
+				}
+			}
+		} else if printArg != "--print=inspect" {
+			t.Fatalf("%s: unexpected prompt wrapper: %q", tc.permission, printArg)
 		}
 		for _, arg := range args {
 			if arg == "--print" {
@@ -217,12 +231,14 @@ func TestAgyArgumentsKeepConversationExclusiveOfProjectAndAttachFlagLikePrompts(
 	if strings.Contains(joined, "--project") {
 		t.Fatalf("resume agy args unexpectedly include --project: %v", resume)
 	}
+	resumePrint := findPrintArgIndex(resume)
 	if indexOfArg(resume, "--conversation") < 0 ||
-		indexOfArg(resume, "--conversation") >= indexOfArg(resume, "--print=-inspect the repository") {
+		resumePrint < 0 || indexOfArg(resume, "--conversation") >= resumePrint {
 		t.Fatalf("resume conversation must precede --print=<prompt>: %v", resume)
 	}
-	if resume[len(resume)-1] != "--print=-inspect the repository" {
-		t.Fatalf("flag-like prompt must stay attached to --print: %v", resume)
+	if got := resume[len(resume)-1]; !strings.HasPrefix(got, "--print="+agyReadOnlyConstraintPrefix) ||
+		!strings.HasSuffix(got, "-inspect the repository") {
+		t.Fatalf("flag-like prompt must stay attached to --print with read-only prefix: %v", resume)
 	}
 	for _, arg := range resume {
 		if arg == "--print" {
@@ -243,7 +259,8 @@ func TestAgyArgumentsKeepConversationExclusiveOfProjectAndAttachFlagLikePrompts(
 	if strings.Contains(joined, "--conversation") {
 		t.Fatalf("new agy session unexpectedly passes --conversation: %v", args)
 	}
-	if args[len(args)-1] != "--print=-inspect the repository" {
+	if got := args[len(args)-1]; !strings.HasPrefix(got, "--print="+agyReadOnlyConstraintPrefix) ||
+		!strings.HasSuffix(got, "-inspect the repository") {
 		t.Fatalf("new agy session must end with attached --print=<prompt>: %v", args)
 	}
 }
@@ -251,6 +268,15 @@ func TestAgyArgumentsKeepConversationExclusiveOfProjectAndAttachFlagLikePrompts(
 func indexOfArg(args []string, target string) int {
 	for index, arg := range args {
 		if arg == target {
+			return index
+		}
+	}
+	return -1
+}
+
+func findPrintArgIndex(args []string) int {
+	for index, arg := range args {
+		if strings.HasPrefix(arg, "--print=") {
 			return index
 		}
 	}
@@ -396,7 +422,7 @@ printf '%s\n' '{"type":"result","conversation_id":"conv_fake_9","result":"all do
 		t.Fatalf("outcome = %+v", outcome)
 	}
 	refs, progress, done, failures := sink.counts()
-	if refs != 1 || progress < 2 || done != 1 || failures != 0 {
+	if refs != 1 || progress < 1 || done != 1 || failures != 0 {
 		t.Fatalf("sink counts refs=%d progress=%d done=%d failures=%d", refs, progress, done, failures)
 	}
 	if got := strings.TrimSpace(readTestFile(t, filepath.Join(workspace, "proxy.txt"))); got != "http://127.0.0.1:7777" {
@@ -405,13 +431,19 @@ printf '%s\n' '{"type":"result","conversation_id":"conv_fake_9","result":"all do
 	if got := strings.TrimSpace(readTestFile(t, filepath.Join(workspace, "noproxy.txt"))); got != noProxyValue {
 		t.Fatalf("agy child NO_PROXY = %q", got)
 	}
-	args := strings.Fields(readTestFile(t, filepath.Join(workspace, "args.txt")))
-	wantArgs := []string{
-		"--output-format", "stream-json", "--no-server",
-		"--mode", "plan", "--sandbox", "--print=inspect",
+	args := strings.Split(strings.TrimRight(readTestFile(t, filepath.Join(workspace, "args.txt")), "\n"), "\n")
+	if len(args) < 7 {
+		t.Fatalf("agy child args too short: %q", args)
 	}
-	if strings.Join(args, "\x00") != strings.Join(wantArgs, "\x00") {
-		t.Fatalf("agy child args = %q, want %q", args, wantArgs)
+	wantHead := []string{
+		"--output-format", "stream-json", "--no-server",
+		"--mode", "auto", "--sandbox",
+	}
+	if strings.Join(args[:6], "\x00") != strings.Join(wantHead, "\x00") {
+		t.Fatalf("agy child args head = %q, want %q", args[:6], wantHead)
+	}
+	if got := strings.Join(args[6:], "\n"); got != "--print="+agyReadOnlyConstraintPrefix+"inspect" {
+		t.Fatalf("agy child prompt arg = %q", got)
 	}
 }
 
@@ -446,7 +478,7 @@ printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-cli-real","st
 		t.Fatalf("outcome = %+v", outcome)
 	}
 	refs, progress, done, failures := sink.counts()
-	if refs != 1 || progress < 3 || done != 1 || failures != 0 {
+	if refs != 1 || progress < 1 || done != 1 || failures != 0 {
 		t.Fatalf("sink counts refs=%d progress=%d done=%d failures=%d", refs, progress, done, failures)
 	}
 	sink.mu.Lock()
@@ -479,6 +511,7 @@ printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-new-cli","sta
 `)
 	runner := NewAgyRunner(script)
 	runner.CLIStoreDir = store
+	runner.DesktopBrainDir = filepath.Join(base, "no-desktop-brain")
 	args, err := runner.Arguments(DispatchSpec{
 		PrimaryPath: workspace, Permission: PermissionReadOnly, Prompt: "inspect",
 		ProviderHints:   map[string]string{"agy": "project-alpha"},
@@ -518,6 +551,267 @@ printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-new-cli","sta
 	recorded := readTestFile(t, filepath.Join(workspace, "args.txt"))
 	if strings.Contains(recorded, "desktop-only-id") || strings.Contains(recorded, "--conversation") {
 		t.Fatalf("desktop ID was forwarded to agy: %s", recorded)
+	}
+}
+
+func TestAgyStepUpdateErrorsNeverReportDone(t *testing.T) {
+	cases := []struct {
+		name       string
+		scriptBody string
+		wantCode   string
+		wantDetail string
+	}{
+		{
+			name: "permission check failed",
+			scriptBody: `printf '%s\n' '{"event":"init","conversation_id":"conv-step-error"}'
+printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"conv-step-error","step_index":1,"state":"ERROR","step_type":"tool","error":{"message":"permission check failed"}}}'
+`,
+			wantCode:   "PERMISSION_DENIED",
+			wantDetail: "permission check failed",
+		},
+		{
+			name: "user denied permission",
+			scriptBody: `printf '%s\n' '{"event":"init","conversation_id":"conv-step-denied"}'
+printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"conv-step-denied","step_index":1,"state":"CANCELED","step_type":"tool","message":"user denied permission"}}'
+`,
+			wantCode:   "PERMISSION_DENIED",
+			wantDetail: "user denied permission",
+		},
+		{
+			name: "permission detail survives a later generic step error",
+			scriptBody: `printf '%s\n' '{"event":"init","conversation_id":"conv-step-permission-first"}'
+printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"conv-step-permission-first","step_index":1,"state":"ERROR","step_type":"tool","error":{"message":"permission check failed"}}}'
+printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"conv-step-permission-first","step_index":2,"state":"CANCELED","step_type":"tool","message":"tool aborted"}}'
+`,
+			wantCode:   "PERMISSION_DENIED",
+			wantDetail: "permission check failed",
+		},
+		{
+			name: "tool step error",
+			scriptBody: `printf '%s\n' '{"event":"init","conversation_id":"conv-step-tool"}'
+printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"conv-step-tool","step_index":1,"state":"ERROR","step_type":"tool","detail":"tool execution failed"}}'
+`,
+			wantCode:   "RUN_FAILED",
+			wantDetail: "tool execution failed",
+		},
+		{
+			name: "empty response",
+			scriptBody: `printf '%s\n' '{"event":"init","conversation_id":"conv-empty"}'
+printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"conv-empty","step_index":0,"state":"DONE","step_type":"user_input"}}'
+`,
+			wantCode:   "EMPTY_RESPONSE",
+			wantDetail: "Antigravity 未返回有效答复",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			base := t.TempDir()
+			workspace := filepath.Join(base, "workspace")
+			if err := os.MkdirAll(workspace, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			script := writeExecutable(t, base, "fake-agy-error", "#!/bin/sh\n"+tc.scriptBody)
+			runner := NewAgyRunner(script)
+			runner.CLIStoreDir = filepath.Join(base, "agy-cli")
+			runner.DesktopBrainDir = filepath.Join(base, "no-desktop-brain")
+			sink := &recordingSink{}
+			outcome, err := runner.Run(context.Background(), DispatchSpec{
+				PrimaryPath: workspace, Permission: PermissionReadOnly, Prompt: "检查",
+			}, sink)
+			if err == nil {
+				t.Fatal("Run returned nil error for failed step/empty response")
+			}
+			if outcome.Summary != "" {
+				t.Fatalf("outcome summary = %q, want empty on failure", outcome.Summary)
+			}
+			_, _, done, failures := sink.counts()
+			if done != 0 {
+				t.Fatalf("OnDone was invoked on failure: %v", sink.done)
+			}
+			if failures != 1 {
+				t.Fatalf("failures = %v", sink.failures)
+			}
+			sink.mu.Lock()
+			failure := sink.failures[0]
+			sink.mu.Unlock()
+			if !strings.HasPrefix(failure, tc.wantCode+":") ||
+				!strings.Contains(failure, tc.wantDetail) {
+				t.Fatalf("failure = %q, want code %s detail %q", failure, tc.wantCode, tc.wantDetail)
+			}
+		})
+	}
+}
+
+func TestAgyStreamingDeltasCoalesceProgressAndDeliverFullDone(t *testing.T) {
+	base := t.TempDir()
+	workspace := filepath.Join(base, "workspace")
+	if err := os.MkdirAll(workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	script := writeExecutable(t, base, "fake-agy-deltas", `#!/bin/sh
+printf '%s\n' '{"event":"init","conversation_id":"conv-deltas"}'
+i=0
+while [ "$i" -lt 30 ]; do
+  printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"conv-deltas","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"片段"}}'
+  i=$((i+1))
+done
+printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"conv-deltas","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"\n"}}'
+`)
+	runner := NewAgyRunner(script)
+	runner.CLIStoreDir = filepath.Join(base, "agy-cli")
+	runner.DesktopBrainDir = filepath.Join(base, "no-desktop-brain")
+	sink := &recordingSink{}
+	want := strings.Repeat("片段", 30)
+	outcome, err := runner.Run(context.Background(), DispatchSpec{
+		PrimaryPath: workspace, Permission: PermissionReadOnly, Prompt: "流式",
+	}, sink)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if strings.TrimSpace(outcome.Summary) != want {
+		t.Fatalf("outcome summary length = %d, want %d", len(outcome.Summary), len(want))
+	}
+	_, progress, done, failures := sink.counts()
+	if progress != 1 {
+		t.Fatalf("streaming deltas produced %d progress events, want 1 throttled stage", progress)
+	}
+	if done != 1 || failures != 0 {
+		t.Fatalf("sink counts done=%d failures=%d", done, failures)
+	}
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	if sink.progress[0] == "片段" || strings.Contains(sink.progress[0], "片段") {
+		t.Fatalf("progress leaked raw delta chunk: %q", sink.progress[0])
+	}
+	if sink.done[0] != want {
+		t.Fatalf("done = %q, want full streamed answer", sink.done[0])
+	}
+}
+
+func TestAgyDesktopFallbackPrependsRecentTranscriptContextAndDegradesCleanly(t *testing.T) {
+	base := t.TempDir()
+	workspace := filepath.Join(base, "workspace")
+	if err := os.MkdirAll(workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	store := filepath.Join(base, "agy-cli")
+	if err := os.MkdirAll(store, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	brainRoot := filepath.Join(base, "desktop-brain")
+	const nativeRef = "desktop-context-session"
+	transcript := filepath.Join(brainRoot, nativeRef, ".system_generated", "logs", "transcript.jsonl")
+	if err := os.MkdirAll(filepath.Dir(transcript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var lines []string
+	for i := 0; i < 6; i++ {
+		user := "<USER_REQUEST> 用户指令" + strconv.Itoa(i) + " </USER_REQUEST>\n<ADDITIONAL_METADATA>元数据" + strconv.Itoa(i) + "</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>设置变更" + strconv.Itoa(i) + "</USER_SETTINGS_CHANGE>"
+		assistant := "助手回复" + strconv.Itoa(i)
+		lines = append(lines,
+			`{"type":"USER_INPUT","source":"USER","content":`+strconv.Quote(user)+`}`,
+			// Real desktop transcripts emit intermediate tool-only planner
+			// records with no content before the final reply.
+			`{"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","thinking":"tool selection"}`,
+			`{"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":`+strconv.Quote(assistant)+`,"truncated_fields":["content"]}`,
+		)
+	}
+	if err := os.WriteFile(transcript, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	script := writeExecutable(t, base, "fake-agy-context", `#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in
+    --print=*) printf '%s' "$arg" > prompt.txt ;;
+  esac
+done
+printf '%s\n' '{"event":"init","conversation_id":"conv-new-context"}'
+printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-new-context","status":"SUCCESS","response":"已衔接上下文"}}'
+`)
+	runner := NewAgyRunner(script)
+	runner.CLIStoreDir = store
+	runner.DesktopBrainDir = brainRoot
+	sink := &recordingSink{}
+	outcome, err := runner.Run(context.Background(), DispatchSpec{
+		PrimaryPath: workspace, Permission: PermissionReadOnly, Prompt: "当前新指令",
+		ProviderHints: map[string]string{"agy": "project-alpha"}, NativeSessionID: nativeRef,
+	}, sink)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if outcome.SessionID != "conv-new-context" || outcome.Summary != "已衔接上下文" {
+		t.Fatalf("outcome = %+v", outcome)
+	}
+	recorded := readTestFile(t, filepath.Join(workspace, "prompt.txt"))
+	if !strings.Contains(recorded, agyDesktopContextHeader) ||
+		!strings.Contains(recorded, agyDesktopCurrentPromptHeader+"当前新指令") {
+		t.Fatalf("desktop context block missing from prompt: %q", recorded)
+	}
+	if !strings.Contains(recorded, "用户指令5") || !strings.Contains(recorded, "助手回复5") ||
+		!strings.Contains(recorded, "用户指令2") || !strings.Contains(recorded, "助手回复2") {
+		t.Fatalf("recent four rounds missing from prompt: %q", recorded)
+	}
+	for _, absent := range []string{
+		"用户指令0", "用户指令1", "助手回复0", "助手回复1", "元数据", "设置变更",
+		"<USER_REQUEST>", "<ADDITIONAL_METADATA>", "<USER_SETTINGS_CHANGE>",
+	} {
+		if strings.Contains(recorded, absent) {
+			t.Fatalf("desktop context leaked %q: %q", absent, recorded)
+		}
+	}
+	if strings.Contains(recorded, "--conversation") || strings.Contains(recorded, nativeRef) {
+		t.Fatalf("desktop session id leaked into CLI args: %q", recorded)
+	}
+
+	// Overlong transcripts are bounded to 3000 bytes inside the context block.
+	longRef := "desktop-context-long"
+	longTranscript := filepath.Join(brainRoot, longRef, ".system_generated", "logs", "transcript.jsonl")
+	if err := os.MkdirAll(filepath.Dir(longTranscript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	huge := strings.Repeat("很长的上下文", 800)
+	longLines := strings.Join([]string{
+		`{"type":"USER_INPUT","content":` + strconv.Quote("旧问题") + `}`,
+		`{"type":"PLANNER_RESPONSE","status":"DONE","content":` + strconv.Quote("旧回答") + `}`,
+		`{"type":"USER_INPUT","content":` + strconv.Quote("最新问题") + `}`,
+		`{"type":"PLANNER_RESPONSE","status":"DONE","content":` + strconv.Quote(huge) + `}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(longTranscript, []byte(longLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	args, err := runner.Arguments(DispatchSpec{
+		PrimaryPath: workspace, Permission: PermissionReadOnly, Prompt: "当前新指令",
+		NativeSessionID: longRef,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	promptArg := args[len(args)-1]
+	start := strings.Index(promptArg, agyDesktopContextHeader)
+	end := strings.Index(promptArg, agyDesktopCurrentPromptHeader)
+	if start < 0 || end < 0 || end <= start {
+		t.Fatalf("long desktop context markers missing: %q", promptArg)
+	}
+	summary := promptArg[start+len(agyDesktopContextHeader) : end]
+	if len([]byte(summary)) > agyDesktopMaxContextBytes || len([]byte(summary)) == 0 {
+		t.Fatalf("desktop context summary bytes = %d, want 1..%d", len([]byte(summary)), agyDesktopMaxContextBytes)
+	}
+
+	// Missing transcript degrades gracefully to the original prompt.
+	missingRunner := NewAgyRunner(script)
+	missingRunner.CLIStoreDir = store
+	missingRunner.DesktopBrainDir = filepath.Join(base, "missing-brain")
+	missingArgs, err := missingRunner.Arguments(DispatchSpec{
+		PrimaryPath: workspace, Permission: PermissionReadOnly, Prompt: "当前新指令",
+		NativeSessionID: "desktop-missing",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	missingPrompt := missingArgs[len(missingArgs)-1]
+	if strings.Contains(missingPrompt, agyDesktopContextHeader) ||
+		!strings.HasSuffix(missingPrompt, "当前新指令") {
+		t.Fatalf("missing transcript fallback prompt = %q", missingPrompt)
 	}
 }
 

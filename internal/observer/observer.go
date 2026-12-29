@@ -7,11 +7,13 @@ package observer
 import (
 	"context"
 	"log"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"pigeon/internal/core"
+	"pigeon/internal/protocol"
 )
 
 const defaultPollInterval = 3 * time.Second
@@ -204,6 +206,100 @@ func (o *Observer) poll(ctx context.Context) {
 		}
 	}
 	o.mu.Unlock()
+}
+
+// SyncMissionNow immediately publishes the latest completed local reply of
+// every active bound session for one mission (or one slot) with a silent push.
+// It bypasses the first-poll baseline rule because binding a session should
+// surface its latest reply right away; cross-restart operation idempotency
+// still prevents the same turn watermark from entering the chat twice.
+func (o *Observer) SyncMissionNow(ctx context.Context, missionID string, onlySlot string) (int, error) {
+	if o == nil || o.hub == nil {
+		return 0, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	missionID = strings.TrimSpace(missionID)
+	onlySlot = strings.TrimSpace(onlySlot)
+	if !protocol.IsSafeRef(missionID, 128) {
+		return 0, protocol.E(protocol.CodeInvalidArgument, "mission_id is invalid")
+	}
+	if onlySlot != "" && !protocol.ValidSlot(onlySlot) {
+		return 0, protocol.E(protocol.CodeInvalidArgument, "slot is invalid")
+	}
+	bindings, err := o.hub.ListObservedSessionBindings(ctx)
+	if err != nil {
+		return 0, err
+	}
+	synced := 0
+	var firstErr error
+	for _, binding := range bindings {
+		if ctx.Err() != nil {
+			return synced, ctx.Err()
+		}
+		if binding.MissionID != missionID {
+			continue
+		}
+		if onlySlot != "" && binding.Slot != onlySlot {
+			continue
+		}
+		if binding.SessionID == "" || binding.Slot == "" || binding.NativeRef == "" {
+			continue
+		}
+		if o.dispatch != nil && o.dispatch.HasActiveDispatch(binding.MissionID, binding.Slot) {
+			continue
+		}
+		snapshot := o.resolver.snapshot(ctx, binding.ProviderKind, binding.NativeRef)
+		if !snapshot.Found {
+			continue
+		}
+		desiredState := "idle"
+		if snapshot.Running {
+			desiredState = "running"
+		}
+		if err := o.hub.SyncObservedSessionState(
+			ctx, binding.MissionID, binding.SessionID, binding.Slot, desiredState,
+		); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		key := bindingKey{
+			missionID: binding.MissionID, slot: binding.Slot, nativeRef: binding.NativeRef,
+		}
+		if snapshot.Running || strings.TrimSpace(snapshot.FinalReply) == "" ||
+			strings.TrimSpace(snapshot.Watermark) == "" {
+			if snapshot.Watermark != "" {
+				o.mu.Lock()
+				o.baselines[key] = snapshot.Watermark
+				o.mu.Unlock()
+			}
+			continue
+		}
+		if o.dispatch != nil && o.dispatch.HasActiveDispatch(binding.MissionID, binding.Slot) {
+			continue
+		}
+		published, err := o.hub.PublishObservedTurnReport(ctx, core.ObservedTurnReportInput{
+			MissionID: binding.MissionID, SessionID: binding.SessionID, Slot: binding.Slot,
+			NativeRef: binding.NativeRef, Watermark: snapshot.Watermark,
+			Summary: snapshot.FinalReply, SilentPush: true,
+		})
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		if published {
+			synced++
+		}
+		o.mu.Lock()
+		o.baselines[key] = snapshot.Watermark
+		o.mu.Unlock()
+	}
+	return synced, firstErr
 }
 
 // OnDispatchFinished is installed as the execution manager's completion hook.

@@ -712,6 +712,114 @@ func TestObservedPublisherRejectsInvalidAndHonorsStoppedAndArchived(t *testing.T
 	}
 }
 
+func TestObserverSyncMissionNowSilentFirstSyncIdempotentAndLaterLivePush(t *testing.T) {
+	nativeRef := "native-sync-now"
+	fixture := newMCodeFixture(t, nativeRef)
+	env := newObserverTestEnv(t, "mcode", nativeRef)
+	obs := New(env.h, nil, Options{PollInterval: 20 * time.Millisecond, Paths: fixture.paths})
+	ctx := context.Background()
+
+	// Binding triggers SyncMissionNow before any poll baseline exists: the
+	// latest completed reply is published immediately with a silent push.
+	synced, err := obs.SyncMissionNow(ctx, env.missionID, "")
+	if err != nil {
+		t.Fatalf("SyncMissionNow first: %v", err)
+	}
+	if synced != 1 {
+		t.Fatalf("first sync count = %d, want 1", synced)
+	}
+	reports := env.reportMessages()
+	if len(reports) != 1 {
+		t.Fatalf("first sync reports = %d, want 1", len(reports))
+	}
+	outcome, _ := decodeReportBody(t, reports[0].BodyJSON)
+	if !strings.HasPrefix(outcome, observedHeader) || !strings.Contains(outcome, oldReplyText) {
+		t.Fatalf("first sync outcome = %q", outcome)
+	}
+	if got := env.session().State; got != "idle" {
+		t.Fatalf("session state after sync = %q", got)
+	}
+	obs.mu.Lock()
+	baseline := obs.baselines[bindingKey{missionID: env.missionID, slot: testSlot, nativeRef: nativeRef}]
+	obs.mu.Unlock()
+	if baseline != "mcode:msg_old" {
+		t.Fatalf("sync baseline = %q, want mcode:msg_old", baseline)
+	}
+	env.requireNoPush()
+
+	// Repeating the sync, including with a specific slot and from a fresh
+	// observer (process restart), is durably idempotent and still silent.
+	synced, err = obs.SyncMissionNow(ctx, env.missionID, testSlot)
+	if err != nil || synced != 0 {
+		t.Fatalf("repeat sync = %d, %v; want 0, nil", synced, err)
+	}
+	restarted := New(env.h, nil, Options{Paths: fixture.paths})
+	synced, err = restarted.SyncMissionNow(ctx, env.missionID, "")
+	if err != nil || synced != 0 {
+		t.Fatalf("restarted sync = %d, %v; want 0, nil", synced, err)
+	}
+	synced, err = restarted.SyncMissionNow(ctx, env.missionID, "reviewer")
+	if err != nil || synced != 0 {
+		t.Fatalf("other slot sync = %d, %v; want 0, nil", synced, err)
+	}
+	if got := len(env.reportMessages()); got != 1 {
+		t.Fatalf("repeat sync reports = %d, want 1", got)
+	}
+	env.requireNoPush()
+
+	// A subsequent real external turn still publishes normally and triggers
+	// the lock-screen push hook without leaking the reply body.
+	fixture.setRunning()
+	obs.PollOnce(ctx)
+	if got := env.session().State; got != "running" {
+		t.Fatalf("session state for later external turn = %q", got)
+	}
+	fixture.setDone(newReplyText)
+	obs.PollOnce(ctx)
+	reports = env.reportMessages()
+	if len(reports) != 2 {
+		t.Fatalf("later live reply reports = %d, want 2", len(reports))
+	}
+	outcome, _ = decodeReportBody(t, reports[1].BodyJSON)
+	if !strings.Contains(outcome, newReplyText) {
+		t.Fatalf("later live outcome = %q", outcome)
+	}
+	push := env.waitPush()
+	if push.Kind != "report.done" || push.MissionID != env.missionID {
+		t.Fatalf("later live push = %+v", push)
+	}
+	encodedPush, _ := json.Marshal(push)
+	if strings.Contains(string(encodedPush), newReplyText) {
+		t.Fatal("later live push payload leaked reply text")
+	}
+}
+
+func TestObserverSyncMissionNowYieldsToActiveDispatchGate(t *testing.T) {
+	nativeRef := "native-sync-gate"
+	fixture := newMCodeFixture(t, nativeRef)
+	env := newObserverTestEnv(t, "mcode", nativeRef)
+	gate := &testDispatchGate{active: true}
+	obs := New(env.h, gate, Options{PollInterval: 20 * time.Millisecond, Paths: fixture.paths})
+	ctx := context.Background()
+	synced, err := obs.SyncMissionNow(ctx, env.missionID, "")
+	if err != nil || synced != 0 {
+		t.Fatalf("gated sync = %d, %v; want 0, nil", synced, err)
+	}
+	if got := len(env.reportMessages()); got != 0 {
+		t.Fatalf("gated sync reports = %d, want 0", got)
+	}
+	env.requireNoPush()
+	gate.active = false
+	synced, err = obs.SyncMissionNow(ctx, env.missionID, "")
+	if err != nil || synced != 1 {
+		t.Fatalf("ungated sync = %d, %v; want 1, nil", synced, err)
+	}
+	if got := len(env.reportMessages()); got != 1 {
+		t.Fatalf("ungated sync reports = %d, want 1", got)
+	}
+	env.requireNoPush()
+}
+
 func TestAgyTruncatedTranscriptFallsBackToFullFile(t *testing.T) {
 	nativeRef := "agy-truncated-1"
 	fixture := newAgyFixture(t, nativeRef)

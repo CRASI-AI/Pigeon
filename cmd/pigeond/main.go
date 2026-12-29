@@ -335,7 +335,7 @@ External execution binary overrides: --codex-bin, --agy-bin, --dsh-bin and
 			telAgg.Reconfigure(buildTelemetryEntriesFromRoles(current, *agyBrainDir, *codexSessionsDir, *dshSessionsDir, *mcodeSessionsDir, *mcodeConfigFile))
 		})
 		apiSrv, err = api.Listen(*httpAddr, hub, api.Options{
-			Quota: agg, Telemetry: telAgg, Discovery: scanner, Logger: logger,
+			Quota: agg, Telemetry: telAgg, Discovery: scanner, Observer: obs, Logger: logger,
 		})
 		if err != nil {
 			qcancel()

@@ -45,6 +45,9 @@ type ObservedTurnReportInput struct {
 	NativeRef string
 	Watermark string
 	Summary   string
+	// SilentPush suppresses the lock-screen push hook while still persisting
+	// the chat message and broadcasting the realtime event.
+	SilentPush bool
 }
 
 func (h *Hub) ListObservedSessionBindings(ctx context.Context) ([]ObservedSessionBinding, error) {
@@ -394,7 +397,7 @@ func (h *Hub) PublishObservedTurnReport(ctx context.Context, in ObservedTurnRepo
 		return false, nil
 	}
 	h.notify.Broadcast()
-	if pushEvent != nil {
+	if pushEvent != nil && !in.SilentPush {
 		h.firePushEvent(*pushEvent)
 	}
 	return true, nil

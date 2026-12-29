@@ -75,6 +75,7 @@ public final class PigeonStore: ObservableObject {
     @Published public private(set) var isMutatingWorkspace = false
     @Published public private(set) var isDispatchingTask = false
     @Published public private(set) var isBindingSession = false
+    @Published public private(set) var isSyncingExternalSessions = false
     @Published public private(set) var notificationPermission: NotificationPermissionState = .notDetermined
     @Published public private(set) var pendingNavigationMissionID: String?
 
@@ -1203,6 +1204,42 @@ public final class PigeonStore: ObservableObject {
             return true
         } catch {
             return handleCommandError(error, missionID: missionID)
+        }
+    }
+
+    /// Ask the server to immediately publish the latest completed external
+    /// reply of every bound role in this mission, then refresh this mission's
+    /// chat history and per-session telemetry. Returns the number of newly
+    /// published replies, or nil when offline/stopped/archived or on failure.
+    @discardableResult
+    public func syncExternalSessions(missionID: String) async -> Int? {
+        lastCommandErrorMessage = nil
+        let id = missionID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty else {
+            lastCommandErrorMessage = "群不存在或快照尚未加载"
+            return nil
+        }
+        do { try requireWritable() } catch { lastCommandErrorMessage = Self.message(for: error); return nil }
+        guard let mission = state.missions.first(where: { candidate in candidate.id == id }) else {
+            lastCommandErrorMessage = "群不存在或快照尚未加载"
+            return nil
+        }
+        guard mission.state != "archived" else {
+            lastCommandErrorMessage = "已归档的群不能同步最新进展"
+            return nil
+        }
+        guard !isSyncingExternalSessions else { return nil }
+        isSyncingExternalSessions = true
+        defer { isSyncingExternalSessions = false }
+        do {
+            let synced = try await http.syncMissionExternal(missionID: id)
+            lastSyncedAt = Date()
+            try await refreshMessages(missionID: id)
+            await refreshMissionTelemetry(missionID: id)
+            return synced
+        } catch {
+            _ = handleCommandError(error, missionID: id)
+            return nil
         }
     }
 

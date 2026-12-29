@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1845,6 +1846,188 @@ func TestMissionTelemetryIsScopedToActiveSessionsAndNeverFallsBack(t *testing.T)
 	status, body = e.do("GET", "/v0/missions/"+emptyMission.ID+"/telemetry", e.macToken, nil)
 	if status != http.StatusOK || !strings.Contains(string(body), `"telemetry":[]`) {
 		t.Fatalf("empty mission telemetry status=%d body=%s", status, body)
+	}
+}
+
+type apiTestExternalSyncer struct {
+	mu     sync.Mutex
+	calls  []string
+	onSync func(ctx context.Context, missionID, onlySlot string) (int, error)
+}
+
+func (s *apiTestExternalSyncer) SyncMissionNow(ctx context.Context, missionID, onlySlot string) (int, error) {
+	s.mu.Lock()
+	s.calls = append(s.calls, missionID+"|"+onlySlot)
+	fn := s.onSync
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, missionID, onlySlot)
+	}
+	return 0, nil
+}
+
+func (s *apiTestExternalSyncer) recorded() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.calls...)
+}
+
+func TestExternalSyncOnBindIsSilentIdempotentAndLaterReplyPushes(t *testing.T) {
+	ctx := context.Background()
+	syncer := &apiTestExternalSyncer{}
+	e := newAPIEnv(t, func(o *Options) { o.Observer = syncer })
+	if err := e.hub.EnsureDefaultRoles(ctx, []protocol.RoleProfile{
+		{Slot: "reviewer", DisplayName: "评审", ColorToken: "purple", ProviderKind: "codex", SortOrder: 1, Enabled: true},
+	}); err != nil {
+		t.Fatalf("seed roles: %v", err)
+	}
+	pushes := make(chan protocol.EventView, 8)
+	e.hub.SetPushEventHook(func(ev protocol.EventView) {
+		select {
+		case pushes <- ev:
+		default:
+		}
+	})
+	const nativeRef = "session-bindsync-1"
+	syncer.onSync = func(ctx context.Context, missionID, onlySlot string) (int, error) {
+		bindings, err := e.hub.ListObservedSessionBindings(ctx)
+		if err != nil {
+			return 0, err
+		}
+		synced := 0
+		for _, binding := range bindings {
+			if binding.MissionID != missionID || (onlySlot != "" && binding.Slot != onlySlot) {
+				continue
+			}
+			published, err := e.hub.PublishObservedTurnReport(ctx, core.ObservedTurnReportInput{
+				MissionID: binding.MissionID, SessionID: binding.SessionID, Slot: binding.Slot,
+				NativeRef: binding.NativeRef, Watermark: "api-sync:1",
+				Summary: "绑定即同步的最新回复", SilentPush: true,
+			})
+			if err != nil {
+				return synced, err
+			}
+			if published {
+				synced++
+			}
+		}
+		return synced, nil
+	}
+	snap, err := e.hub.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("snapshot: %v", err)
+	}
+	var missionRev int64
+	for _, mission := range snap.Missions {
+		if mission.ID == e.mission.ID {
+			missionRev = mission.Rev
+		}
+	}
+	if missionRev == 0 {
+		t.Fatalf("mission missing from snapshot: %+v", snap.Missions)
+	}
+	bind := protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "cmd_api_bind_sync", Action: protocol.CommandBindSession,
+		ExpectedRev: missionRev, MissionID: e.mission.ID, Slot: "reviewer", NativeRef: nativeRef,
+	}
+	status, body := e.do("POST", "/v0/commands", e.macToken, bind)
+	if status != http.StatusOK {
+		t.Fatalf("bind_session status=%d body=%s", status, body)
+	}
+	var resp protocol.CommandResponse
+	if err := json.Unmarshal(body, &resp); err != nil {
+		t.Fatalf("decode bind response: %v", err)
+	}
+	var bound protocol.SessionSnapshot
+	if err := json.Unmarshal(resp.Result, &bound); err != nil {
+		t.Fatalf("decode bound session: %v", err)
+	}
+
+	waitForBindSync := func(condition func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if condition() {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatal("timed out waiting for bind sync")
+	}
+	waitForBindSync(func() bool {
+		for _, call := range syncer.recorded() {
+			if call == e.mission.ID+"|reviewer" {
+				return true
+			}
+		}
+		return false
+	})
+	waitForBindSync(func() bool {
+		status, body := e.do("GET", "/v0/missions/"+e.mission.ID+"/messages?limit=100", e.macToken, nil)
+		if status != http.StatusOK {
+			return false
+		}
+		return strings.Contains(string(body), "绑定即同步的最新回复")
+	})
+
+	// The bind-triggered sync is silent: it lands in chat but fires no push.
+	select {
+	case ev := <-pushes:
+		t.Fatalf("bind sync triggered unexpected push: %+v", ev)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	// Manual sync route requires auth and is idempotent for the same watermark.
+	status, _ = e.do("POST", "/v0/missions/"+e.mission.ID+"/sync-external", "", nil)
+	if status != http.StatusUnauthorized {
+		t.Fatalf("manual sync without token status=%d, want 401", status)
+	}
+	status, body = e.do("POST", "/v0/missions/"+e.mission.ID+"/sync-external", e.macToken, nil)
+	if status != http.StatusOK {
+		t.Fatalf("manual sync status=%d body=%s", status, body)
+	}
+	var syncResp struct {
+		OK     bool `json:"ok"`
+		Synced int  `json:"synced"`
+	}
+	if err := json.Unmarshal(body, &syncResp); err != nil {
+		t.Fatalf("decode manual sync response: %v", err)
+	}
+	if !syncResp.OK || syncResp.Synced != 0 {
+		t.Fatalf("manual sync response = %+v body=%s, want ok synced=0", syncResp, body)
+	}
+	status, body = e.do("GET", "/v0/missions/"+e.mission.ID+"/messages?limit=100", e.macToken, nil)
+	if status != http.StatusOK {
+		t.Fatalf("messages status=%d body=%s", status, body)
+	}
+	if strings.Count(string(body), "绑定即同步的最新回复") != 1 {
+		t.Fatalf("manual sync duplicated or lost reply: %s", body)
+	}
+	select {
+	case ev := <-pushes:
+		t.Fatalf("manual sync triggered unexpected push: %+v", ev)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// A later real external reply (SilentPush=false) triggers the normal push.
+	published, err := e.hub.PublishObservedTurnReport(ctx, core.ObservedTurnReportInput{
+		MissionID: e.mission.ID, SessionID: bound.ID, Slot: "reviewer", NativeRef: nativeRef,
+		Watermark: "api-sync:2", Summary: "后续真实新回复", SilentPush: false,
+	})
+	if err != nil || !published {
+		t.Fatalf("later publish = %v, %v; want true, nil", published, err)
+	}
+	select {
+	case ev := <-pushes:
+		if ev.Kind != "report.done" || ev.MissionID != e.mission.ID {
+			t.Fatalf("later life push = %+v", ev)
+		}
+		encoded, _ := json.Marshal(ev)
+		if strings.Contains(string(encoded), "后续真实新回复") {
+			t.Fatal("push payload leaked reply text")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("later real reply did not trigger APNs push hook")
 	}
 }
 

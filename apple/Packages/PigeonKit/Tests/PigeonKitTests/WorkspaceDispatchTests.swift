@@ -1381,6 +1381,70 @@ final class WorkspaceDispatchTests: XCTestCase {
         XCTAssertFalse(display.isHuman)
     }
 
+    func testSyncExternalSessionsRefreshesMessagesAndTelemetry() async throws {
+        let http = SyncExternalHTTPTransport()
+        http.inner.snapshotHandler = { Fixtures.snapshot() }
+        http.inner.eventsHandler = { after, _ in Fixtures.emptyEvents(after: after) }
+        http.inner.quotasHandler = { Fixtures.emptyQuotaList() }
+        var replyVisible = false
+        http.inner.messagesHandler = { missionID, _ in
+            if replyVisible {
+                return Fixtures.decode(MessageList.self, """
+                {"v":"0.1","stream_id":"stream-alpha","mission_id":"\(missionID)",
+                 "limit":100,"high_water":43,"has_more":false,
+                 "messages":[{"id":"msg_sync","mission_id":"\(missionID)",
+                   "author_id":"reviewer","kind":"report.done",
+                   "body":{"kind":"done","outcome":"最新同步回复","artifact_ids":[]},
+                   "created_at":"2026-12-29T10:00:00Z"}]}
+                """)
+            }
+            return Fixtures.emptyMessageList(missionID: missionID)
+        }
+        http.inner.missionTelemetryHandler = { missionID in
+            MissionTelemetryList(
+                v: "0.1", missionID: missionID, generatedAt: "2026-12-29T10:00:00Z",
+                telemetry: [SessionTelemetry(
+                    slot: "executor", provider: "codex", status: "ok",
+                    nativeRef: "session-sync", inputTokens: 77, source: "fixture"
+                )]
+            )
+        }
+        http.syncHandler = { missionID in
+            replyVisible = true
+            return 1
+        }
+
+        let ws = FakeWSStreaming()
+        let (stream, continuation) = AsyncThrowingStream<PigeonWSFrame, Error>.makeStream()
+        continuation.yield(helloFrame())
+        ws.queued = [stream]
+        let store = PigeonStore(
+            http: http, ws: ws,
+            tokenStore: InMemoryTokenStore(initial: "token-sync-external"),
+            profileStore: InMemoryProfileStore(baseURL: baseURL, device: device())
+        )
+        await store.restore()
+        let online = await waitFor { store.connectionState == .online }
+        XCTAssertTrue(online)
+
+        let synced = await store.syncExternalSessions(missionID: "  mis_alpha  ")
+        XCTAssertEqual(synced, 1)
+        XCTAssertEqual(http.syncCalls, ["mis_alpha"])
+        XCTAssertTrue(http.inner.missionTelemetryCalls.contains("mis_alpha"))
+        XCTAssertTrue(store.messages(for: "mis_alpha").contains { message in message.id == "msg_sync" })
+        let telemetry = try XCTUnwrap(store.missionTelemetry(missionID: "mis_alpha", slot: "executor"))
+        XCTAssertEqual(telemetry.inputTokens, 77)
+        XCTAssertFalse(store.isSyncingExternalSessions)
+
+        // Offline clients never send the sync request and return nil.
+        store.unpairLocal()
+        let offline = await store.syncExternalSessions(missionID: "mis_alpha")
+        XCTAssertNil(offline)
+        XCTAssertEqual(http.syncCalls, ["mis_alpha"])
+
+        continuation.finish()
+    }
+
     func testStoreLoadsDiscoveredProjectsCachesAndRefreshes() async throws {
         let http = DiscoveredHTTPTransport()
         http.inner.snapshotHandler = { Fixtures.snapshot() }
@@ -1516,5 +1580,65 @@ private final class DiscoveredHTTPTransport: PigeonHTTPTransport {
 
     func pairComplete(code: String, name: String, platform: String) async throws -> PairCompleteResponse {
         try await inner.pairComplete(code: code, name: name, platform: platform)
+    }
+}
+
+private final class SyncExternalHTTPTransport: PigeonHTTPTransport {
+    let inner = FakeHTTPTransport()
+    var syncCalls: [String] = []
+    var syncHandler: ((String) async throws -> Int)?
+
+    var baseURL: URL? {
+        get { inner.baseURL }
+        set { inner.baseURL = newValue }
+    }
+
+    var bearerToken: String? {
+        get { inner.bearerToken }
+        set { inner.bearerToken = newValue }
+    }
+
+    func snapshot() async throws -> PigeonSnapshot {
+        try await inner.snapshot()
+    }
+
+    func events(after: Int64, limit: Int) async throws -> EventsBatch {
+        try await inner.events(after: after, limit: limit)
+    }
+
+    func messages(missionID: String, limit: Int) async throws -> MessageList {
+        try await inner.messages(missionID: missionID, limit: limit)
+    }
+
+    func artifactPreview(artifactID: String, maxBytes: Int?) async throws -> ArtifactPreview {
+        try await inner.artifactPreview(artifactID: artifactID, maxBytes: maxBytes)
+    }
+
+    func quotas() async throws -> QuotaList {
+        try await inner.quotas()
+    }
+
+    func missionTelemetry(missionID: String) async throws -> MissionTelemetryList {
+        try await inner.missionTelemetry(missionID: missionID)
+    }
+
+    func command(_ command: DeviceCommand) async throws -> CommandResponse {
+        try await inner.command(command)
+    }
+
+    func stop(reason: String, msgID: String) async throws -> StopResponse {
+        try await inner.stop(reason: reason, msgID: msgID)
+    }
+
+    func pairComplete(code: String, name: String, platform: String) async throws -> PairCompleteResponse {
+        try await inner.pairComplete(code: code, name: name, platform: platform)
+    }
+
+    func syncMissionExternal(missionID: String) async throws -> Int {
+        syncCalls.append(missionID)
+        if let syncHandler {
+            return try await syncHandler(missionID)
+        }
+        return 0
     }
 }
