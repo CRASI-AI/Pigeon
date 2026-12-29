@@ -273,6 +273,121 @@ func TestArchiveMissionInvalidatesWorkAndKeepsHistoryReadOnly(t *testing.T) {
 	}
 }
 
+func TestRenameMissionCommandValidatesAndPublishesEvent(t *testing.T) {
+	e := newTestEnv(t, nil, nil)
+	ctx := context.Background()
+	dev, _ := pairTestDevice(t, e, "rename-mac", "macos")
+	rename := protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "cmd_rename_1", Action: protocol.CommandRenameMission,
+		MissionID: e.mission.ID, ExpectedRev: e.mission.Rev, Title: "  Wave 4b-9 新群名  ",
+	}
+	resp, err := e.h.HandleDeviceCommand(ctx, dev.ID, rename)
+	if err != nil {
+		t.Fatalf("rename_mission: %v", err)
+	}
+	if resp.Status != protocol.StatusOK || resp.Replay || resp.EventSeq == 0 {
+		t.Fatalf("rename receipt = %+v", resp)
+	}
+	var view MissionView
+	if err := json.Unmarshal(resp.Result, &view); err != nil {
+		t.Fatalf("decode rename result: %v result=%s", err, resp.Result)
+	}
+	if view.Title != "Wave 4b-9 新群名" || view.Rev != e.mission.Rev+1 {
+		t.Fatalf("renamed view = %+v", view)
+	}
+	if stored := storedMission(t, e, e.mission.ID); stored.Title != view.Title || stored.Rev != view.Rev {
+		t.Fatalf("stored renamed mission = %+v", stored)
+	}
+
+	var updated *store.Event
+	updatedCount := 0
+	for _, ev := range lifecycleEvents(t, e) {
+		if ev.Kind == "mission.updated" && ev.EntityRef == e.mission.ID {
+			updatedCount++
+			copy := ev
+			updated = &copy
+		}
+	}
+	if updated == nil || updatedCount != 1 {
+		t.Fatalf("mission.updated events = %d", updatedCount)
+	}
+	if updated.Seq != resp.EventSeq || updated.EntityRev != view.Rev || updated.MissionID != e.mission.ID {
+		t.Fatalf("mission.updated event = %+v receipt seq=%d", updated, resp.EventSeq)
+	}
+	var projection protocol.MissionSnapshot
+	if err := json.Unmarshal([]byte(updated.ProjectionJSON), &projection); err != nil {
+		t.Fatalf("mission.updated projection: %v", err)
+	}
+	if projection.ID != e.mission.ID || projection.Title != view.Title || projection.Rev != view.Rev {
+		t.Fatalf("mission.updated projection = %+v", projection)
+	}
+
+	// The same msg_id and request replay the stored receipt without a new event.
+	replay, err := e.h.HandleDeviceCommand(ctx, dev.ID, rename)
+	if err != nil {
+		t.Fatalf("rename replay: %v", err)
+	}
+	if !replay.Replay || replay.Status != protocol.StatusOK || replay.EventSeq != resp.EventSeq {
+		t.Fatalf("rename replay = %+v", replay)
+	}
+	count := 0
+	for _, ev := range lifecycleEvents(t, e) {
+		if ev.Kind == "mission.updated" && ev.EntityRef == e.mission.ID {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("replay appended mission.updated: %d", count)
+	}
+
+	// Blank titles are rejected without advancing the mission revision.
+	blank := protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "cmd_rename_blank", Action: protocol.CommandRenameMission,
+		MissionID: e.mission.ID, ExpectedRev: view.Rev, Title: "   ",
+	}
+	if _, err := e.h.HandleDeviceCommand(ctx, dev.ID, blank); err == nil {
+		t.Fatal("blank rename was accepted")
+	} else {
+		requireProtocolCode(t, err, protocol.CodeInvalidArgument)
+	}
+	if stored := storedMission(t, e, e.mission.ID); stored.Title != view.Title || stored.Rev != view.Rev {
+		t.Fatalf("blank rename changed mission = %+v", stored)
+	}
+
+	// An old expected_rev is a conflict, not an overwrite.
+	stale := protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "cmd_rename_stale", Action: protocol.CommandRenameMission,
+		MissionID: e.mission.ID, ExpectedRev: e.mission.Rev, Title: "过期改名",
+	}
+	if _, err := e.h.HandleDeviceCommand(ctx, dev.ID, stale); err == nil {
+		t.Fatal("stale rename was accepted")
+	} else {
+		requireProtocolCode(t, err, protocol.CodeStaleRev)
+	}
+
+	// Archived missions return an explicit business rejection.
+	archive := protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "cmd_rename_archive", Action: protocol.CommandArchiveMission,
+		MissionID: e.mission.ID, ExpectedRev: view.Rev,
+	}
+	if _, err := e.h.HandleDeviceCommand(ctx, dev.ID, archive); err != nil {
+		t.Fatalf("archive before rename: %v", err)
+	}
+	archived := storedMission(t, e, e.mission.ID)
+	afterArchive := protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "cmd_rename_archived", Action: protocol.CommandRenameMission,
+		MissionID: e.mission.ID, ExpectedRev: archived.Rev, Title: "归档后改名",
+	}
+	if _, err := e.h.HandleDeviceCommand(ctx, dev.ID, afterArchive); err == nil {
+		t.Fatal("archived rename was accepted")
+	} else {
+		requireProtocolCode(t, err, protocol.CodeDenied)
+	}
+	if got := storedMission(t, e, e.mission.ID); got.Title != archived.Title || got.Rev != archived.Rev {
+		t.Fatalf("archived rename changed mission = %+v", got)
+	}
+}
+
 func TestDeleteMissionCascadeAndExclusiveObjectCleanup(t *testing.T) {
 	e := newTestEnv(t, nil, nil)
 	ctx := context.Background()

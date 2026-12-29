@@ -22,6 +22,7 @@ import (
 	"pigeon/internal/core"
 	"pigeon/internal/discovery"
 	pigeonmcp "pigeon/internal/mcp"
+	"pigeon/internal/observer"
 	"pigeon/internal/protocol"
 	"pigeon/internal/quota"
 	"pigeon/internal/store"
@@ -282,6 +283,15 @@ External execution binary overrides: --codex-bin, --agy-bin, --dsh-bin and
 		return errors.New("compose runner manager: Hub did not accept execution hooks")
 	}
 	defer runnerManager.CancelAll()
+	obsCtx, obsCancel := context.WithCancel(context.Background())
+	obs := observer.New(hub, runnerManager, observer.Options{Logger: logger})
+	runnerManager.SetDispatchFinishedHook(obs.OnDispatchFinished)
+	obs.Start(obsCtx)
+	stopObserver := func() {
+		obsCancel()
+		obs.Wait()
+	}
+	defer stopObserver()
 	srv, err := uds.ListenWithLock(abs, lock, hub, logger)
 	if err != nil {
 		_ = st.Close()
@@ -405,6 +415,7 @@ External execution binary overrides: --codex-bin, --agy-bin, --dsh-bin and
 	if quotaStop != nil {
 		quotaStop()
 	}
+	stopObserver()
 	if apnsClient != nil {
 		apnsClient.Close()
 	}

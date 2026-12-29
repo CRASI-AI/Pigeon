@@ -20,6 +20,75 @@ type MissionDeletedView struct {
 	Deleted   bool   `json:"deleted"`
 }
 
+// commandRenameMission updates only the display title of one active mission.
+// It reuses the unified command idempotency namespace and the mission.rev
+// optimistic lock; archived missions are rejected as a business error.
+func (h *Hub) commandRenameMission(ctx context.Context, deviceID string, cmd protocol.DeviceCommand) (protocol.CommandResponse, error) {
+	hash, pe := commandRequestHash(cmd)
+	if pe != nil {
+		return protocol.CommandResponse{}, pe
+	}
+	principal := "device:" + deviceID
+	var out protocol.CommandResponse
+	err := h.st.Write(ctx, func(q *store.Queries) error {
+		ctrl, err := q.GetControl(ctx)
+		if err != nil {
+			return protocol.E(protocol.CodeUnavailable, "control state unavailable")
+		}
+		if ctrl.Stopped {
+			return protocol.E(protocol.CodeStopped, "hub is stopped")
+		}
+		if r, ok, pe := h.commandReplayTx(ctx, q, principal, cmd, hash); pe != nil {
+			return pe
+		} else if ok {
+			out = r
+			return nil
+		}
+		m, err := q.GetMission(ctx, cmd.MissionID)
+		if errors.Is(err, store.ErrNotFound) {
+			return protocol.E(protocol.CodeNotFound, "mission not found")
+		}
+		if err != nil {
+			return err
+		}
+		if m.State == "archived" {
+			return protocol.E(protocol.CodeDenied, "mission is archived")
+		}
+		if m.Rev != cmd.ExpectedRev {
+			return protocol.E(protocol.CodeStaleRev, "mission revision is stale")
+		}
+		title := strings.TrimSpace(cmd.Title)
+		if title == "" || !protocol.IsSafeRef(title, 256) {
+			return protocol.E(protocol.CodeInvalidArgument, "title is required and must be safe")
+		}
+		now := h.nowMS()
+		m.Title = title
+		m.Rev++
+		m.UpdatedAt = now
+		if err := q.SaveMission(ctx, m); err != nil {
+			return err
+		}
+		evt := &store.Event{
+			MissionID: m.ID, Kind: "mission.updated", EntityRef: m.ID, EntityRev: m.Rev,
+			ProjectionJSON: string(marshalRaw(missionView(m))), At: now,
+		}
+		if err := q.AppendEvent(ctx, evt); err != nil {
+			return err
+		}
+		resp := commandOK(cmd, missionView(m), evt.Seq, false)
+		if err := h.insertCommandOpTx(ctx, q, principal, cmd, hash, ctrl.Epoch, resp, now); err != nil {
+			return err
+		}
+		out = resp
+		return nil
+	})
+	if err != nil {
+		return protocol.CommandResponse{}, err
+	}
+	h.notify.Broadcast()
+	return out, nil
+}
+
 // commandArchiveMission marks a mission archived. The mission row, pending
 // approvals, active sessions and leases change in one transaction; the
 // in-memory capability tokens are revoked only after that transaction commits.

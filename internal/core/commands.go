@@ -105,6 +105,8 @@ func (h *Hub) HandleDeviceCommand(ctx context.Context, deviceID string, cmd prot
 	switch cmd.Action {
 	case protocol.CommandCreateMission:
 		resp, cerr = h.commandCreateMission(ctx, deviceID, cmd)
+	case protocol.CommandRenameMission:
+		resp, cerr = h.commandRenameMission(ctx, deviceID, cmd)
 	case protocol.CommandPost:
 		resp, cerr = h.commandPost(ctx, deviceID, cmd)
 	case protocol.CommandDispatch:

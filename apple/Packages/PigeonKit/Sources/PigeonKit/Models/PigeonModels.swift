@@ -824,6 +824,7 @@ public struct DeviceCommand: Codable, Equatable, Sendable {
 
 public enum CommandAction {
     public static let createMission = "create_mission"
+    public static let renameMission = "rename_mission"
     public static let post = "post"
     public static let dispatch = "dispatch"
     public static let decide = "decide"

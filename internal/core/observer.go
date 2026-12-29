@@ -1,0 +1,390 @@
+package core
+
+import (
+	"context"
+	"errors"
+	"sort"
+	"strings"
+
+	"pigeon/internal/protocol"
+	"pigeon/internal/store"
+)
+
+const (
+	maxObservedReplyBytes      = 4000
+	observedReplyHeader        = "【外部会话同步】\n"
+	observedReplyArtifactName  = "external-reply.md"
+	observedReplyArtifactNote  = "\n…全文见只读产物卡"
+	observedReplyOversizeNote  = "\n…全文过长，未能生成只读产物卡"
+	observedOperationKind      = "observer.report"
+	observedOperationPrincipal = "observer"
+)
+
+// ObservedSessionBinding is the neutral read model of one active, mounted
+// native session. ProviderKind and WorkspacePrimaryPath are copied from their
+// owning tables without interpretation; the composition layer decides which
+// read-only observer can serve the provider.
+type ObservedSessionBinding struct {
+	MissionID            string
+	WorkspaceKey         string
+	Slot                 string
+	SessionID            string
+	NativeRef            string
+	State                string
+	ProviderKind         string
+	WorkspacePrimaryPath string
+}
+
+// ObservedTurnReportInput is one completed external turn to publish into a
+// mission chat. Summary is the complete reply body; Watermark is the durable
+// provider-side turn identity used for cross-restart idempotency.
+type ObservedTurnReportInput struct {
+	MissionID string
+	SessionID string
+	Slot      string
+	NativeRef string
+	Watermark string
+	Summary   string
+}
+
+func (h *Hub) ListObservedSessionBindings(ctx context.Context) ([]ObservedSessionBinding, error) {
+	out := make([]ObservedSessionBinding, 0)
+	err := h.st.Read(ctx, func(q *store.Queries) error {
+		missions, err := q.ListMissions(ctx)
+		if err != nil {
+			return err
+		}
+		for _, mission := range missions {
+			if mission.State == "archived" {
+				continue
+			}
+			sessions, err := q.ListSessionsByMission(ctx, mission.ID)
+			if err != nil {
+				return err
+			}
+			providerKinds := make(map[string]string)
+			primaryPath := ""
+			workspaceLoaded := false
+			for _, sess := range sessions {
+				if !sess.Active || strings.TrimSpace(sess.NativeRef) == "" ||
+					!protocol.ValidNativeSessionRef(sess.NativeRef) {
+					continue
+				}
+				kind, ok := providerKinds[sess.Slot]
+				if !ok {
+					role, roleErr := q.GetRole(ctx, sess.Slot)
+					if roleErr == nil {
+						kind = role.ProviderKind
+					} else if !errors.Is(roleErr, store.ErrNotFound) {
+						return roleErr
+					}
+					providerKinds[sess.Slot] = kind
+				}
+				if !workspaceLoaded {
+					binding, bindingErr := q.GetWorkspaceBinding(ctx, mission.WorkspaceKey)
+					if bindingErr == nil {
+						primaryPath = binding.PrimaryPath
+					} else if !errors.Is(bindingErr, store.ErrNotFound) {
+						return bindingErr
+					}
+					workspaceLoaded = true
+				}
+				out = append(out, ObservedSessionBinding{
+					MissionID: mission.ID, WorkspaceKey: mission.WorkspaceKey,
+					Slot: sess.Slot, SessionID: sess.ID, NativeRef: sess.NativeRef,
+					State: sess.State, ProviderKind: kind, WorkspacePrimaryPath: primaryPath,
+				})
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, protocol.E(protocol.CodeUnavailable, "observed session bindings unavailable")
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].MissionID != out[j].MissionID {
+			return out[i].MissionID < out[j].MissionID
+		}
+		if out[i].Slot != out[j].Slot {
+			return out[i].Slot < out[j].Slot
+		}
+		return out[i].SessionID < out[j].SessionID
+	})
+	return out, nil
+}
+
+// SyncObservedSessionState mirrors a provider-derived running/idle transition
+// onto the currently mounted session. It is a no-op while the Hub is stopped,
+// for archived missions, for stale mounts and for unchanged states.
+func (h *Hub) SyncObservedSessionState(ctx context.Context, missionID, sessionID, slot, newState string) error {
+	if newState != "idle" && newState != "running" {
+		return protocol.E(protocol.CodeInvalidArgument, "observed session state is invalid")
+	}
+	if !protocol.IsSafeRef(missionID, 128) || !protocol.IsSafeRef(sessionID, 128) ||
+		!protocol.ValidSlot(slot) {
+		return protocol.E(protocol.CodeInvalidArgument, "observed session identity is invalid")
+	}
+	changed := false
+	err := h.st.Write(ctx, func(q *store.Queries) error {
+		ctrl, err := q.GetControl(ctx)
+		if err != nil {
+			return protocol.E(protocol.CodeUnavailable, "control state unavailable")
+		}
+		if ctrl.Stopped {
+			return nil
+		}
+		m, err := q.GetMission(ctx, missionID)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if m.State == "archived" {
+			return nil
+		}
+		sess, err := q.GetSession(ctx, sessionID)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if sess.MissionID != missionID || sess.Slot != slot || !sess.Active ||
+			!protocol.ValidNativeSessionRef(sess.NativeRef) {
+			return nil
+		}
+		if sess.State == newState {
+			return nil
+		}
+		sessions, err := q.ListSessionsByMission(ctx, missionID)
+		if err != nil {
+			return err
+		}
+		for _, other := range sessions {
+			if other.Active && other.Slot == slot && other.ID != sess.ID {
+				return nil
+			}
+		}
+		now := h.nowMS()
+		sess.State = newState
+		sess.Rev++
+		sess.UpdatedAt = now
+		if err := q.SaveSession(ctx, sess); err != nil {
+			return err
+		}
+		if err := q.AppendEvent(ctx, &store.Event{
+			MissionID: missionID, Kind: "session.updated", EntityRef: sess.ID, EntityRev: sess.Rev,
+			ProjectionJSON: string(marshalRaw(map[string]any{
+				"session_id": sess.ID, "state": sess.State, "rev": sess.Rev,
+			})), At: now,
+		}); err != nil {
+			return err
+		}
+		changed = true
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if changed {
+		h.notify.Broadcast()
+	}
+	return nil
+}
+
+func observedTurnOpID(missionID, slot, nativeRef, watermark string) string {
+	key := missionID + "|" + slot + "|" + nativeRef + "|" + watermark
+	return "obs:" + protocol.SHA256Hex([]byte(key))[:24]
+}
+
+func observedReplyBody(summary string) string {
+	if strings.HasPrefix(summary, observedReplyHeader) {
+		return summary
+	}
+	return observedReplyHeader + summary
+}
+
+// PublishObservedTurnReport commits one completed external reply into a
+// mission chat using the ordinary report.done message contract. Durable
+// operation rows keyed by the deterministic turn identity make publication
+// idempotent across process restarts. Oversized replies are stored as an
+// immutable markdown artifact and the chat message carries only a bounded
+// preview plus artifact_ids.
+func (h *Hub) PublishObservedTurnReport(ctx context.Context, in ObservedTurnReportInput) (bool, error) {
+	if !protocol.IsSafeRef(in.MissionID, 128) || !protocol.IsSafeRef(in.SessionID, 128) ||
+		!protocol.ValidSlot(in.Slot) || !protocol.ValidNativeSessionRef(in.NativeRef) ||
+		!protocol.IsSafeRef(in.Watermark, 512) {
+		return false, protocol.E(protocol.CodeInvalidArgument, "observed report identity is invalid")
+	}
+	summary := strings.TrimSpace(in.Summary)
+	if summary == "" {
+		return false, protocol.E(protocol.CodeInvalidArgument, "observed report summary is required")
+	}
+	outcome := observedReplyBody(summary)
+	opID := observedTurnOpID(in.MissionID, in.Slot, in.NativeRef, in.Watermark)
+
+	// The 4000-byte threshold applies to the reply body itself. The compact
+	// prefix is added afterward and never turns a short reply into an artifact.
+	artifactEligible := len([]byte(summary)) > maxObservedReplyBytes
+	if artifactEligible && int64(len(outcome)) <= h.opts.MaxArtifactBytes {
+		digest := protocol.SHA256Hex([]byte(outcome))
+		if err := h.writeImmutableArtifact(digest, []byte(outcome)); err != nil {
+			return false, err
+		}
+	}
+
+	var (
+		published bool
+		pushEvent *protocol.EventView
+	)
+	err := h.st.Write(ctx, func(q *store.Queries) error {
+		ctrl, err := q.GetControl(ctx)
+		if err != nil {
+			return protocol.E(protocol.CodeUnavailable, "control state unavailable")
+		}
+		if ctrl.Stopped {
+			return nil
+		}
+		if _, err := q.GetOperationByID(ctx, opID); err == nil {
+			return nil
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+		if _, err := q.GetOperationByMsg(ctx, observedOperationPrincipal, opID); err == nil {
+			return nil
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+		m, err := q.GetMission(ctx, in.MissionID)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if m.State == "archived" {
+			return nil
+		}
+		sess, err := q.GetSession(ctx, in.SessionID)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !sess.Active || sess.MissionID != in.MissionID || sess.Slot != in.Slot ||
+			sess.NativeRef != in.NativeRef {
+			return nil
+		}
+		now := h.nowMS()
+		artifactIDs := make([]string, 0, 1)
+		resolvedArtifactID := ""
+		if artifactEligible && int64(len(outcome)) <= h.opts.MaxArtifactBytes {
+			digest := protocol.SHA256Hex([]byte(outcome))
+			existing, findErr := q.FindArtifactByDigest(ctx, m.ID, digest)
+			switch {
+			case findErr == nil:
+				if existing.Bytes != int64(len(outcome)) {
+					return protocol.E(protocol.CodeArtifactSizeMismatch, "existing artifact size disagrees")
+				}
+				resolvedArtifactID = existing.ID
+			case errors.Is(findErr, store.ErrNotFound):
+				id, idErr := idOrError("art")
+				if idErr != nil {
+					return idErr
+				}
+				if err := q.InsertArtifact(ctx, store.Artifact{
+					ID: id, MissionID: m.ID, Digest: digest, Bytes: int64(len(outcome)),
+					MediaType: "text/markdown", ObjectKey: digest,
+					SourcePath: observedReplyArtifactName, CreatedAt: now,
+				}); err != nil {
+					return err
+				}
+				resolvedArtifactID = id
+			default:
+				return findErr
+			}
+			artifactIDs = append(artifactIDs, resolvedArtifactID)
+		}
+		messageOutcome := outcome
+		switch {
+		case resolvedArtifactID != "":
+			note := observedReplyArtifactNote
+			messageOutcome = truncatedUTF8(outcome, maxObservedReplyBytes-len([]byte(note))) + note
+		case artifactEligible:
+			note := observedReplyOversizeNote
+			messageOutcome = truncatedUTF8(outcome, maxObservedReplyBytes-len([]byte(note))) + note
+		}
+		msgID, err := idOrError("msg")
+		if err != nil {
+			return err
+		}
+		if err := q.InsertMessage(ctx, store.Message{
+			ID: msgID, MissionID: m.ID, SessionID: in.SessionID, AuthorID: in.Slot,
+			Kind: "report.done",
+			BodyJSON: string(marshalRaw(map[string]any{
+				"kind": "done", "outcome": messageOutcome, "artifact_ids": artifactIDs,
+			})),
+			OpID: opID, CreatedAt: now,
+		}); err != nil {
+			return err
+		}
+		evt := &store.Event{
+			MissionID: m.ID, Kind: "message.appended", EntityRef: msgID, EntityRev: 1, OpID: opID,
+			ProjectionJSON: string(marshalRaw(map[string]any{
+				"message_id": msgID, "kind": "report.done",
+			})), At: now,
+		}
+		if err := q.AppendEvent(ctx, evt); err != nil {
+			return err
+		}
+		sess.State = "idle"
+		sess.ActiveTurnID = ""
+		sess.Rev++
+		sess.UpdatedAt = now
+		if err := q.SaveSession(ctx, sess); err != nil {
+			return err
+		}
+		if err := q.AppendEvent(ctx, &store.Event{
+			MissionID: m.ID, Kind: "session.updated", EntityRef: sess.ID, EntityRev: sess.Rev,
+			ProjectionJSON: string(marshalRaw(map[string]any{
+				"session_id": sess.ID, "state": sess.State, "rev": sess.Rev,
+			})), At: now,
+		}); err != nil {
+			return err
+		}
+		if err := q.InsertOperation(ctx, store.Operation{
+			ID: opID, PrincipalID: observedOperationPrincipal, MsgID: opID,
+			RequestHash: protocol.SHA256Hex([]byte(in.MissionID + "|" + in.Slot + "|" + in.NativeRef + "|" + in.Watermark)),
+			Kind:        observedOperationKind, SessionID: in.SessionID, Epoch: ctrl.Epoch,
+			PayloadJSON: string(marshalRaw(map[string]any{
+				"mission_id": in.MissionID, "slot": in.Slot,
+				"native_ref": in.NativeRef, "watermark": in.Watermark,
+			})),
+			ResultJSON: string(marshalRaw(map[string]any{
+				"message_id": msgID, "artifact_ids": artifactIDs, "session_id": sess.ID,
+			})),
+			State: "completed", NativeRef: in.NativeRef, Rev: 1, CreatedAt: now, UpdatedAt: now,
+		}); err != nil {
+			return err
+		}
+		pushEvent = &protocol.EventView{
+			Seq: evt.Seq, MissionID: m.ID, Kind: "report.done",
+			EntityRef: evt.EntityRef, EntityRev: evt.EntityRev, OpID: evt.OpID, At: nowRFC(now),
+		}
+		published = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	if !published {
+		return false, nil
+	}
+	h.notify.Broadcast()
+	if pushEvent != nil {
+		h.firePushEvent(*pushEvent)
+	}
+	return true, nil
+}

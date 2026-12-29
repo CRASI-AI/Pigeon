@@ -237,6 +237,7 @@ type DeviceCommand struct {
 
 const (
 	CommandCreateMission   = "create_mission"
+	CommandRenameMission   = "rename_mission"
 	CommandPost            = "post"
 	CommandDispatch        = "dispatch"
 	CommandDecide          = "decide"
@@ -252,7 +253,7 @@ const (
 )
 
 var CommandActions = []string{
-	CommandCreateMission, CommandPost, CommandDispatch, CommandDecide, CommandRearm,
+	CommandCreateMission, CommandRenameMission, CommandPost, CommandDispatch, CommandDecide, CommandRearm,
 	CommandArchiveMission, CommandDeleteMission,
 	CommandUpsertRole, CommandDeleteRole,
 	CommandUpsertWorkspace, CommandDeleteWorkspace,

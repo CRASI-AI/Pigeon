@@ -365,6 +365,62 @@ final class PigeonReducerTests: XCTestCase {
         XCTAssertEqual(receiptState.missions.first?.rev, 6)
     }
 
+    func testMissionUpdatedEventRenamesInPlaceAndFallsBackToSnapshot() {
+        var state = seededState()
+        let renamed = Fixtures.decode(MissionSnapshot.self, """
+        {"id":"mis_alpha","title":"改名后的群聊","workspace_key":"repo:alpha",
+         "template_ref":"core/0.1","ledger_rev":2,"state":"active","rev":6,
+         "created_at":"2026-12-25T07:00:00Z","updated_at":"2026-12-25T08:20:00Z"}
+        """)
+        let updatedEvent = EventView(
+            seq: 43, missionID: "mis_alpha", kind: "mission.updated", entityRef: "mis_alpha",
+            entityRev: 6, opID: nil, projection: Fixtures.jsonValue(renamed),
+            at: "2026-12-25T08:20:00Z"
+        )
+        let effects = PigeonReducer.apply(
+            events: [updatedEvent], streamID: "stream-alpha", highWater: 43, to: &state
+        )
+        XCTAssertFalse(effects.snapshotRefresh)
+        XCTAssertEqual(state.missions.first?.title, "改名后的群聊")
+        XCTAssertEqual(state.missions.first?.rev, 6)
+        XCTAssertEqual(state.missions.first?.updatedAt, "2026-12-25T08:20:00Z")
+        XCTAssertEqual(state.sessions.count, 1, "rename must not clear sessions")
+        XCTAssertEqual(state.cursor, 43)
+
+        // A late older revision never rolls the title back.
+        let stale = Fixtures.decode(MissionSnapshot.self, """
+        {"id":"mis_alpha","title":"旧群名","workspace_key":"repo:alpha",
+         "template_ref":"core/0.1","ledger_rev":2,"state":"active","rev":5,
+         "created_at":"2026-12-25T07:00:00Z","updated_at":"2026-12-25T07:30:00Z"}
+        """)
+        let staleEvent = EventView(
+            seq: 44, missionID: "mis_alpha", kind: "mission.updated", entityRef: "mis_alpha",
+            entityRev: 5, opID: nil, projection: Fixtures.jsonValue(stale),
+            at: "2026-12-25T08:21:00Z"
+        )
+        _ = PigeonReducer.apply(
+            events: [staleEvent], streamID: "stream-alpha", highWater: 44, to: &state
+        )
+        XCTAssertEqual(state.missions.first?.title, "改名后的群聊")
+        XCTAssertEqual(state.missions.first?.rev, 6)
+
+        // A rename for a mission this client has never seen forces a snapshot.
+        let unknown = Fixtures.decode(MissionSnapshot.self, """
+        {"id":"mis_unknown","title":"未加载的群","workspace_key":"repo:unknown",
+         "template_ref":"core/0.1","ledger_rev":0,"state":"active","rev":2,
+         "created_at":"2026-12-25T08:00:00Z","updated_at":"2026-12-25T08:22:00Z"}
+        """)
+        let unknownEvent = EventView(
+            seq: 45, missionID: "mis_unknown", kind: "mission.updated", entityRef: "mis_unknown",
+            entityRev: 2, opID: nil, projection: Fixtures.jsonValue(unknown),
+            at: "2026-12-25T08:22:00Z"
+        )
+        let unknownEffects = PigeonReducer.apply(
+            events: [unknownEvent], streamID: "stream-alpha", highWater: 45, to: &state
+        )
+        XCTAssertTrue(unknownEffects.snapshotRefresh)
+    }
+
     func testMissionDeletedEventClearsMissionSessionsGatesAndMessages() {
         var state = seededState()
         _ = PigeonReducer.apply(messageList: Fixtures.messageList(), to: &state)

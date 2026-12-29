@@ -202,6 +202,17 @@ public enum PigeonReducer {
                     createdAt: event.at, updatedAt: event.at
                 ))
             }
+        case "mission.updated":
+            if let mission = event.projection?.decoded(MissionSnapshot.self),
+               let index = state.missions.firstIndex(where: { candidate in candidate.id == mission.id }) {
+                if state.missions[index].rev <= mission.rev {
+                    state.missions[index] = mission
+                }
+            } else {
+                // A projection that cannot be matched to a loaded mission means
+                // this client missed its creation; refetch the snapshot.
+                effects.snapshotRefresh = true
+            }
         case "mission.archived":
             if let mission = event.projection?.decoded(MissionSnapshot.self) {
                 apply(archivedMission: mission, to: &state)
@@ -288,6 +299,17 @@ public enum PigeonReducer {
 
     public static func apply(createdMission mission: MissionSnapshot, to state: inout PigeonState) {
         if let index = state.missions.firstIndex(where: { candidate in candidate.id == mission.id }) {
+            state.missions[index] = mission
+        } else {
+            state.missions.append(mission)
+        }
+    }
+
+    /// Apply an authoritative rename receipt. The server already advanced the
+    /// mission revision, so a late receipt must never roll the title back.
+    public static func apply(renamedMission mission: MissionSnapshot, to state: inout PigeonState) {
+        if let index = state.missions.firstIndex(where: { candidate in candidate.id == mission.id }) {
+            if state.missions[index].rev > mission.rev { return }
             state.missions[index] = mission
         } else {
             state.missions.append(mission)

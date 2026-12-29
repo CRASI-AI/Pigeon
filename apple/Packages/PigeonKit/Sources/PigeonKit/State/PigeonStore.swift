@@ -68,6 +68,7 @@ public final class PigeonStore: ObservableObject {
     @Published public private(set) var isCreatingMission = false
     @Published public private(set) var isArchivingMission = false
     @Published public private(set) var isDeletingMission = false
+    @Published public private(set) var isRenamingMission = false
     @Published public private(set) var isStopping = false
     @Published public private(set) var isRearming = false
     @Published public private(set) var isMutatingRole = false
@@ -133,7 +134,7 @@ public final class PigeonStore: ObservableObject {
     public var isStopped: Bool { state.control?.stopped ?? false }
     public var tokenIsPresent: Bool { (http.bearerToken ?? "").isEmpty == false }
     public var canWrite: Bool { connectionState == .online && state.control?.stopped == false }
-    public var isMutatingMission: Bool { isArchivingMission || isDeletingMission }
+    public var isMutatingMission: Bool { isArchivingMission || isDeletingMission || isRenamingMission }
     public var pendingGateTotal: Int { state.gates.values.filter { gate in gate.isPending }.count }
 
     public func messages(for missionID: String) -> [MessageView] {
@@ -771,6 +772,51 @@ public final class PigeonStore: ObservableObject {
             return true
         } catch {
             return handleCommandError(error, missionID: missionID)
+        }
+    }
+
+    /// Rename one active mission using the mission's optimistic revision.
+    /// The receipt is the authoritative MissionSnapshot, so the top bar and
+    /// the mission list update immediately from the same reducer state.
+    @discardableResult
+    public func renameMission(
+        missionID: String, title: String, expectedRev: Int64? = nil
+    ) async -> Bool {
+        lastCommandErrorMessage = nil
+        let trimmedMissionID = missionID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedMissionID.isEmpty, !trimmedTitle.isEmpty else {
+            lastCommandErrorMessage = "群聊名称不能为空"
+            return false
+        }
+        do { try requireWritable() } catch { lastCommandErrorMessage = Self.message(for: error); return false }
+        guard let mission = state.missions.first(where: { candidate in candidate.id == trimmedMissionID }) else {
+            lastCommandErrorMessage = "群不存在或快照尚未加载"
+            return false
+        }
+        guard mission.state != "archived" else {
+            lastCommandErrorMessage = "已归档的群不能重命名"
+            return false
+        }
+        guard !isRenamingMission, !isArchivingMission, !isDeletingMission else { return false }
+        isRenamingMission = true
+        defer { isRenamingMission = false }
+        let command = DeviceCommand(
+            msgID: newMessageID("cmd"), action: CommandAction.renameMission,
+            expectedRev: expectedRev ?? mission.rev, missionID: trimmedMissionID,
+            title: trimmedTitle
+        )
+        do {
+            let response = try await http.command(command)
+            guard let renamed = response.result?.decoded(MissionSnapshot.self) else {
+                lastCommandErrorMessage = "rename_mission 回执无法解析"
+                return false
+            }
+            PigeonReducer.apply(renamedMission: renamed, to: &state)
+            lastSyncedAt = Date()
+            return true
+        } catch {
+            return handleCommandError(error, missionID: trimmedMissionID)
         }
     }
 

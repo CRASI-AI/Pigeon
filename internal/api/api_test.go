@@ -2410,3 +2410,162 @@ func TestHandoffDispatchProposalFlowsThroughSnapshotMessagesAndApproval(t *testi
 		t.Fatal("approved handoff did not append command.dispatch over HTTP")
 	}
 }
+
+func TestRenameMissionCommandHTTPContract(t *testing.T) {
+	e := newAPIEnv(t)
+	ctx := context.Background()
+	initial := e.snapshot(e.macToken)
+	var missionRev int64
+	for _, mission := range initial.Missions {
+		if mission.ID == e.mission.ID {
+			missionRev = mission.Rev
+		}
+	}
+	if missionRev == 0 {
+		t.Fatalf("initial snapshot missions = %+v", initial.Missions)
+	}
+	payload := map[string]any{
+		"v": protocol.Version, "msg_id": "api_rename_1",
+		"action": protocol.CommandRenameMission, "mission_id": e.mission.ID,
+		"expected_rev": missionRev, "title": "  重命名后的群聊  ",
+	}
+	status, body := e.do("POST", "/v0/commands", e.macToken, payload)
+	if status != http.StatusOK {
+		t.Fatalf("rename_mission status=%d body=%s", status, body)
+	}
+	var resp protocol.CommandResponse
+	if err := json.Unmarshal(body, &resp); err != nil || resp.Status != protocol.StatusOK ||
+		resp.Replay || resp.EventSeq == 0 {
+		t.Fatalf("rename_mission response = %s err=%v", body, err)
+	}
+	var renamed core.MissionView
+	if err := json.Unmarshal(resp.Result, &renamed); err != nil {
+		t.Fatalf("decode rename result: %v result=%s", err, resp.Result)
+	}
+	if renamed.Title != "重命名后的群聊" || renamed.Rev != missionRev+1 || renamed.State != "active" {
+		t.Fatalf("renamed mission = %+v", renamed)
+	}
+
+	events, err := e.hub.EventsAfter(ctx, resp.EventSeq-1, 20)
+	if err != nil {
+		t.Fatalf("events after rename: %v", err)
+	}
+	foundEvent := false
+	for _, ev := range events.Events {
+		if ev.Seq != resp.EventSeq {
+			continue
+		}
+		if ev.Kind != "mission.updated" || ev.MissionID != e.mission.ID ||
+			ev.EntityRef != e.mission.ID || ev.EntityRev != renamed.Rev {
+			t.Fatalf("mission.updated event = %+v", ev)
+		}
+		var projection protocol.MissionSnapshot
+		if err := json.Unmarshal(ev.Projection, &projection); err != nil {
+			t.Fatalf("decode mission.updated projection: %v", err)
+		}
+		if projection.ID != e.mission.ID || projection.Title != renamed.Title ||
+			projection.Rev != renamed.Rev || projection.UpdatedAt != renamed.UpdatedAt {
+			t.Fatalf("mission.updated projection = %+v", projection)
+		}
+		foundEvent = true
+	}
+	if !foundEvent {
+		t.Fatalf("rename receipt seq %d missing from event stream %+v", resp.EventSeq, events.Events)
+	}
+	after := e.snapshot(e.macToken)
+	for _, mission := range after.Missions {
+		if mission.ID == e.mission.ID && (mission.Title != renamed.Title || mission.Rev != renamed.Rev) {
+			t.Fatalf("snapshot mission after rename = %+v", mission)
+		}
+	}
+
+	// Replaying the exact command returns the stored receipt and appends no event.
+	status, body = e.do("POST", "/v0/commands", e.macToken, payload)
+	if status != http.StatusOK {
+		t.Fatalf("rename replay status=%d body=%s", status, body)
+	}
+	var replay protocol.CommandResponse
+	if err := json.Unmarshal(body, &replay); err != nil || !replay.Replay ||
+		replay.EventSeq != resp.EventSeq || replay.Status != protocol.StatusOK {
+		t.Fatalf("rename replay = %s err=%v", body, err)
+	}
+	updatedCount := 0
+	if err := e.st.Read(ctx, func(q *store.Queries) error {
+		rows, err := q.ListEvents(ctx, 0, 10000)
+		if err != nil {
+			return err
+		}
+		for _, ev := range rows {
+			if ev.Kind == "mission.updated" && ev.EntityRef == e.mission.ID {
+				updatedCount++
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("count mission.updated events: %v", err)
+	}
+	if updatedCount != 1 {
+		t.Fatalf("mission.updated events after replay = %d", updatedCount)
+	}
+
+	// Blank titles and stale revisions return stable protocol errors.
+	blank := map[string]any{
+		"v": protocol.Version, "msg_id": "api_rename_blank",
+		"action": protocol.CommandRenameMission, "mission_id": e.mission.ID,
+		"expected_rev": renamed.Rev, "title": "   ",
+	}
+	status, body = e.do("POST", "/v0/commands", e.macToken, blank)
+	if status != http.StatusBadRequest {
+		t.Fatalf("blank rename status=%d body=%s", status, body)
+	}
+	var rejected protocol.CommandResponse
+	if err := json.Unmarshal(body, &rejected); err != nil || rejected.Error == nil ||
+		rejected.Error.Code != protocol.CodeInvalidArgument {
+		t.Fatalf("blank rename response = %s err=%v", body, err)
+	}
+	stale := map[string]any{
+		"v": protocol.Version, "msg_id": "api_rename_stale",
+		"action": protocol.CommandRenameMission, "mission_id": e.mission.ID,
+		"expected_rev": missionRev, "title": "过期改名",
+	}
+	status, body = e.do("POST", "/v0/commands", e.macToken, stale)
+	if status != http.StatusConflict {
+		t.Fatalf("stale rename status=%d body=%s", status, body)
+	}
+	if err := json.Unmarshal(body, &rejected); err != nil || rejected.Error == nil ||
+		rejected.Error.Code != protocol.CodeStaleRev {
+		t.Fatalf("stale rename response = %s err=%v", body, err)
+	}
+
+	// Archiving closes the mutation path with a business denial.
+	archive := map[string]any{
+		"v": protocol.Version, "msg_id": "api_rename_archive",
+		"action": protocol.CommandArchiveMission, "mission_id": e.mission.ID,
+		"expected_rev": renamed.Rev,
+	}
+	status, body = e.do("POST", "/v0/commands", e.macToken, archive)
+	if status != http.StatusOK {
+		t.Fatalf("archive for rename status=%d body=%s", status, body)
+	}
+	var archivedResp protocol.CommandResponse
+	if err := json.Unmarshal(body, &archivedResp); err != nil {
+		t.Fatalf("decode archive: %v", err)
+	}
+	var archived core.MissionView
+	if err := json.Unmarshal(archivedResp.Result, &archived); err != nil {
+		t.Fatalf("decode archive result: %v", err)
+	}
+	archivedRename := map[string]any{
+		"v": protocol.Version, "msg_id": "api_rename_archived",
+		"action": protocol.CommandRenameMission, "mission_id": e.mission.ID,
+		"expected_rev": archived.Rev, "title": "归档后改名",
+	}
+	status, body = e.do("POST", "/v0/commands", e.macToken, archivedRename)
+	if status != http.StatusBadRequest {
+		t.Fatalf("archived rename status=%d body=%s", status, body)
+	}
+	if err := json.Unmarshal(body, &rejected); err != nil || rejected.Error == nil ||
+		rejected.Error.Code != protocol.CodeDenied {
+		t.Fatalf("archived rename response = %s err=%v", body, err)
+	}
+}

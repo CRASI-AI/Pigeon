@@ -507,6 +507,68 @@ final class WorkspaceDispatchTests: XCTestCase {
         store.unpairLocal()
     }
 
+    func testRenameMissionSendsCommandAndUpdatesMissionReceipt() async throws {
+        let http = FakeHTTPTransport()
+        http.snapshotHandler = { Fixtures.snapshot() }
+        http.messagesHandler = { _, _ in Fixtures.emptyMessageList() }
+        http.eventsHandler = { after, _ in Fixtures.emptyEvents(after: after) }
+        http.quotasHandler = { Fixtures.emptyQuotaList() }
+        let renamed = Fixtures.decode(MissionSnapshot.self, """
+        {"id":"mis_alpha","title":"新的群聊名称","workspace_key":"repo:alpha",
+         "template_ref":"core/0.1","ledger_rev":2,"state":"active","rev":6,
+         "created_at":"2026-12-25T07:00:00Z","updated_at":"2026-12-25T08:20:00Z"}
+        """)
+        var renameCommand: DeviceCommand?
+        http.commandHandler = { command in
+            guard command.action == CommandAction.renameMission else {
+                throw PigeonClientError.commandFailed(
+                    code: "UNEXPECTED", message: command.action, retryable: false
+                )
+            }
+            renameCommand = command
+            return CommandResponse(
+                v: "0.1", msgID: command.msgID, status: "ok",
+                result: Fixtures.jsonValue(renamed), error: nil, eventSeq: 120, replay: false
+            )
+        }
+        let ws = FakeWSStreaming()
+        let (stream, continuation) = AsyncThrowingStream<PigeonWSFrame, Error>.makeStream()
+        continuation.yield(helloFrame())
+        ws.queued = [stream]
+        let store = PigeonStore(
+            http: http, ws: ws, tokenStore: InMemoryTokenStore(initial: "token-rename"),
+            profileStore: InMemoryProfileStore(baseURL: baseURL, device: device())
+        )
+        await store.restore()
+        let online = await waitFor { store.connectionState == .online }
+        XCTAssertTrue(online)
+
+        let ok = await store.renameMission(
+            missionID: "mis_alpha", title: "  新的群聊名称  ", expectedRev: 5
+        )
+        XCTAssertTrue(ok, store.lastCommandErrorMessage ?? "")
+        let command = try XCTUnwrap(renameCommand)
+        XCTAssertEqual(command.action, CommandAction.renameMission)
+        XCTAssertEqual(command.expectedRev, 5)
+        XCTAssertEqual(command.missionID, "mis_alpha")
+        XCTAssertEqual(command.title, "新的群聊名称")
+        XCTAssertEqual(store.missions.first?.title, "新的群聊名称")
+        XCTAssertEqual(store.missions.first?.rev, 6)
+        XCTAssertEqual(store.missions.first?.updatedAt, "2026-12-25T08:20:00Z")
+        XCTAssertEqual(CommandAction.renameMission, "rename_mission")
+
+        // Blank names are rejected locally before any command is sent.
+        let before = http.commandCalls.count
+        let blankOK = await store.renameMission(
+            missionID: "mis_alpha", title: "   ", expectedRev: 6
+        )
+        XCTAssertFalse(blankOK)
+        XCTAssertEqual(http.commandCalls.count, before)
+
+        continuation.finish()
+        store.unpairLocal()
+    }
+
     func testUnbindSessionClearsRoleProjectionAndRefreshesTelemetry() async throws {
         let http = FakeHTTPTransport()
         http.snapshotHandler = { Fixtures.snapshot() }

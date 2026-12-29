@@ -61,6 +61,7 @@ type runHandle struct {
 	mu         sync.Mutex
 	failCode   string
 	failDetail string
+	nativeRef  string
 }
 
 func (h *runHandle) setFailure(code, detail string) {
@@ -78,6 +79,18 @@ func (h *runHandle) failure() (string, string) {
 	return h.failCode, h.failDetail
 }
 
+func (h *runHandle) setNativeRef(nativeRef string) {
+	h.mu.Lock()
+	h.nativeRef = nativeRef
+	h.mu.Unlock()
+}
+
+func (h *runHandle) nativeRefValue() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.nativeRef
+}
+
 // Manager owns the runner registry and all active background executions.
 type Manager struct {
 	hub     Hub
@@ -87,6 +100,8 @@ type Manager struct {
 	mu      sync.Mutex
 	runners map[string]Runner
 	runs    map[string]*runHandle
+
+	dispatchFinishedHook func(missionID, slot, nativeRef string)
 }
 
 func NewManager(hub Hub, opts ManagerOptions) *Manager {
@@ -166,6 +181,44 @@ func (m *Manager) activeKey(job protocol.DispatchJob) string {
 	return job.MissionID + "/" + job.RunID + "/" + job.Slot
 }
 
+// SetDispatchFinishedHook installs an optional completion callback. It runs
+// synchronously after the execution's final report has committed but before
+// the run disappears from HasActiveDispatch, so a read-only observer can
+// advance its watermark without racing the completion window. Passing nil
+// removes the hook.
+func (m *Manager) SetDispatchFinishedHook(fn func(missionID, slot, nativeRef string)) {
+	m.mu.Lock()
+	m.dispatchFinishedHook = fn
+	m.mu.Unlock()
+}
+
+// HasActiveDispatch reports whether Pigeon currently owns a background
+// execution for this mission seat. It is safe for concurrent use.
+func (m *Manager) HasActiveDispatch(missionID, slot string) bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, handle := range m.runs {
+		if handle.job.MissionID == missionID && handle.job.Slot == slot {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) fireDispatchFinished(missionID, slot, nativeRef string) {
+	m.mu.Lock()
+	fn := m.dispatchFinishedHook
+	m.mu.Unlock()
+	if fn == nil {
+		return
+	}
+	defer func() { _ = recover() }()
+	fn(missionID, slot, nativeRef)
+}
+
 // HandleDispatch starts one background execution. It is safe to install as
 // the Hub's dispatch hook; it returns immediately.
 func (m *Manager) HandleDispatch(job protocol.DispatchJob) {
@@ -186,6 +239,11 @@ func (m *Manager) HandleDispatch(job protocol.DispatchJob) {
 	go func() {
 		defer close(handle.done)
 		defer func() {
+			nativeRef := handle.nativeRefValue()
+			if nativeRef == "" {
+				nativeRef = job.NativeSessionID
+			}
+			m.fireDispatchFinished(job.MissionID, job.Slot, nativeRef)
 			m.mu.Lock()
 			if m.runs[key] == handle {
 				delete(m.runs, key)
@@ -485,6 +543,7 @@ func (s *runSink) persistSessionRef(nativeID string) {
 	}
 	s.nativeRef = nativeID
 	s.mu.Unlock()
+	s.handle.setNativeRef(nativeID)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = s.hub.SetExecutionSessionNativeRef(ctx, s.session.SessionID, nativeID)

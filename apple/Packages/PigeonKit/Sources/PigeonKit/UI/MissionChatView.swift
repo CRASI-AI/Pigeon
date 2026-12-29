@@ -16,6 +16,8 @@ struct MissionChatView: View {
     @State private var confirmingKill = false
     @State private var confirmingArchive = false
     @State private var confirmingDelete = false
+    @State private var showingRenameMission = false
+    @State private var renameMissionTitle = ""
     @State private var showingBindSession = false
     @State private var showingWorkspaceBinding = false
     @State private var telemetryPopoverTarget: MissionSessionTelemetryTarget?
@@ -135,6 +137,22 @@ struct MissionChatView: View {
                     }
                 } message: {
                     Text("将永久删除 Pigeon 中的群聊记录及独占产物副本，无法恢复。不会触碰代码仓库或原始 AI 会话文件。")
+                }
+                .alert("重命名群聊", isPresented: $showingRenameMission) {
+                    TextField("群聊名称", text: $renameMissionTitle)
+                    Button("取消", role: .cancel) {}
+                    Button("保存") {
+                        let title = renameMissionTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !title.isEmpty else { return }
+                        Task {
+                            await store.renameMission(
+                                missionID: missionID, title: title, expectedRev: mission.rev
+                            )
+                        }
+                    }
+                    .disabled(renameMissionTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                } message: {
+                    Text("新名称会立即显示在群顶栏和群聊列表中。")
                 }
                 .sheet(isPresented: $showingBindSession) {
                     BindSessionSheet(
@@ -262,6 +280,15 @@ struct MissionChatView: View {
             } label: {
                 Label("刷新会话健康度", systemImage: "arrow.clockwise")
             }
+
+            Button {
+                dismissKeyboard()
+                renameMissionTitle = mission.title
+                showingRenameMission = true
+            } label: {
+                Label("重命名群聊…", systemImage: "pencil")
+            }
+            .disabled(mission.state == "archived" || !store.canWrite || store.isMutatingMission)
 
             Divider()
 
