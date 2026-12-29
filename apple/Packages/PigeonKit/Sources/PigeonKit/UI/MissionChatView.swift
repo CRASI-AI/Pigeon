@@ -7,6 +7,13 @@ private struct MissionSessionTelemetryTarget: Identifiable, Equatable {
     let id: String
 }
 
+private struct MissionSessionHistoryTarget: Identifiable, Equatable {
+    let id: String
+    let slot: String
+    let provider: String
+    let nativeRef: String
+}
+
 struct MissionChatView: View {
     @ObservedObject var store: PigeonStore
     let missionID: String
@@ -21,6 +28,7 @@ struct MissionChatView: View {
     @State private var showingBindSession = false
     @State private var showingWorkspaceBinding = false
     @State private var telemetryPopoverTarget: MissionSessionTelemetryTarget?
+    @State private var historyTarget: MissionSessionHistoryTarget?
     @State private var sessionFeedback: String?
     @State private var selectedTarget: ComposerTarget = .noteOnly
     @State private var composerSessionPreference: ComposerSessionPreference = .resumeBound
@@ -174,12 +182,30 @@ struct MissionChatView: View {
                         )
                     }
                 }
+                .sheet(item: $historyTarget) { target in
+                    SessionHistorySheet(
+                        store: store,
+                        missionID: missionID,
+                        slot: target.slot,
+                        forwardRoles: HandoffQuickForward.eligibleRoles(store.roles),
+                        canForward: store.canWrite && !isArchived,
+                        initialProvider: target.provider,
+                        initialNativeRef: target.nativeRef,
+                        onForward: { role, text in
+                            historyTarget = nil
+                            forwardMessage(text, to: role)
+                        }
+                    )
+                }
                 #if os(iOS)
                 .sheet(item: $telemetryPopoverTarget) { target in
                     NavigationStack {
                         ScrollView {
                             MissionSessionContextPopover(
-                                store: store, missionID: missionID, sessionID: target.id
+                                store: store, missionID: missionID, sessionID: target.id,
+                                onOpenHistory: {
+                                    presentSessionHistory(sessionID: target.id)
+                                }
                             )
                         }
                         .navigationTitle("当前会话上下文健康度")
@@ -233,6 +259,9 @@ struct MissionChatView: View {
         .onChange(of: telemetryPopoverTarget) { _, target in
             if target != nil { dismissKeyboard() }
         }
+        .onChange(of: historyTarget) { _, target in
+            if target != nil { dismissKeyboard() }
+        }
         .onAppear {
             if store.state.control != nil && !missionExists { dismissIfDeleted() }
             synchronizeComposerContext()
@@ -254,6 +283,33 @@ struct MissionChatView: View {
             #selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil
         )
         #endif
+    }
+
+    /// Close the health popover/sheet first, then present the read-only history
+    /// sheet. The short delay gives SwiftUI a clean transition on iOS, where
+    /// two sheets cannot dismiss and present in the same run loop turn.
+    private func presentSessionHistory(sessionID: String) {
+        dismissKeyboard()
+        guard let session = store.state.sessions.first(where: { candidate in
+            candidate.id == sessionID
+        }) else { return }
+        let telemetry = store.missionTelemetry(missionID: missionID, slot: session.slot)
+        let roleProvider = store.roles.first(where: { role in
+            role.slot == session.slot
+        })?.providerKind ?? ""
+        let provider = roleProvider.isEmpty ? (telemetry?.provider ?? "") : roleProvider
+        let nativeRef = (session.nativeRef ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let target = MissionSessionHistoryTarget(
+            id: "\(missionID)|\(sessionID)|\(nativeRef)",
+            slot: session.slot,
+            provider: provider,
+            nativeRef: nativeRef
+        )
+        telemetryPopoverTarget = nil
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            historyTarget = target
+        }
     }
 
     private var archivedBanner: some View {
@@ -462,7 +518,10 @@ struct MissionChatView: View {
             arrowEdge: .bottom
         ) {
             MissionSessionContextPopover(
-                store: store, missionID: missionID, sessionID: session.id
+                store: store, missionID: missionID, sessionID: session.id,
+                onOpenHistory: {
+                    presentSessionHistory(sessionID: session.id)
+                }
             )
         }
         #endif
@@ -1499,6 +1558,7 @@ private struct MissionSessionContextPopover: View {
     @ObservedObject var store: PigeonStore
     let missionID: String
     let sessionID: String
+    let onOpenHistory: () -> Void
 
     private var session: SessionSnapshot? {
         store.state.sessions.first { candidate in candidate.id == sessionID }
@@ -1534,6 +1594,12 @@ private struct MissionSessionContextPopover: View {
         return String(raw.prefix(12))
     }
 
+    private var mountedNativeRef: String? {
+        let raw = (session?.nativeRef ?? telemetry?.nativeRef ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw.isEmpty ? nil : raw
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             #if os(macOS)
@@ -1559,6 +1625,23 @@ private struct MissionSessionContextPopover: View {
                 .font(.caption.monospaced())
                 .foregroundStyle(.secondary)
                 .textSelection(.enabled)
+
+            if mountedNativeRef != nil {
+                Button {
+                    onOpenHistory()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "clock.arrow.circlepath")
+                        Text("查看多轮记录")
+                    }
+                    .font(.callout.weight(.semibold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 7)
+                }
+                .buttonStyle(.borderedProminent)
+                .accessibilityLabel("查看多轮记录")
+                .help("只读查看该角色已绑定原生会话的多轮历史")
+            }
 
             if let telemetry, telemetry.isUsable {
                 usableContent(telemetry)

@@ -61,6 +61,62 @@ enum MarkdownCodeForwarding {
     ) -> Bool {
         hasHandler && hasRoles && normalizedBody(code) != nil
     }
+
+    static func isRenderableMarkdown(
+        language: String?,
+        code: String,
+        markdownDepth: Int
+    ) -> Bool {
+        guard markdownDepth < maxMarkdownNestingDepth else { return false }
+        let normalizedLanguage = (language ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard normalizedLanguage == "markdown" || normalizedLanguage == "md" else {
+            return false
+        }
+        return normalizedBody(code) != nil
+    }
+}
+
+let maxMarkdownNestingDepth = 2
+
+/// Pure presentation state for one fenced code block. Copy and forward always
+/// use the complete original source regardless of the preview/raw toggle.
+struct MarkdownCodeBlockState: Equatable, Sendable {
+    let language: String?
+    let code: String
+    let markdownDepth: Int
+    var showingRawSource: Bool = false
+
+    init(
+        language: String?,
+        code: String,
+        markdownDepth: Int = 0,
+        showingRawSource: Bool = false
+    ) {
+        self.language = language
+        self.code = code
+        self.markdownDepth = markdownDepth
+        self.showingRawSource = showingRawSource
+    }
+
+    var isRenderableMarkdown: Bool {
+        MarkdownCodeForwarding.isRenderableMarkdown(
+            language: language,
+            code: code,
+            markdownDepth: markdownDepth
+        )
+    }
+
+    var showsRichPreview: Bool {
+        isRenderableMarkdown && !showingRawSource
+    }
+
+    var copyText: String { code }
+
+    var forwardText: String? {
+        MarkdownCodeForwarding.normalizedBody(code) == nil ? nil : code
+    }
 }
 
 extension MarkdownBlock {
@@ -696,19 +752,22 @@ public struct MarkdownMessageView: View {
     private let forwardRoles: [RoleProfile]
     private let canForward: Bool
     private let onForwardCode: ((RoleProfile, String) -> Void)?
+    private let markdownDepth: Int
 
     public init(
         _ markdown: String,
         roleDisplayName: @escaping (String) -> String = { slot in slot },
         forwardRoles: [RoleProfile] = [],
         canForward: Bool = false,
-        onForwardCode: ((RoleProfile, String) -> Void)? = nil
+        onForwardCode: ((RoleProfile, String) -> Void)? = nil,
+        markdownDepth: Int = 0
     ) {
         self.document = MarkdownDocument.parse(markdown)
         self.roleDisplayName = roleDisplayName
         self.forwardRoles = forwardRoles
         self.canForward = canForward
         self.onForwardCode = onForwardCode
+        self.markdownDepth = markdownDepth
     }
 
     public var body: some View {
@@ -719,7 +778,8 @@ public struct MarkdownMessageView: View {
                     roleDisplayName: roleDisplayName,
                     forwardRoles: forwardRoles,
                     canForward: canForward,
-                    onForwardCode: onForwardCode
+                    onForwardCode: onForwardCode,
+                    markdownDepth: markdownDepth
                 )
             }
         }
@@ -745,6 +805,7 @@ private struct MarkdownBlockView: View {
     let forwardRoles: [RoleProfile]
     let canForward: Bool
     let onForwardCode: ((RoleProfile, String) -> Void)?
+    var markdownDepth: Int = 0
 
     @ViewBuilder
     var body: some View {
@@ -762,7 +823,8 @@ private struct MarkdownBlockView: View {
                 roleDisplayName: roleDisplayName,
                 forwardRoles: forwardRoles,
                 canForward: canForward,
-                onForwardCode: onForwardCode
+                onForwardCode: onForwardCode,
+                markdownDepth: markdownDepth
             )
         case .dispatchProposal(let proposal, let raw):
             MarkdownDispatchProposalView(
@@ -778,7 +840,8 @@ private struct MarkdownBlockView: View {
                 roleDisplayName: roleDisplayName,
                 forwardRoles: forwardRoles,
                 canForward: canForward,
-                onForwardCode: onForwardCode
+                onForwardCode: onForwardCode,
+                markdownDepth: markdownDepth
             )
         case .list(let items):
             MarkdownListBlockView(
@@ -787,7 +850,8 @@ private struct MarkdownBlockView: View {
                 roleDisplayName: roleDisplayName,
                 forwardRoles: forwardRoles,
                 canForward: canForward,
-                onForwardCode: onForwardCode
+                onForwardCode: onForwardCode,
+                markdownDepth: markdownDepth
             )
         case .divider:
             Rectangle()
@@ -815,11 +879,27 @@ private struct MarkdownCodeBlockView: View {
     let forwardRoles: [RoleProfile]
     let canForward: Bool
     let onForwardCode: ((RoleProfile, String) -> Void)?
+    var markdownDepth: Int = 0
+
+    @State private var showingRawSource = false
 
     private var displayLanguage: String {
         guard let language else { return "代码" }
         let trimmed = language.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? "代码" : trimmed
+    }
+
+    private var blockState: MarkdownCodeBlockState {
+        MarkdownCodeBlockState(
+            language: language,
+            code: code,
+            markdownDepth: markdownDepth,
+            showingRawSource: showingRawSource
+        )
+    }
+
+    private var isRenderableMarkdown: Bool {
+        blockState.isRenderableMarkdown
     }
 
     private var showsForward: Bool {
@@ -833,7 +913,11 @@ private struct MarkdownCodeBlockView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
-                Image(systemName: "chevron.left.forwardslash.chevron.right")
+                Image(
+                    systemName: isRenderableMarkdown
+                        ? "doc.richtext"
+                        : "chevron.left.forwardslash.chevron.right"
+                )
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.secondary)
                 Text(displayLanguage)
@@ -841,14 +925,43 @@ private struct MarkdownCodeBlockView: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .truncationMode(.tail)
-                Spacer(minLength: 8)
-                PigeonCopyButton(
-                    text: code,
-                    title: showsForward ? "复制" : "复制代码",
-                    copiedTitle: "已复制"
-                )
-                if showsForward {
-                    forwardMenu
+                Spacer(minLength: 4)
+                HStack(spacing: 5) {
+                    if isRenderableMarkdown {
+                        Button {
+                            showingRawSource.toggle()
+                        } label: {
+                            HStack(spacing: 3) {
+                                Text(showingRawSource ? "预览" : "原文")
+                            }
+                            .font(.caption2.weight(.semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 4)
+                            .background(Color.secondary.opacity(0.10), in: Capsule())
+                            .overlay(
+                                Capsule().stroke(
+                                    Color.secondary.opacity(0.18), lineWidth: 1
+                                )
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .accessibilityLabel(
+                            showingRawSource ? "切换到富文本预览" : "切换到原文"
+                        )
+                        .help(showingRawSource ? "切回富文本预览" : "查看 Markdown 原文")
+                    }
+                    PigeonCopyButton(
+                        text: blockState.copyText,
+                        title: "复制",
+                        copiedTitle: "已复制"
+                    )
+                    if showsForward {
+                        forwardMenu
+                    }
                 }
             }
             .padding(.horizontal, 10)
@@ -856,12 +969,32 @@ private struct MarkdownCodeBlockView: View {
 
             Divider().opacity(0.35)
 
-            ScrollView(.horizontal, showsIndicators: true) {
-                Text(code.isEmpty ? " " : code)
-                    .font(.system(.callout, design: .monospaced))
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: true, vertical: true)
-                    .padding(10)
+            if blockState.showsRichPreview {
+                MarkdownMessageView(
+                    code,
+                    roleDisplayName: roleDisplayName,
+                    forwardRoles: forwardRoles,
+                    canForward: canForward,
+                    onForwardCode: onForwardCode,
+                    markdownDepth: markdownDepth + 1
+                )
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    Color.primary.opacity(0.03),
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                )
+                .padding(8)
+                .accessibilityIdentifier("markdown-code-rich-preview")
+            } else {
+                ScrollView(.horizontal, showsIndicators: true) {
+                    Text(code.isEmpty ? " " : code)
+                        .font(.system(.callout, design: .monospaced))
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: true, vertical: true)
+                        .padding(10)
+                }
+                .accessibilityIdentifier("markdown-code-raw-source")
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -879,8 +1012,7 @@ private struct MarkdownCodeBlockView: View {
         Menu {
             ForEach(forwardRoles) { role in
                 Button {
-                    guard let body = MarkdownCodeForwarding.normalizedBody(code)
-                    else { return }
+                    guard let body = blockState.forwardText else { return }
                     onForwardCode?(role, body)
                 } label: {
                     Label(
@@ -994,6 +1126,7 @@ private struct MarkdownQuoteView: View {
     let forwardRoles: [RoleProfile]
     let canForward: Bool
     let onForwardCode: ((RoleProfile, String) -> Void)?
+    var markdownDepth: Int = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -1003,7 +1136,8 @@ private struct MarkdownQuoteView: View {
                     roleDisplayName: roleDisplayName,
                     forwardRoles: forwardRoles,
                     canForward: canForward,
-                    onForwardCode: onForwardCode
+                    onForwardCode: onForwardCode,
+                    markdownDepth: markdownDepth
                 )
             }
         }
@@ -1031,6 +1165,7 @@ private struct MarkdownListBlockView: View {
     let forwardRoles: [RoleProfile]
     let canForward: Bool
     let onForwardCode: ((RoleProfile, String) -> Void)?
+    var markdownDepth: Int = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -1041,7 +1176,8 @@ private struct MarkdownListBlockView: View {
                     roleDisplayName: roleDisplayName,
                     forwardRoles: forwardRoles,
                     canForward: canForward,
-                    onForwardCode: onForwardCode
+                    onForwardCode: onForwardCode,
+                    markdownDepth: markdownDepth
                 )
             }
         }
@@ -1056,6 +1192,7 @@ private struct MarkdownListItemView: View {
     let forwardRoles: [RoleProfile]
     let canForward: Bool
     let onForwardCode: ((RoleProfile, String) -> Void)?
+    var markdownDepth: Int = 0
 
     private var markerText: String {
         if item.ordered { return "\(item.ordinal ?? 1)." }
@@ -1084,7 +1221,8 @@ private struct MarkdownListItemView: View {
                             roleDisplayName: roleDisplayName,
                             forwardRoles: forwardRoles,
                             canForward: canForward,
-                            onForwardCode: onForwardCode
+                            onForwardCode: onForwardCode,
+                            markdownDepth: markdownDepth
                         )
                     }
                 }
@@ -1097,7 +1235,8 @@ private struct MarkdownListItemView: View {
                     roleDisplayName: roleDisplayName,
                     forwardRoles: forwardRoles,
                     canForward: canForward,
-                    onForwardCode: onForwardCode
+                    onForwardCode: onForwardCode,
+                    markdownDepth: markdownDepth
                 )
                 .padding(.leading, 18)
             }

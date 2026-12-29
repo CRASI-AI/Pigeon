@@ -374,4 +374,95 @@ final class MarkdownMessageTests: XCTestCase {
             )
         )
     }
+
+    func testMarkdownAndMdLanguagesAreRecognizedCaseInsensitively() {
+        XCTAssertEqual(maxMarkdownNestingDepth, 2)
+        XCTAssertTrue(
+            MarkdownCodeForwarding.isRenderableMarkdown(
+                language: "markdown", code: "# 标题", markdownDepth: 0
+            )
+        )
+        XCTAssertTrue(
+            MarkdownCodeForwarding.isRenderableMarkdown(
+                language: "  MD\n", code: "- 条目", markdownDepth: 1
+            )
+        )
+        XCTAssertTrue(
+            MarkdownCodeForwarding.isRenderableMarkdown(
+                language: "MarkDown ", code: "**粗体**", markdownDepth: 1
+            )
+        )
+        XCTAssertFalse(
+            MarkdownCodeForwarding.isRenderableMarkdown(
+                language: "swift", code: "let value = 1", markdownDepth: 0
+            )
+        )
+        XCTAssertFalse(
+            MarkdownCodeForwarding.isRenderableMarkdown(
+                language: "markdown", code: "  \n\t", markdownDepth: 0
+            )
+        )
+        XCTAssertFalse(
+            MarkdownCodeForwarding.isRenderableMarkdown(
+                language: nil, code: "# 标题", markdownDepth: 0
+            )
+        )
+    }
+
+    func testMarkdownNestingStopsAtMaximumDepth() {
+        let source = "# 外层\n\n```markdown\n# 内层\n```"
+        let outer = MarkdownCodeBlockState(
+            language: "markdown", code: source, markdownDepth: 0
+        )
+        let inner = MarkdownCodeBlockState(
+            language: "markdown", code: source, markdownDepth: 1
+        )
+        let stopped = MarkdownCodeBlockState(
+            language: "markdown", code: source, markdownDepth: maxMarkdownNestingDepth
+        )
+        XCTAssertTrue(outer.showsRichPreview)
+        XCTAssertTrue(inner.showsRichPreview)
+        XCTAssertFalse(stopped.isRenderableMarkdown)
+        XCTAssertFalse(stopped.showsRichPreview)
+        XCTAssertEqual(
+            stopped.forwardText,
+            source,
+            "giving up rich rendering must never drop code forward fidelity"
+        )
+    }
+
+    func testPreviewAndRawStateKeepOriginalCodeForCopyAndForward() {
+        let source = """
+        # 标题
+
+        ```swift
+        let value = 1 // **不丢符号**
+        ```
+
+        - [链接](https://example.com)
+        """
+        let preview = MarkdownCodeBlockState(
+            language: "markdown",
+            code: source,
+            markdownDepth: 0
+        )
+        XCTAssertFalse(preview.showingRawSource, "rich preview must be the default")
+        XCTAssertTrue(preview.showsRichPreview)
+        XCTAssertEqual(preview.copyText, source)
+        XCTAssertEqual(preview.forwardText, source)
+
+        let raw = MarkdownCodeBlockState(
+            language: "md",
+            code: source,
+            markdownDepth: 0,
+            showingRawSource: true
+        )
+        XCTAssertTrue(raw.showingRawSource)
+        XCTAssertFalse(raw.showsRichPreview)
+        XCTAssertTrue(raw.isRenderableMarkdown)
+        XCTAssertEqual(raw.copyText, source)
+        XCTAssertEqual(raw.forwardText, source)
+        XCTAssertTrue(source.contains("```swift"))
+        XCTAssertTrue(source.contains("**不丢符号**"))
+    }
 }

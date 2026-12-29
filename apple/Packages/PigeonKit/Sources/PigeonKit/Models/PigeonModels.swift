@@ -265,6 +265,127 @@ public struct WorkspaceSessionList: Codable, Equatable, Sendable {
     }
 }
 
+/// One chronological user/assistant message from a bound native session.
+/// Content is read-only and only delivered over the authenticated API.
+public struct SessionHistoryItem: Codable, Equatable, Sendable, Identifiable {
+    public let id: String
+    public let role: String
+    public let content: String
+    public let createdAt: String?
+    public let truncated: Bool
+    public let turnIndex: Int
+
+    public var isUser: Bool { role == "user" }
+
+    public init(
+        id: String,
+        role: String,
+        content: String,
+        createdAt: String? = nil,
+        truncated: Bool = false,
+        turnIndex: Int = 0
+    ) {
+        self.id = id
+        self.role = role
+        self.content = content
+        self.createdAt = createdAt
+        self.truncated = truncated
+        self.turnIndex = turnIndex
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case role
+        case content
+        case createdAt = "created_at"
+        case truncated
+        case turnIndex = "turn_index"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        role = try c.decodeIfPresent(String.self, forKey: .role) ?? "user"
+        content = try c.decodeIfPresent(String.self, forKey: .content) ?? ""
+        createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt)
+        truncated = try c.decodeIfPresent(Bool.self, forKey: .truncated) ?? false
+        turnIndex = try c.decodeIfPresent(Int.self, forKey: .turnIndex) ?? 0
+    }
+}
+
+public struct SessionHistoryList: Codable, Equatable, Sendable {
+    public let v: String
+    public let missionID: String
+    public let slot: String
+    public let provider: String
+    public let nativeRef: String
+    public let title: String?
+    public let generatedAt: String
+    public let hasMore: Bool
+    public let totalItems: Int
+    public let note: String?
+    public let items: [SessionHistoryItem]
+
+    public init(
+        v: String = "0.1",
+        missionID: String = "",
+        slot: String = "",
+        provider: String = "",
+        nativeRef: String = "",
+        title: String? = nil,
+        generatedAt: String = "",
+        hasMore: Bool = false,
+        totalItems: Int = 0,
+        note: String? = nil,
+        items: [SessionHistoryItem] = []
+    ) {
+        self.v = v
+        self.missionID = missionID
+        self.slot = slot
+        self.provider = provider
+        self.nativeRef = nativeRef
+        self.title = title
+        self.generatedAt = generatedAt
+        self.hasMore = hasMore
+        self.totalItems = totalItems
+        self.note = note
+        self.items = items
+    }
+
+    public static func empty(missionID: String = "", slot: String = "") -> SessionHistoryList {
+        SessionHistoryList(missionID: missionID, slot: slot)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case v
+        case missionID = "mission_id"
+        case slot
+        case provider
+        case nativeRef = "native_ref"
+        case title
+        case generatedAt = "generated_at"
+        case hasMore = "has_more"
+        case totalItems = "total_items"
+        case note
+        case items
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        v = try c.decodeIfPresent(String.self, forKey: .v) ?? "0.1"
+        missionID = try c.decodeIfPresent(String.self, forKey: .missionID) ?? ""
+        slot = try c.decodeIfPresent(String.self, forKey: .slot) ?? ""
+        provider = try c.decodeIfPresent(String.self, forKey: .provider) ?? ""
+        nativeRef = try c.decodeIfPresent(String.self, forKey: .nativeRef) ?? ""
+        title = try c.decodeIfPresent(String.self, forKey: .title)
+        generatedAt = try c.decodeIfPresent(String.self, forKey: .generatedAt) ?? ""
+        hasMore = try c.decodeIfPresent(Bool.self, forKey: .hasMore) ?? false
+        totalItems = try c.decodeIfPresent(Int.self, forKey: .totalItems) ?? 0
+        note = try c.decodeIfPresent(String.self, forKey: .note)
+        items = try c.decodeIfPresent([SessionHistoryItem].self, forKey: .items) ?? []
+    }
+}
+
 /// One existing project/workspace found read-only on the Hub machine. Paths
 /// appear only in this authenticated control-plane response and are never
 /// included in push payloads.

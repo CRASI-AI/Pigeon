@@ -2752,3 +2752,99 @@ func TestRenameMissionCommandHTTPContract(t *testing.T) {
 		t.Fatalf("archived rename response = %s err=%v", body, err)
 	}
 }
+
+type apiTestHistoryReader struct {
+	list        protocol.SessionHistoryList
+	lastMission string
+	lastSlot    string
+	lastLimit   int
+}
+
+func (r *apiTestHistoryReader) SessionHistory(
+	_ context.Context, missionID, slot string, limit int,
+) (protocol.SessionHistoryList, error) {
+	r.lastMission = missionID
+	r.lastSlot = slot
+	r.lastLimit = limit
+	return r.list, nil
+}
+
+func TestMissionSessionHistoryRequiresAuthAndReturnsList(t *testing.T) {
+	reader := &apiTestHistoryReader{list: protocol.SessionHistoryList{
+		V: protocol.Version, Slot: "executor",
+		Provider: "agy", NativeRef: "native-ref-1", Title: "合成会话",
+		GeneratedAt: "2026-12-29T00:00:00Z",
+		HasMore:     true, TotalItems: 3,
+		Items: []protocol.SessionHistoryItem{
+			{
+				ID: "item_1", Role: "user", Content: "第一问",
+				CreatedAt: "2026-12-29T00:00:01Z", TurnIndex: 1,
+			},
+			{
+				ID: "item_2", Role: "assistant", Content: "**第一答**",
+				CreatedAt: "2026-12-29T00:00:02Z", Truncated: true, TurnIndex: 2,
+			},
+		},
+	}}
+	e := newAPIEnv(t, func(o *Options) { o.History = reader })
+	path := "/v0/missions/" + e.mission.ID + "/sessions/executor/history?limit=7"
+
+	status, _ := e.do("GET", path, "", nil)
+	if status != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated history status = %d, want 401", status)
+	}
+	if reader.lastMission != "" {
+		t.Fatal("unauthenticated request reached the history reader")
+	}
+
+	status, body := e.do("GET", path, e.macToken, nil)
+	if status != http.StatusOK {
+		t.Fatalf("authenticated history status=%d body=%s", status, body)
+	}
+	var list protocol.SessionHistoryList
+	if err := json.Unmarshal(body, &list); err != nil {
+		t.Fatalf("decode history: %v", err)
+	}
+	if list.MissionID != e.mission.ID || list.Slot != "executor" ||
+		list.Provider != "agy" || list.NativeRef != "native-ref-1" {
+		t.Fatalf("history envelope = %+v", list)
+	}
+	if !list.HasMore || list.TotalItems != 3 || len(list.Items) != 2 {
+		t.Fatalf("history list = %+v", list)
+	}
+	if list.Items[0].Role != "user" || list.Items[1].Role != "assistant" ||
+		!list.Items[1].Truncated {
+		t.Fatalf("history items = %+v", list.Items)
+	}
+	if reader.lastMission != e.mission.ID || reader.lastSlot != "executor" ||
+		reader.lastLimit != 7 {
+		t.Fatalf("reader args = %q %q %d",
+			reader.lastMission, reader.lastSlot, reader.lastLimit)
+	}
+
+	status, _ = e.do(
+		"GET", "/v0/missions/"+e.mission.ID+"/sessions/executor/history?limit=abc",
+		e.macToken, nil,
+	)
+	if status != http.StatusBadRequest {
+		t.Fatalf("non-numeric limit status = %d, want 400", status)
+	}
+}
+
+func TestMissionSessionHistoryWithoutReaderReturnsEmptyList(t *testing.T) {
+	e := newAPIEnv(t)
+	status, body := e.do(
+		"GET", "/v0/missions/"+e.mission.ID+"/sessions/executor/history",
+		e.macToken, nil,
+	)
+	if status != http.StatusOK {
+		t.Fatalf("history without reader status=%d body=%s", status, body)
+	}
+	var list protocol.SessionHistoryList
+	if err := json.Unmarshal(body, &list); err != nil {
+		t.Fatalf("decode history: %v", err)
+	}
+	if list.Items == nil || len(list.Items) != 0 || list.Note == "" {
+		t.Fatalf("history without reader = %+v", list)
+	}
+}

@@ -45,6 +45,13 @@ type ExternalSessionSyncer interface {
 	SyncMissionNow(ctx context.Context, missionID string, onlySlot string) (int, error)
 }
 
+// SessionHistoryReader is the optional read-only native-session history
+// surface. The observer implements it; older test doubles that only implement
+// ExternalSessionSyncer keep working unchanged.
+type SessionHistoryReader interface {
+	SessionHistory(ctx context.Context, missionID, slot string, limit int) (protocol.SessionHistoryList, error)
+}
+
 // Options tunes the optional sync API. Zero values select safe defaults.
 type Options struct {
 	Quota        *quota.Aggregator
@@ -52,6 +59,7 @@ type Options struct {
 	Discovery    *discovery.Scanner
 	Observer     ExternalSessionSyncer
 	ExternalSync ExternalSessionSyncer
+	History      SessionHistoryReader
 	Logger       *log.Logger
 	Heartbeat    time.Duration
 	PollInterval time.Duration
@@ -113,6 +121,7 @@ type Server struct {
 	telemetry    *telemetry.Aggregator
 	discovery    *discovery.Scanner
 	externalSync ExternalSessionSyncer
+	history      SessionHistoryReader
 	logger       *log.Logger
 	ln           net.Listener
 	httpSrv      *http.Server
@@ -154,10 +163,18 @@ func Listen(addr string, hub *core.Hub, opts Options) (*Server, error) {
 	if externalSync == nil {
 		externalSync = opts.ExternalSync
 	}
+	history := opts.History
+	if history == nil {
+		if reader, ok := opts.Observer.(SessionHistoryReader); ok {
+			history = reader
+		} else if reader, ok := opts.ExternalSync.(SessionHistoryReader); ok {
+			history = reader
+		}
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
 		hub: hub, quota: opts.Quota, telemetry: opts.Telemetry, discovery: opts.Discovery,
-		externalSync: externalSync, logger: opts.Logger, ln: ln,
+		externalSync: externalSync, history: history, logger: opts.Logger, ln: ln,
 		heartbeat: heartbeat, pollEvery: pollEvery, ctx: ctx, cancel: cancel,
 		conns: make(map[string]map[*wsConn]struct{}), wakeCh: make(chan struct{}),
 	}
@@ -301,6 +318,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /v0/missions/{id}/messages", s.authed(s.handleMissionMessages))
 	mux.HandleFunc("GET /v0/missions/{id}/telemetry", s.authed(s.handleMissionTelemetry))
 	mux.HandleFunc("POST /v0/missions/{id}/sync-external", s.authed(s.handleMissionSyncExternal))
+	mux.HandleFunc("GET /v0/missions/{id}/sessions/{slot}/history", s.authed(s.handleMissionSessionHistory))
 	mux.HandleFunc("GET /v0/workspaces/{key}/sessions", s.authed(s.handleWorkspaceSessions))
 	mux.HandleFunc("GET /v0/discovery/projects", s.authed(s.handleDiscoveredProjects))
 	mux.HandleFunc("GET /v0/artifacts/{id}", s.authed(s.handleArtifact))
@@ -530,6 +548,57 @@ func (s *Server) handleMissionTelemetry(w http.ResponseWriter, r *http.Request, 
 		out.Telemetry = append(out.Telemetry, item)
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleMissionSessionHistory(w http.ResponseWriter, r *http.Request, _ protocol.DeviceView) {
+	missionID := strings.TrimSpace(r.PathValue("id"))
+	slot := strings.TrimSpace(r.PathValue("slot"))
+	if !protocol.IsSafeRef(missionID, 128) {
+		writeProtocolError(w, protocol.E(protocol.CodeInvalidArgument, "mission_id is invalid"))
+		return
+	}
+	if !protocol.ValidSlot(slot) {
+		writeProtocolError(w, protocol.E(protocol.CodeInvalidArgument, "slot is invalid"))
+		return
+	}
+	limit := 0
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil {
+			writeProtocolError(w, protocol.E(protocol.CodeInvalidArgument, "limit must be an integer"))
+			return
+		}
+		limit = n
+	}
+	if s.history == nil {
+		writeJSON(w, http.StatusOK, protocol.SessionHistoryList{
+			V: protocol.Version, MissionID: missionID, Slot: slot,
+			GeneratedAt: time.Now().UTC().Format(time.RFC3339),
+			Note:        "会话历史读取暂不可用", Items: []protocol.SessionHistoryItem{},
+		})
+		return
+	}
+	list, err := s.history.SessionHistory(r.Context(), missionID, slot, limit)
+	if err != nil {
+		writeProtocolError(w, err)
+		return
+	}
+	if list.V == "" {
+		list.V = protocol.Version
+	}
+	if list.MissionID == "" {
+		list.MissionID = missionID
+	}
+	if list.Slot == "" {
+		list.Slot = slot
+	}
+	if list.GeneratedAt == "" {
+		list.GeneratedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+	if list.Items == nil {
+		list.Items = []protocol.SessionHistoryItem{}
+	}
+	writeJSON(w, http.StatusOK, list)
 }
 
 func (s *Server) handleWorkspaceSessions(w http.ResponseWriter, r *http.Request, _ protocol.DeviceView) {

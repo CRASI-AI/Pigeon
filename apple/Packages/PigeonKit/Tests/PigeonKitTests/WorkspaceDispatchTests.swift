@@ -1625,6 +1625,143 @@ final class WorkspaceDispatchTests: XCTestCase {
         store.openMissionFromNotification(missionID: "   ")
         XCTAssertNil(store.pendingNavigationMissionID)
     }
+
+    func testSessionHistoryModelsDecodeWireShapeAndDefaults() throws {
+        let json = """
+        {"v":"0.1","mission_id":"mis_alpha","slot":"executor","provider":"agy",
+         "native_ref":"native-ref-1","title":"合成会话",
+         "generated_at":"2026-12-29T10:00:00Z","has_more":true,
+         "total_items":3,"note":"仅显示最近记录",
+         "items":[
+           {"id":"item_1","role":"user","content":"第一问",
+            "created_at":"2026-12-29T10:00:01Z","turn_index":4},
+           {"id":"item_2","role":"assistant","content":"**第一答**",
+            "created_at":"2026-12-29T10:00:02Z","truncated":true,"turn_index":5}
+         ]}
+        """
+        let list = Fixtures.decode(SessionHistoryList.self, json)
+        XCTAssertEqual(list.missionID, "mis_alpha")
+        XCTAssertEqual(list.slot, "executor")
+        XCTAssertEqual(list.provider, "agy")
+        XCTAssertEqual(list.nativeRef, "native-ref-1")
+        XCTAssertEqual(list.title, "合成会话")
+        XCTAssertEqual(list.note, "仅显示最近记录")
+        XCTAssertTrue(list.hasMore)
+        XCTAssertEqual(list.totalItems, 3)
+        XCTAssertEqual(list.items.count, 2)
+        XCTAssertTrue(list.items[0].isUser)
+        XCTAssertEqual(list.items[0].turnIndex, 4)
+        XCTAssertEqual(list.items[0].createdAt, "2026-12-29T10:00:01Z")
+        XCTAssertFalse(list.items[0].truncated)
+        XCTAssertEqual(list.items[1].role, "assistant")
+        XCTAssertFalse(list.items[1].isUser)
+        XCTAssertTrue(list.items[1].truncated)
+        XCTAssertEqual(list.items[1].turnIndex, 5)
+
+        let roundTrip = try JSONDecoder().decode(
+            SessionHistoryList.self, from: JSONEncoder().encode(list)
+        )
+        XCTAssertEqual(roundTrip, list)
+
+        let minimal = Fixtures.decode(SessionHistoryList.self, "{}")
+        XCTAssertEqual(minimal.v, "0.1")
+        XCTAssertTrue(minimal.items.isEmpty)
+        XCTAssertFalse(minimal.hasMore)
+        XCTAssertNil(minimal.title)
+        XCTAssertNil(minimal.note)
+        let minimalItem = Fixtures.decode(
+            SessionHistoryItem.self, "{\"id\":\"legacy\",\"content\":\"旧记录\"}"
+        )
+        XCTAssertEqual(minimalItem.id, "legacy")
+        XCTAssertEqual(minimalItem.role, "user")
+        XCTAssertFalse(minimalItem.truncated)
+        XCTAssertEqual(minimalItem.turnIndex, 0)
+    }
+
+    func testStoreLoadsSessionHistoryValidatesEnvelopeAndBoundsLimit() async throws {
+        let http = HistoryHTTPTransport()
+        http.inner.snapshotHandler = { Fixtures.snapshot() }
+        http.inner.eventsHandler = { after, _ in Fixtures.emptyEvents(after: after) }
+        http.inner.quotasHandler = { Fixtures.emptyQuotaList() }
+        http.inner.messagesHandler = { _, _ in Fixtures.emptyMessageList() }
+        let expected = SessionHistoryList(
+            v: "0.1", missionID: "mis_alpha", slot: "orchestrator",
+            provider: "agy", nativeRef: "native-ref-1",
+            generatedAt: "2026-12-29T10:00:00Z", hasMore: true, totalItems: 3,
+            items: [
+                SessionHistoryItem(
+                    id: "h1", role: "user", content: "第一问",
+                    createdAt: "2026-12-29T10:00:01Z", turnIndex: 0
+                ),
+                SessionHistoryItem(
+                    id: "h2", role: "assistant", content: "**第一答**",
+                    createdAt: "2026-12-29T10:00:02Z", turnIndex: 1
+                ),
+            ]
+        )
+        http.historyHandler = { _, _, _ in expected }
+
+        let ws = FakeWSStreaming()
+        let (stream, continuation) = AsyncThrowingStream<PigeonWSFrame, Error>.makeStream()
+        continuation.yield(helloFrame())
+        ws.queued = [stream]
+        let store = PigeonStore(
+            http: http, ws: ws,
+            tokenStore: InMemoryTokenStore(initial: "token-session-history"),
+            profileStore: InMemoryProfileStore(baseURL: baseURL, device: device())
+        )
+        await store.restore()
+        let online = await waitFor { store.connectionState == .online }
+        XCTAssertTrue(online)
+
+        let loaded = await store.loadSessionHistory(
+            missionID: "  mis_alpha  ", slot: " orchestrator ", limit: 80
+        )
+        XCTAssertEqual(loaded, expected)
+        XCTAssertEqual(http.historyCalls.count, 1)
+        XCTAssertEqual(http.historyCalls[0].missionID, "mis_alpha")
+        XCTAssertEqual(http.historyCalls[0].slot, "orchestrator")
+        XCTAssertEqual(http.historyCalls[0].limit, 80)
+        XCTAssertNil(store.sessionHistoryError)
+
+        _ = await store.loadSessionHistory(
+            missionID: "mis_alpha", slot: "orchestrator", limit: 500
+        )
+        XCTAssertEqual(http.historyCalls.last?.limit, 100)
+        _ = await store.loadSessionHistory(
+            missionID: "mis_alpha", slot: "orchestrator", limit: 0
+        )
+        XCTAssertEqual(http.historyCalls.last?.limit, 1)
+
+        http.historyHandler = { _, _, _ in
+            SessionHistoryList(
+                missionID: "mis_other", slot: "orchestrator", items: []
+            )
+        }
+        let rejected = await store.loadSessionHistory(
+            missionID: "mis_alpha", slot: "orchestrator", limit: 40
+        )
+        XCTAssertNil(rejected)
+        XCTAssertNotNil(store.sessionHistoryError)
+
+        http.historyHandler = { _, _, _ in
+            SessionHistoryList(
+                missionID: "mis_alpha", slot: "other_slot", items: []
+            )
+        }
+        let rejectedSlot = await store.loadSessionHistory(
+            missionID: "mis_alpha", slot: "orchestrator", limit: 40
+        )
+        XCTAssertNil(rejectedSlot)
+        XCTAssertNotNil(store.sessionHistoryError)
+
+        store.unpairLocal()
+        let offline = await store.loadSessionHistory(
+            missionID: "mis_alpha", slot: "orchestrator", limit: 40
+        )
+        XCTAssertNil(offline)
+        continuation.finish()
+    }
 }
 
 private final class DiscoveredHTTPTransport: PigeonHTTPTransport {
@@ -1740,5 +1877,69 @@ private final class SyncExternalHTTPTransport: PigeonHTTPTransport {
             return try await syncHandler(missionID)
         }
         return 0
+    }
+}
+
+private final class HistoryHTTPTransport: PigeonHTTPTransport {
+    struct Call: Equatable {
+        let missionID: String
+        let slot: String
+        let limit: Int
+    }
+
+    let inner = FakeHTTPTransport()
+    var historyCalls: [Call] = []
+    var historyHandler: ((String, String, Int) async throws -> SessionHistoryList)?
+
+    var baseURL: URL? {
+        get { inner.baseURL }
+        set { inner.baseURL = newValue }
+    }
+
+    var bearerToken: String? {
+        get { inner.bearerToken }
+        set { inner.bearerToken = newValue }
+    }
+
+    func snapshot() async throws -> PigeonSnapshot {
+        try await inner.snapshot()
+    }
+
+    func events(after: Int64, limit: Int) async throws -> EventsBatch {
+        try await inner.events(after: after, limit: limit)
+    }
+
+    func messages(missionID: String, limit: Int) async throws -> MessageList {
+        try await inner.messages(missionID: missionID, limit: limit)
+    }
+
+    func artifactPreview(artifactID: String, maxBytes: Int?) async throws -> ArtifactPreview {
+        try await inner.artifactPreview(artifactID: artifactID, maxBytes: maxBytes)
+    }
+
+    func quotas() async throws -> QuotaList {
+        try await inner.quotas()
+    }
+
+    func fetchSessionHistory(
+        missionID: String, slot: String, limit: Int
+    ) async throws -> SessionHistoryList {
+        historyCalls.append(Call(missionID: missionID, slot: slot, limit: limit))
+        if let historyHandler {
+            return try await historyHandler(missionID, slot, limit)
+        }
+        return SessionHistoryList.empty(missionID: missionID, slot: slot)
+    }
+
+    func command(_ command: DeviceCommand) async throws -> CommandResponse {
+        try await inner.command(command)
+    }
+
+    func stop(reason: String, msgID: String) async throws -> StopResponse {
+        try await inner.stop(reason: reason, msgID: msgID)
+    }
+
+    func pairComplete(code: String, name: String, platform: String) async throws -> PairCompleteResponse {
+        try await inner.pairComplete(code: code, name: name, platform: platform)
     }
 }

@@ -73,6 +73,35 @@ type WorkspaceSessionList struct {
 	Sessions     []WorkspaceSessionRef `json:"sessions"`
 }
 
+// SessionHistoryItem is one user/assistant message read from a mounted
+// native session store. Content is truncated to a bounded UTF-8 prefix before
+// leaving the Hub and is only ever served through the authenticated API.
+type SessionHistoryItem struct {
+	ID        string `json:"id"`
+	Role      string `json:"role"`
+	Content   string `json:"content"`
+	CreatedAt string `json:"created_at,omitempty"`
+	Truncated bool   `json:"truncated,omitempty"`
+	TurnIndex int    `json:"turn_index"`
+}
+
+// SessionHistoryList is the authenticated read response for
+// GET /v0/missions/{id}/sessions/{slot}/history. Items are chronological and
+// bounded to the most recent limit; HasMore reports older omitted items.
+type SessionHistoryList struct {
+	V           string               `json:"v"`
+	MissionID   string               `json:"mission_id"`
+	Slot        string               `json:"slot"`
+	Provider    string               `json:"provider"`
+	NativeRef   string               `json:"native_ref"`
+	Title       string               `json:"title,omitempty"`
+	GeneratedAt string               `json:"generated_at"`
+	HasMore     bool                 `json:"has_more"`
+	TotalItems  int                  `json:"total_items"`
+	Note        string               `json:"note,omitempty"`
+	Items       []SessionHistoryItem `json:"items"`
+}
+
 // DiscoveredProject is one existing local project/workspace found by the
 // read-only discovery scan. PrimaryPath is returned only over the
 // authenticated control-plane API and is never part of a push payload.

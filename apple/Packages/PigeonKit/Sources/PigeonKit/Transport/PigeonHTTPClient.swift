@@ -50,6 +50,7 @@ public protocol PigeonHTTPTransport: AnyObject {
     func telemetry(workspaceKey: String?) async throws -> TelemetryList
     func missionTelemetry(missionID: String) async throws -> MissionTelemetryList
     func workspaceSessions(workspaceKey: String) async throws -> WorkspaceSessionList
+    func fetchSessionHistory(missionID: String, slot: String, limit: Int) async throws -> SessionHistoryList
     func fetchDiscoveredProjects() async throws -> DiscoveredProjectList
     func command(_ command: DeviceCommand) async throws -> CommandResponse
     func stop(reason: String, msgID: String) async throws -> StopResponse
@@ -91,6 +92,14 @@ public extension PigeonHTTPTransport {
     /// list instead of failing unrelated UI flows.
     func workspaceSessions(workspaceKey: String) async throws -> WorkspaceSessionList {
         WorkspaceSessionList(workspaceKey: workspaceKey)
+    }
+
+    /// Test transports that do not model native-session history inherit an
+    /// honest empty list instead of failing unrelated UI flows.
+    func fetchSessionHistory(
+        missionID: String, slot: String, limit: Int
+    ) async throws -> SessionHistoryList {
+        SessionHistoryList.empty(missionID: missionID, slot: slot)
     }
 
     /// Test transports that do not model project discovery inherit an empty
@@ -195,6 +204,15 @@ public final class PigeonHTTPClient: PigeonHTTPTransport {
 
     public func workspaceSessions(workspaceKey: String) async throws -> WorkspaceSessionList {
         try await get("/v0/workspaces/\(escape(workspaceKey))/sessions")
+    }
+
+    public func fetchSessionHistory(
+        missionID: String, slot: String, limit: Int
+    ) async throws -> SessionHistoryList {
+        try await get(
+            "/v0/missions/\(escape(missionID))/sessions/\(escape(slot))/history",
+            query: [URLQueryItem(name: "limit", value: String(limit))]
+        )
     }
 
     public func fetchDiscoveredProjects() async throws -> DiscoveredProjectList {

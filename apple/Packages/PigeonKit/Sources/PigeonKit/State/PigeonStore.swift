@@ -62,6 +62,7 @@ public final class PigeonStore: ObservableObject {
     @Published public private(set) var lastErrorMessage: String?
     @Published public private(set) var lastCommandErrorMessage: String?
     @Published public private(set) var lastArtifactError: String?
+    @Published public private(set) var sessionHistoryError: String?
     @Published public private(set) var artifactPreviews: [String: ArtifactPreview] = [:]
     @Published public private(set) var pendingDecisionGateIDs: Set<String> = []
     @Published public private(set) var isPostingMessage = false
@@ -330,6 +331,7 @@ public final class PigeonStore: ObservableObject {
         discoveredProjectsLoaded = false
         workspaceTelemetryByKey = [:]
         workspaceTelemetryError = nil
+        sessionHistoryError = nil
         pendingNavigationMissionID = nil
         uploadedAPNSToken = nil
         connectionState = .unpaired
@@ -1407,6 +1409,46 @@ public final class PigeonStore: ObservableObject {
             return nil
         } catch {
             lastArtifactError = Self.message(for: error)
+            return nil
+        }
+    }
+
+    /// Read-only native-session history for one mounted role. Returns nil on
+    /// failure/offline; `sessionHistoryError` carries a short user-facing
+    /// message. Transcript bodies are never logged or cached to disk.
+    public func loadSessionHistory(
+        missionID: String, slot: String, limit: Int = 40
+    ) async -> SessionHistoryList? {
+        sessionHistoryError = nil
+        let id = missionID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetSlot = slot.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty, !targetSlot.isEmpty else {
+            sessionHistoryError = "缺少群聊或角色信息"
+            return nil
+        }
+        guard connectionState != .unpaired, connectionState != .revoked else {
+            sessionHistoryError = "设备尚未配对或已被撤销"
+            return nil
+        }
+        let boundedLimit = max(1, min(limit, 100))
+        do {
+            let list = try await http.fetchSessionHistory(
+                missionID: id, slot: targetSlot, limit: boundedLimit
+            )
+            guard list.missionID.isEmpty || list.missionID == id else {
+                sessionHistoryError = "返回的历史记录不属于当前群聊"
+                return nil
+            }
+            guard list.slot.isEmpty || list.slot == targetSlot else {
+                sessionHistoryError = "返回的历史记录不属于当前角色"
+                return nil
+            }
+            return list
+        } catch let error as PigeonClientError where error.isUnauthorized {
+            handleUnauthorized()
+            return nil
+        } catch {
+            sessionHistoryError = Self.message(for: error)
             return nil
         }
     }
