@@ -224,6 +224,17 @@ func (h *Hub) PublishObservedTurnReport(ctx context.Context, in ObservedTurnRepo
 	outcome := observedReplyBody(summary)
 	opID := observedTurnOpID(in.MissionID, in.Slot, in.NativeRef, in.Watermark)
 
+	// Read-only precheck avoids creating a content-addressed object for a
+	// stopped Hub, an archived mission, a stale mount or a duplicate turn.
+	// The write transaction below repeats every check authoritatively.
+	allowed, err := h.observedPublishPrecheck(ctx, in, opID)
+	if err != nil {
+		return false, err
+	}
+	if !allowed {
+		return false, nil
+	}
+
 	// The 4000-byte threshold applies to the reply body itself. The compact
 	// prefix is added afterward and never turns a short reply into an artifact.
 	artifactEligible := len([]byte(summary)) > maxObservedReplyBytes
@@ -238,7 +249,7 @@ func (h *Hub) PublishObservedTurnReport(ctx context.Context, in ObservedTurnRepo
 		published bool
 		pushEvent *protocol.EventView
 	)
-	err := h.st.Write(ctx, func(q *store.Queries) error {
+	err = h.st.Write(ctx, func(q *store.Queries) error {
 		ctrl, err := q.GetControl(ctx)
 		if err != nil {
 			return protocol.E(protocol.CodeUnavailable, "control state unavailable")
@@ -387,4 +398,54 @@ func (h *Hub) PublishObservedTurnReport(ctx context.Context, in ObservedTurnRepo
 		h.firePushEvent(*pushEvent)
 	}
 	return true, nil
+}
+
+func (h *Hub) observedPublishPrecheck(ctx context.Context, in ObservedTurnReportInput, opID string) (bool, error) {
+	allowed := false
+	err := h.st.Read(ctx, func(q *store.Queries) error {
+		ctrl, err := q.GetControl(ctx)
+		if err != nil {
+			return protocol.E(protocol.CodeUnavailable, "control state unavailable")
+		}
+		if ctrl.Stopped {
+			return nil
+		}
+		if _, err := q.GetOperationByID(ctx, opID); err == nil {
+			return nil
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+		if _, err := q.GetOperationByMsg(ctx, observedOperationPrincipal, opID); err == nil {
+			return nil
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+		m, err := q.GetMission(ctx, in.MissionID)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if m.State == "archived" {
+			return nil
+		}
+		sess, err := q.GetSession(ctx, in.SessionID)
+		if errors.Is(err, store.ErrNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !sess.Active || sess.MissionID != in.MissionID || sess.Slot != in.Slot ||
+			sess.NativeRef != in.NativeRef {
+			return nil
+		}
+		allowed = true
+		return nil
+	})
+	if err != nil {
+		return false, err
+	}
+	return allowed, nil
 }

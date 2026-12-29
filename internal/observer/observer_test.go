@@ -684,7 +684,8 @@ func TestObservedPublisherRejectsInvalidAndHonorsStoppedAndArchived(t *testing.T
 	fixture.setDone(newReplyText)
 	input := core.ObservedTurnReportInput{
 		MissionID: env.missionID, SessionID: testSessionID, Slot: testSlot,
-		NativeRef: nativeRef, Watermark: "manual:1", Summary: newReplyText,
+		NativeRef: nativeRef, Watermark: "manual:1",
+		Summary: strings.Repeat("超长已停止回复", 500),
 	}
 	if _, err := env.h.PublishObservedTurnReport(context.Background(), core.ObservedTurnReportInput{
 		MissionID: env.missionID, SessionID: testSessionID, Slot: testSlot,
@@ -701,6 +702,13 @@ func TestObservedPublisherRejectsInvalidAndHonorsStoppedAndArchived(t *testing.T
 	}
 	if got := len(env.reportMessages()); got != 0 {
 		t.Fatalf("stopped publish appended %d messages", got)
+	}
+	entries, readErr := os.ReadDir(filepath.Join(env.base, "objects"))
+	if readErr != nil {
+		t.Fatalf("read objects dir: %v", readErr)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("stopped publish wrote %d object files", len(entries))
 	}
 }
 
