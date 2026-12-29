@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -2152,6 +2153,95 @@ func TestWorkspaceSessionsRouteIsAuthenticatedBoundedAndNotFound(t *testing.T) {
 	status, body = e.do("GET", "/v0/workspaces/repo:missing/sessions", e.macToken, nil)
 	if status != http.StatusNotFound || !strings.Contains(string(body), "NOT_FOUND") {
 		t.Fatalf("missing workspace binding status=%d body=%s", status, body)
+	}
+}
+
+func TestDiscoveryProjectsRouteIsAuthenticatedAndMarksBoundProjects(t *testing.T) {
+	base := t.TempDir()
+	home := filepath.Join(base, "home")
+	alpha := filepath.Join(home, "Projects", "alpha-project")
+	beta := filepath.Join(home, "Projects", "beta-project")
+	for _, dir := range []string{alpha, beta} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	projectsDir := filepath.Join(base, "projects-config")
+	if err := os.MkdirAll(projectsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fileURI := func(path string) string {
+		return (&url.URL{Scheme: "file", Path: path}).String()
+	}
+	writeProject := func(name, id, path string) {
+		body, err := json.Marshal(map[string]any{
+			"id": id, "name": name,
+			"projectResources": map[string]any{
+				"resources": []map[string]any{{"folderUri": fileURI(path)}},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(projectsDir, id+".json"), body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeProject("Alpha Project", "project-alpha", alpha)
+	writeProject("Beta Project", "project-beta", beta)
+	scanner := discovery.NewScanner(discovery.Options{
+		HomeDir:          home,
+		AgyProjectsDir:   projectsDir,
+		AgySQLitePath:    filepath.Join(base, "missing-agy.db"),
+		AgyCLISQLitePath: filepath.Join(base, "missing-agy-cli.db"),
+		CodexStatePath:   filepath.Join(base, "missing-codex.db"),
+		DSHSessionsDir:   filepath.Join(base, "missing-dsh"),
+		MCodeSQLitePath:  filepath.Join(base, "missing-mcode.db"),
+	})
+	e := newAPIEnv(t, func(o *Options) { o.Discovery = scanner })
+	if status, _ := e.do("GET", "/v0/discovery/projects", "", nil); status != http.StatusUnauthorized {
+		t.Fatalf("discovery projects without token status=%d, want 401", status)
+	}
+	if status, _ := e.do("GET", "/v0/discovery/projects", "not-a-real-token", nil); status != http.StatusUnauthorized {
+		t.Fatalf("discovery projects with wrong token status=%d, want 401", status)
+	}
+	bindAPIWorkspace(t, e, alpha)
+	status, body := e.do("GET", "/v0/discovery/projects", e.macToken, nil)
+	if status != http.StatusOK {
+		t.Fatalf("discovery projects status=%d body=%s", status, body)
+	}
+	var list protocol.DiscoveredProjectList
+	if err := json.Unmarshal(body, &list); err != nil {
+		t.Fatal(err)
+	}
+	if list.V != protocol.Version || list.GeneratedAt == "" || len(list.Projects) != 2 {
+		t.Fatalf("discovery project list = %+v", list)
+	}
+	if list.Projects[0].DisplayName != "Alpha Project" || list.Projects[1].DisplayName != "Beta Project" {
+		t.Fatalf("discovery project order = %+v", list.Projects)
+	}
+	alphaCanonical, err := filepath.EvalSymlinks(alpha)
+	if err != nil {
+		t.Fatal(err)
+	}
+	betaCanonical, err := filepath.EvalSymlinks(beta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	alphaProject := list.Projects[0]
+	betaProject := list.Projects[1]
+	if alphaProject.PrimaryPath != alphaCanonical || !alphaProject.AlreadyBound ||
+		alphaProject.BoundWorkspaceKey != e.mission.WorkspaceKey ||
+		alphaProject.ProviderHints["agy"] != "project-alpha" {
+		t.Fatalf("bound discovery project = %+v", alphaProject)
+	}
+	if betaProject.PrimaryPath != betaCanonical || betaProject.AlreadyBound ||
+		betaProject.BoundWorkspaceKey != "" ||
+		betaProject.ProviderHints["agy"] != "project-beta" {
+		t.Fatalf("unbound discovery project = %+v", betaProject)
+	}
+	if strings.Join(alphaProject.Providers, ",") != "agy" || alphaProject.SessionCount != 0 {
+		t.Fatalf("discovery project providers/sessions = %+v", alphaProject)
 	}
 }
 

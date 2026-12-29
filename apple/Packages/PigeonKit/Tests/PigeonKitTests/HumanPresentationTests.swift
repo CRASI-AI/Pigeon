@@ -192,8 +192,75 @@ final class HumanPresentationTests: XCTestCase {
             HumanPresentation.friendlyQuotaNote("upstream returned a custom diagnostic"),
             "upstream returned a custom diagnostic"
         )
+        XCTAssertEqual(
+            HumanPresentation.friendlyQuotaNote("minimax login expired; sign in again"),
+            "MiniMax 登录已过期，请重新登录"
+        )
+        XCTAssertEqual(
+            HumanPresentation.friendlyQuotaNote(
+                "deepseek balance response contained no valid balance information"
+            ),
+            "暂未读取到官方余额"
+        )
+        XCTAssertEqual(
+            HumanPresentation.friendlyQuotaNote("minimax auth file is unavailable"),
+            "无法读取额度凭证文件"
+        )
+        XCTAssertEqual(
+            HumanPresentation.friendlyQuotaNote(
+                "minimax response did not include a status code"
+            ),
+            "额度服务返回异常，稍后自动重试"
+        )
         XCTAssertNil(HumanPresentation.friendlyQuotaNote(nil))
         XCTAssertNil(HumanPresentation.friendlyQuotaNote("   "))
+    }
+
+    func testQuotaBalanceTextFormatsCurrencyAndCodeFallback() {
+        let amount = 7.5
+        let digits = String(
+            format: "%.2f",
+            locale: Locale(identifier: "en_US_POSIX"),
+            amount
+        )
+        XCTAssertEqual(HumanPresentation.quotaBalanceText(amount, currency: "CNY"), "¥" + digits)
+        XCTAssertEqual(HumanPresentation.quotaBalanceText(amount, currency: "USD"), "$" + digits)
+        XCTAssertEqual(HumanPresentation.quotaBalanceText(amount, currency: "EUR"), "€" + digits)
+        XCTAssertEqual(HumanPresentation.quotaBalanceText(amount, currency: "HKD"), "HK$" + digits)
+        XCTAssertEqual(HumanPresentation.quotaBalanceText(amount, currency: "JPY"), "JP¥" + digits)
+        XCTAssertEqual(HumanPresentation.quotaBalanceText(amount, currency: " cny "), "¥" + digits)
+        XCTAssertEqual(HumanPresentation.quotaBalanceText(amount, currency: nil), digits)
+        XCTAssertEqual(HumanPresentation.quotaBalanceText(amount, currency: "   "), digits)
+        XCTAssertEqual(HumanPresentation.quotaBalanceText(amount, currency: "chf"), "CHF " + digits)
+        let negative = -amount
+        XCTAssertEqual(HumanPresentation.quotaBalanceText(negative, currency: "USD"), "-$" + digits)
+    }
+
+    func testQuotaSnapshotDecodesOptionalCurrencyAndKeepsLegacyPayloads() throws {
+        let amount = 7.5
+        let withCurrency = """
+        {"v":"0.1","generated_at":"2026-12-29T00:00:00Z","quotas":[
+          {"slot":"executor","provider":"deepseek","status":"ok","windows":[],
+           "balance": \(amount), "currency": "CNY", "source":"deepseek-api",
+           "sampled_at":"2026-12-29T00:00:01Z"}
+        ]}
+        """
+        let list = try JSONDecoder().decode(QuotaList.self, from: Data(withCurrency.utf8))
+        let snapshot = try XCTUnwrap(list.quotas.first)
+        XCTAssertEqual(snapshot.balance, amount)
+        XCTAssertEqual(snapshot.currency, "CNY")
+        XCTAssertEqual(snapshot.source, "deepseek-api")
+        XCTAssertTrue(snapshot.windows.isEmpty)
+
+        let legacy = """
+        {"v":"0.1","generated_at":"2026-12-29T00:00:00Z","quotas":[
+          {"slot":"mapper","provider":"m4","status":"unconfigured","windows":[],"source":"unconfigured"}
+        ]}
+        """
+        let old = try JSONDecoder().decode(QuotaList.self, from: Data(legacy.utf8))
+        let oldSnapshot = try XCTUnwrap(old.quotas.first)
+        XCTAssertNil(oldSnapshot.currency)
+        XCTAssertNil(oldSnapshot.balance)
     }
 
     func testQuotaProviderDisplayNames() {

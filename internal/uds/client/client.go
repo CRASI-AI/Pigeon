@@ -126,6 +126,13 @@ func (c *Client) Admin(ctx context.Context, op string, input any) (*protocol.Adm
 	return &resp, nil
 }
 
+// Report writes one local progress/result report through the private UDS
+// report route. The payload is forwarded as-is so this stateless client does
+// not import the core domain types.
+func (c *Client) Report(ctx context.Context, in any) (*protocol.AdminResponse, error) {
+	return c.Admin(ctx, "report", in)
+}
+
 func (c *Client) Health(ctx context.Context) error {
 	out, status, err := c.do(ctx, http.MethodGet, "/v0/health", nil, "")
 	if err != nil {

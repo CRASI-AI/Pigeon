@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"regexp"
+	"strings"
 	"time"
 
 	"pigeon/internal/protocol"
@@ -11,6 +12,17 @@ import (
 )
 
 var localSlotRE = regexp.MustCompile(`^[a-z][a-z0-9._-]{0,63}$`)
+
+const (
+	adminReportDefaultSlot     = "executor"
+	adminReportDefaultStatus   = "done"
+	adminReportMaxSummaryBytes = 8000
+	adminReportFailurePrefix   = "执行失败"
+	adminReportProgressPhase   = "进度"
+	adminReportStatusDone      = "done"
+	adminReportStatusProgress  = "progress"
+	adminReportStatusFailed    = "failed"
+)
 
 type CreateMissionInput struct {
 	Title        string `json:"title"`
@@ -28,6 +40,194 @@ type MissionView struct {
 	Rev          int64  `json:"rev"`
 	CreatedAt    string `json:"created_at"`
 	UpdatedAt    string `json:"updated_at"`
+}
+
+// AdminReportInput is the local-only one-line progress/result report request.
+// MissionID wins when both selectors are supplied; otherwise WorkspaceKey
+// selects the most recently updated active, non-archived mission.
+type AdminReportInput struct {
+	MissionID    string `json:"mission_id,omitempty"`
+	WorkspaceKey string `json:"workspace_key,omitempty"`
+	Slot         string `json:"slot,omitempty"`
+	Status       string `json:"status,omitempty"`
+	Summary      string `json:"summary"`
+}
+
+// AdminReportResult identifies the committed report message and its event.
+type AdminReportResult struct {
+	MissionID    string `json:"mission_id"`
+	WorkspaceKey string `json:"workspace_key,omitempty"`
+	Slot         string `json:"slot"`
+	Status       string `json:"status"`
+	AuthorID     string `json:"author_id"`
+	MessageID    string `json:"message_id"`
+	MessageKind  string `json:"message_kind"`
+	EventSeq     int64  `json:"event_seq"`
+	At           string `json:"at"`
+}
+
+// AdminReport writes a local operator report into a mission's chat history.
+// It never fabricates a session or run: the message author is the target slot
+// itself, which the clients resolve through the role table for name/avatar.
+// Progress reports append an event only; done/failed reports also expose the
+// neutral summary event to the optional push hook. The hook receives no body.
+func (h *Hub) AdminReport(ctx context.Context, in AdminReportInput) (AdminReportResult, error) {
+	if h.failClosed.Load() {
+		return AdminReportResult{}, protocol.E(protocol.CodeStopped, "hub is stopped")
+	}
+	var stopped bool
+	if err := h.st.Read(ctx, func(q *store.Queries) error {
+		ctrl, err := q.GetControl(ctx)
+		if err != nil {
+			return err
+		}
+		stopped = ctrl.Stopped
+		return nil
+	}); err != nil {
+		return AdminReportResult{}, protocol.E(protocol.CodeUnavailable, "control state unavailable")
+	}
+	if stopped {
+		return AdminReportResult{}, protocol.E(protocol.CodeStopped, "hub is stopped")
+	}
+	missionID := strings.TrimSpace(in.MissionID)
+	workspaceKey := strings.TrimSpace(in.WorkspaceKey)
+	if missionID == "" && workspaceKey == "" {
+		return AdminReportResult{}, protocol.E(protocol.CodeInvalidArgument, "mission_id or workspace_key is required")
+	}
+	if missionID != "" && !protocol.IsSafeRef(missionID, 128) {
+		return AdminReportResult{}, protocol.E(protocol.CodeInvalidArgument, "mission_id is invalid")
+	}
+	if missionID == "" && !protocol.ValidWorkspaceKey(workspaceKey) {
+		return AdminReportResult{}, protocol.E(protocol.CodeInvalidArgument, "workspace_key is invalid")
+	}
+	slot := strings.TrimSpace(in.Slot)
+	if slot == "" {
+		slot = adminReportDefaultSlot
+	}
+	if !protocol.ValidSlot(slot) {
+		return AdminReportResult{}, protocol.E(protocol.CodeInvalidArgument, "slot is invalid")
+	}
+	status := strings.ToLower(strings.TrimSpace(in.Status))
+	if status == "" {
+		status = adminReportDefaultStatus
+	}
+	switch status {
+	case adminReportStatusDone, adminReportStatusProgress, adminReportStatusFailed:
+	default:
+		return AdminReportResult{}, protocol.E(protocol.CodeInvalidArgument, "status must be done, progress or failed")
+	}
+	summary := strings.TrimSpace(in.Summary)
+	if summary == "" {
+		return AdminReportResult{}, protocol.E(protocol.CodeInvalidArgument, "summary is required")
+	}
+	if len(summary) > adminReportMaxSummaryBytes {
+		return AdminReportResult{}, protocol.E(protocol.CodeInvalidArgument, "summary is too long (max 8000 bytes)")
+	}
+
+	var out AdminReportResult
+	var pushEvt *protocol.EventView
+	err := h.st.Write(ctx, func(q *store.Queries) error {
+		ctrl, err := q.GetControl(ctx)
+		if err != nil {
+			return protocol.E(protocol.CodeUnavailable, "control state unavailable")
+		}
+		if ctrl.Stopped {
+			return protocol.E(protocol.CodeStopped, "hub is stopped")
+		}
+		var mission store.Mission
+		if missionID != "" {
+			mission, err = q.GetMission(ctx, missionID)
+			if errors.Is(err, store.ErrNotFound) {
+				return protocol.E(protocol.CodeNotFound, "mission not found")
+			}
+			if err != nil {
+				return err
+			}
+		} else {
+			missions, listErr := q.ListMissions(ctx)
+			if listErr != nil {
+				return listErr
+			}
+			found := false
+			for _, candidate := range missions {
+				if candidate.State == "archived" || candidate.WorkspaceKey != workspaceKey {
+					continue
+				}
+				if !found || candidate.UpdatedAt > mission.UpdatedAt ||
+					(candidate.UpdatedAt == mission.UpdatedAt && candidate.ID > mission.ID) {
+					mission = candidate
+					found = true
+				}
+			}
+			if !found {
+				return protocol.E(protocol.CodeNotFound, "no active mission for workspace")
+			}
+		}
+		if mission.State == "archived" {
+			return protocol.E(protocol.CodeDenied, "mission is archived")
+		}
+		now := h.nowMS()
+		msgID, err := idOrError("msg")
+		if err != nil {
+			return err
+		}
+		kind := "report.done"
+		body := ""
+		switch status {
+		case adminReportStatusProgress:
+			kind = "report.progress"
+			body = string(marshalRaw(protocol.ReportProgress{
+				Kind: "progress", Phase: adminReportProgressPhase, Text: summary,
+			}))
+		case adminReportStatusFailed:
+			outcome := summary
+			if !strings.HasPrefix(outcome, adminReportFailurePrefix) {
+				outcome = adminReportFailurePrefix + "：" + outcome
+			}
+			body = string(marshalRaw(protocol.ReportDone{
+				Kind: "done", Outcome: outcome, ArtifactIDs: []string{},
+			}))
+		default:
+			body = string(marshalRaw(protocol.ReportDone{
+				Kind: "done", Outcome: summary, ArtifactIDs: []string{},
+			}))
+		}
+		if err := q.InsertMessage(ctx, store.Message{
+			ID: msgID, MissionID: mission.ID, AuthorID: slot, Kind: kind,
+			BodyJSON: body, CreatedAt: now,
+		}); err != nil {
+			return err
+		}
+		evt := &store.Event{
+			MissionID: mission.ID, Kind: "message.appended", EntityRef: msgID, EntityRev: 1,
+			ProjectionJSON: string(marshalRaw(map[string]any{
+				"message_id": msgID, "kind": kind,
+			})), At: now,
+		}
+		if err := q.AppendEvent(ctx, evt); err != nil {
+			return err
+		}
+		out = AdminReportResult{
+			MissionID: mission.ID, WorkspaceKey: mission.WorkspaceKey, Slot: slot,
+			Status: status, AuthorID: slot, MessageID: msgID, MessageKind: kind,
+			EventSeq: evt.Seq, At: nowRFC(now),
+		}
+		if status != adminReportStatusProgress {
+			pushEvt = &protocol.EventView{
+				Seq: evt.Seq, MissionID: mission.ID, Kind: kind, EntityRef: msgID,
+				EntityRev: 1, At: nowRFC(now),
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return AdminReportResult{}, err
+	}
+	h.notify.Broadcast()
+	if pushEvt != nil {
+		h.firePushEvent(*pushEvt)
+	}
+	return out, nil
 }
 
 func missionView(m store.Mission) MissionView {

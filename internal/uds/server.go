@@ -30,6 +30,7 @@ const (
 	AdminStop          = "stop"
 	AdminRearm         = "rearm"
 	AdminControl       = "control"
+	AdminReport        = "report"
 )
 
 const (
@@ -331,6 +332,18 @@ func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request, op string) 
 			return
 		}
 		out, err := s.hub.ControlState(r.Context())
+		if err != nil {
+			s.adminErrorResponse(w, op, err)
+			return
+		}
+		s.adminOK(w, out)
+	case AdminReport:
+		var in core.AdminReportInput
+		if pe := decodeAdminBody(body, &in); pe != nil {
+			writeJSON(w, http.StatusOK, AdminResponse{OK: false, Error: pe})
+			return
+		}
+		out, err := s.hub.AdminReport(r.Context(), in)
 		if err != nil {
 			s.adminErrorResponse(w, op, err)
 			return

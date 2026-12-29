@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/signal"
@@ -46,7 +47,7 @@ Usage:
       Start the stateless stdio MCP server. Capability token is read from PIGEON_TOKEN.
   pigeond admin <command> --socket <path> [flags]
       Commands: create-mission, create-run, attach-observe, pair, devices,
-      revoke-device, update-device-apns, decide, stop, rearm.
+      revoke-device, update-device-apns, decide, stop, rearm, report.
       Run "pigeond admin help" for flags.
 
 Commands:
@@ -79,6 +80,8 @@ Usage:
   pigeond admin decide --socket <path> --gate-id <id> --expected-rev <n> --subject <sha256> --decision approve|reject [--msg-id <id>] [--reply-text <text>] [--selected-option <text>] [--decider-id <id>]
   pigeond admin stop --socket <path> [--reason <text>]
   pigeond admin rearm --socket <path> --epoch <current-epoch>
+  pigeond admin report --socket <path> [--mission-id <id> | --workspace-key <key>] [--slot executor] [--status done|progress|failed] [--summary <text> | --summary-file <path>]
+      --mission-id wins over --workspace-key; --summary-file - reads the report body from stdin.
   pigeond admin help
 
 All commands print {"ok":true,"result":...} on stdout. A business rejection prints
@@ -512,11 +515,10 @@ func buildQuotaEntriesFromRoles(roles []protocol.RoleProfile, agyProxy, codexSes
 			provider = quota.NewAgyProvider(quota.AgyOptions{Proxy: agyProxy})
 		case "codex":
 			provider = quota.NewCodexProvider(quota.CodexOptions{Dir: codexSessionsDir})
-		case "dsf", "m4":
-			provider = quota.EmptyProvider{
-				ProviderName: kind,
-				Note:         "native quota for this slot is not integrated in Wave 2",
-			}
+		case "dsf", "dsh", "deepseek":
+			provider = quota.NewDeepSeekProvider(quota.DeepSeekOptions{})
+		case "m4", "mcode", "minimax":
+			provider = quota.NewMiniMaxProvider(quota.MiniMaxOptions{})
 		default:
 			provider = quota.EmptyProvider{
 				ProviderName: kind,
@@ -640,6 +642,8 @@ func runAdmin(args []string) error {
 		return adminStop(rest)
 	case "rearm":
 		return adminRearm(rest)
+	case "report":
+		return adminReport(rest)
 	default:
 		fmt.Fprint(os.Stderr, adminUsage)
 		return fmt.Errorf("unknown admin command %q", sub)
@@ -839,6 +843,73 @@ func adminRearm(args []string) error {
 		return err
 	}
 	return printAdmin(resp)
+}
+
+func adminReport(args []string) error {
+	fs := newFlagSet("pigeond admin report", adminUsage)
+	socket := fs.String("socket", "", "pigeond UDS socket (required)")
+	mission := fs.String("mission-id", "", "mission id (wins when both selectors are given)")
+	workspace := fs.String("workspace-key", "", "select the most recently updated active mission for this workspace")
+	slot := fs.String("slot", "executor", "authoring role slot (default executor)")
+	status := fs.String("status", "done", "done, progress or failed")
+	summary := fs.String("summary", "", "report body text")
+	summaryFile := fs.String("summary-file", "", "read report body from this file; '-' reads stdin")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if fs.NArg() != 0 || *socket == "" {
+		return errors.New("report requires --socket")
+	}
+	if *summary != "" && *summaryFile != "" {
+		return errors.New("report accepts either --summary or --summary-file, not both")
+	}
+	summaryText := *summary
+	if *summaryFile != "" {
+		body, err := readReportSummaryFile(*summaryFile)
+		if err != nil {
+			return err
+		}
+		summaryText = body
+	}
+	if strings.TrimSpace(summaryText) == "" {
+		return errors.New("report requires --summary or --summary-file")
+	}
+	client, ctx, cancel := adminClient(*socket)
+	defer cancel()
+	defer client.CloseIdleConnections()
+	resp, err := client.Report(ctx, core.AdminReportInput{
+		MissionID: *mission, WorkspaceKey: *workspace, Slot: *slot,
+		Status: *status, Summary: summaryText,
+	})
+	if err != nil {
+		return err
+	}
+	return printAdmin(resp)
+}
+
+func readReportSummaryFile(path string) (string, error) {
+	var reader io.Reader
+	if path == "-" {
+		reader = os.Stdin
+	} else {
+		file, err := os.Open(path)
+		if err != nil {
+			return "", err
+		}
+		defer file.Close()
+		reader = file
+	}
+	body, err := io.ReadAll(io.LimitReader(reader, 8001))
+	if err != nil {
+		return "", err
+	}
+	if len(body) > 8000 {
+		return "", errors.New("report summary exceeds 8000 bytes")
+	}
+	return string(body), nil
 }
 
 // localAdminHub opens the Hub database directly for device administration.

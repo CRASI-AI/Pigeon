@@ -50,6 +50,7 @@ public protocol PigeonHTTPTransport: AnyObject {
     func telemetry(workspaceKey: String?) async throws -> TelemetryList
     func missionTelemetry(missionID: String) async throws -> MissionTelemetryList
     func workspaceSessions(workspaceKey: String) async throws -> WorkspaceSessionList
+    func fetchDiscoveredProjects() async throws -> DiscoveredProjectList
     func command(_ command: DeviceCommand) async throws -> CommandResponse
     func stop(reason: String, msgID: String) async throws -> StopResponse
     func pairComplete(code: String, name: String, platform: String) async throws -> PairCompleteResponse
@@ -89,6 +90,12 @@ public extension PigeonHTTPTransport {
     /// list instead of failing unrelated UI flows.
     func workspaceSessions(workspaceKey: String) async throws -> WorkspaceSessionList {
         WorkspaceSessionList(workspaceKey: workspaceKey)
+    }
+
+    /// Test transports that do not model project discovery inherit an empty
+    /// list instead of failing unrelated UI flows.
+    func fetchDiscoveredProjects() async throws -> DiscoveredProjectList {
+        DiscoveredProjectList()
     }
 
     /// Test transports that do not model APNs uploads inherit this default.
@@ -179,6 +186,10 @@ public final class PigeonHTTPClient: PigeonHTTPTransport {
 
     public func workspaceSessions(workspaceKey: String) async throws -> WorkspaceSessionList {
         try await get("/v0/workspaces/\(escape(workspaceKey))/sessions")
+    }
+
+    public func fetchDiscoveredProjects() async throws -> DiscoveredProjectList {
+        try await get("/v0/discovery/projects")
     }
 
     public func command(_ command: DeviceCommand) async throws -> CommandResponse {

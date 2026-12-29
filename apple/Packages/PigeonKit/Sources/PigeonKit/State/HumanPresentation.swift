@@ -159,6 +159,35 @@ public enum HumanPresentation {
 
     // MARK: - Quota presentation
 
+    /// Formats an official API balance with its reported currency. Two decimal
+    /// places match the providers' balance strings; unknown currencies keep
+    /// their uppercase ISO code so the amount is never mislabelled.
+    public static func quotaBalanceText(_ value: Double, currency: String?) -> String {
+        let amount = String(
+            format: "%.2f",
+            locale: Locale(identifier: "en_US_POSIX"),
+            abs(value)
+        )
+        let sign = value < 0 ? "-" : ""
+        let code = trimmed(currency ?? "").uppercased()
+        switch code {
+        case "CNY":
+            return "\(sign)¥\(amount)"
+        case "USD":
+            return "\(sign)$\(amount)"
+        case "EUR":
+            return "\(sign)€\(amount)"
+        case "HKD":
+            return "\(sign)HK$\(amount)"
+        case "JPY":
+            return "\(sign)JP¥\(amount)"
+        case "":
+            return "\(sign)\(amount)"
+        default:
+            return "\(code) \(sign)\(amount)"
+        }
+    }
+
     public static func windowDisplayName(name: String, group: String?) -> String {
         let rawName = trimmed(name)
         let friendlyName: String
@@ -194,17 +223,29 @@ public enum HumanPresentation {
         if lower.contains("not integrated") {
             return "该引擎额度暂未接入"
         }
+        if lower.contains("login expired") || lower.contains("sign in again") {
+            return "MiniMax 登录已过期，请重新登录"
+        }
         if lower.contains("expired") {
             return "缓存已过期，后台正在刷新"
         }
         if lower.contains("not configured") {
             return "尚未配置额度来源"
         }
+        if lower.contains("no valid balance information") || lower.contains("no balance information") {
+            return "暂未读取到官方余额"
+        }
+        if lower.contains("did not include a status code") || lower.contains("returned error status") {
+            return "额度服务返回异常，稍后自动重试"
+        }
         if lower.contains("no quota windows") || lower.contains("no windows") {
             return "暂未读取到额度窗口"
         }
         if lower.contains("not valid json") || lower.contains("invalid json") {
             return "额度数据格式异常，稍后自动重试"
+        }
+        if lower.contains("auth file") || lower.contains("credentials file") {
+            return "无法读取额度凭证文件"
         }
         if lower.contains("unsuccessful status") {
             return "额度服务返回异常，稍后自动重试"

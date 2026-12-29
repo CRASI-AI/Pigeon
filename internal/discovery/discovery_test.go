@@ -770,3 +770,290 @@ func TestExtractDSHTitleHonorsByteBoundAndMissingZstdFallsBack(t *testing.T) {
 		t.Fatalf("missing zstd fallback sessions = %+v", list.Sessions)
 	}
 }
+
+func findDiscoveredProject(projects []protocol.DiscoveredProject, path string) (protocol.DiscoveredProject, bool) {
+	for _, project := range projects {
+		if project.PrimaryPath == path {
+			return project, true
+		}
+	}
+	return protocol.DiscoveredProject{}, false
+}
+
+func TestDiscoverProjectsMergesFourProvidersDeduplicatesFiltersAndMarksBound(t *testing.T) {
+	base := t.TempDir()
+	home := filepath.Join(base, "home")
+	projectsDir := filepath.Join(home, "Projects")
+	workspace := filepath.Join(projectsDir, "alpha")
+	alias := filepath.Join(projectsDir, "alpha-link")
+	beta := filepath.Join(projectsDir, "beta")
+	gamma := filepath.Join(projectsDir, "gamma")
+	cliOnly := filepath.Join(projectsDir, "cli-only")
+	deep := filepath.Join(projectsDir, "deep-project")
+	missing := filepath.Join(projectsDir, "missing")
+	for _, dir := range []string{workspace, beta, gamma, cliOnly, deep, projectsDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(workspace, alias); err != nil {
+		t.Fatal(err)
+	}
+	tempProject := filepath.Join(base, "temp-project")
+	if err := os.MkdirAll(tempProject, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	canonicalWorkspace := canonicalPath(workspace)
+	canonicalBeta := canonicalPath(beta)
+	canonicalGamma := canonicalPath(gamma)
+	canonicalCLIOnly := canonicalPath(cliOnly)
+	canonicalDeep := canonicalPath(deep)
+	baseTime := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	fileURI := func(path string) string {
+		return (&url.URL{Scheme: "file", Path: path}).String()
+	}
+	jsonURIs := func(path string) string {
+		body, _ := json.Marshal([]string{fileURI(path)})
+		return strings.ReplaceAll(string(body), "'", "''")
+	}
+
+	agyProjectsDir := filepath.Join(home, ".gemini", "config", "projects")
+	if err := os.MkdirAll(agyProjectsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeDiscoveryFile(t, filepath.Join(agyProjectsDir, "alpha.json"), fmt.Sprintf(`{
+		"id":"proj-alpha","name":"Alpha Agy",
+		"projectResources":{"resources":[{"folderUri":%q}]}
+	}`, fileURI(workspace)), baseTime)
+	writeDiscoveryFile(t, filepath.Join(agyProjectsDir, "beta.json"), fmt.Sprintf(`{
+		"id":"proj-beta","name":"Beta Native",
+		"projectResources":{"resources":[{"gitFolder":{"folderUri":%q}}]}
+	}`, fileURI(beta)), baseTime)
+	writeDiscoveryFile(t, filepath.Join(agyProjectsDir, "default.json"), `{
+		"id":"default-cli-project","name":"CLI Project","projectResources":{"resources":[]}
+	}`, baseTime)
+
+	agyDesktopDB := filepath.Join(base, "agy-desktop", "conversation_summaries.db")
+	if err := os.MkdirAll(filepath.Dir(agyDesktopDB), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(filepath.Join(base, "agy-cli", "conversation_summaries.db")), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	createDiscoveryDB(t, agyDesktopDB,
+		`CREATE TABLE conversation_summaries (
+		 conversation_id TEXT, last_modified_time TEXT, workspace_uris TEXT,
+		 project_id TEXT, parent_conversation_id TEXT
+		)`,
+		fmt.Sprintf(`INSERT INTO conversation_summaries VALUES ('a1','%s','%s','proj-alpha','')`,
+			baseTime.Add(20*time.Minute).Format(time.RFC3339), jsonURIs(workspace)),
+		fmt.Sprintf(`INSERT INTO conversation_summaries VALUES ('a2','%s','%s','proj-alpha','')`,
+			baseTime.Add(25*time.Minute).Format(time.RFC3339), jsonURIs(alias)),
+		fmt.Sprintf(`INSERT INTO conversation_summaries VALUES ('a-parent','%s','%s','proj-alpha','parent-1')`,
+			baseTime.Add(95*time.Minute).Format(time.RFC3339), jsonURIs(workspace)),
+		fmt.Sprintf(`INSERT INTO conversation_summaries VALUES ('b1','%s','%s','proj-beta','')`,
+			baseTime.Add(40*time.Minute).Format(time.RFC3339), jsonURIs(beta)),
+	)
+	agyCLIDB := filepath.Join(base, "agy-cli", "conversation_summaries.db")
+	createDiscoveryDB(t, agyCLIDB,
+		`CREATE TABLE conversation_summaries (
+		 conversation_id TEXT, last_modified_time TEXT, workspace_uris TEXT,
+		 project_id TEXT, parent_conversation_id TEXT
+		)`,
+		fmt.Sprintf(`INSERT INTO conversation_summaries VALUES ('c1','%s','%s','default-cli-project','')`,
+			baseTime.Add(35*time.Minute).Format(time.RFC3339), jsonURIs(cliOnly)),
+		fmt.Sprintf(`INSERT INTO conversation_summaries VALUES ('c2','%s','%s','default-cli-project','parent-2')`,
+			baseTime.Add(96*time.Minute).Format(time.RFC3339), jsonURIs(cliOnly)),
+		fmt.Sprintf(`INSERT INTO conversation_summaries VALUES ('c-fallback','%s','','proj-alpha','')`,
+			baseTime.Add(26*time.Minute).Format(time.RFC3339)),
+	)
+
+	codexDB := filepath.Join(base, "codex", "state_5.sqlite")
+	if err := os.MkdirAll(filepath.Dir(codexDB), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	codexStatements := []string{
+		`CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT, updated_at_ms INTEGER)`,
+		`CREATE TABLE project_roots (project_id TEXT, path TEXT)`,
+		`CREATE TABLE threads (cwd TEXT, updated_at INTEGER)`,
+		fmt.Sprintf(`INSERT INTO projects VALUES ('p-alpha','Alpha Codex',%d)`, baseTime.Add(32*time.Minute).UnixMilli()),
+		fmt.Sprintf(`INSERT INTO projects VALUES ('p-beta','Beta Codex',%d)`, baseTime.Add(44*time.Minute).UnixMilli()),
+		fmt.Sprintf(`INSERT INTO projects VALUES ('p-missing','Missing Codex',%d)`, baseTime.Add(98*time.Minute).UnixMilli()),
+		fmt.Sprintf(`INSERT INTO project_roots VALUES ('p-alpha','%s')`, workspace),
+		fmt.Sprintf(`INSERT INTO project_roots VALUES ('p-beta','%s')`, beta),
+		fmt.Sprintf(`INSERT INTO project_roots VALUES ('p-missing','%s')`, missing),
+	}
+	for i := 0; i < 2; i++ {
+		codexStatements = append(codexStatements, fmt.Sprintf(
+			`INSERT INTO threads VALUES ('%s',%d)`, workspace, baseTime.Add(30*time.Minute).Unix()))
+	}
+	for i := 0; i < 3; i++ {
+		codexStatements = append(codexStatements, fmt.Sprintf(
+			`INSERT INTO threads VALUES ('%s',%d)`, alias, baseTime.Add(35*time.Minute).Unix()))
+	}
+	codexStatements = append(codexStatements,
+		fmt.Sprintf(`INSERT INTO threads VALUES ('%s',%d)`, beta, baseTime.Add(45*time.Minute).Unix()),
+		fmt.Sprintf(`INSERT INTO threads VALUES ('%s',%d)`, tempProject, baseTime.Add(99*time.Minute).Unix()),
+		fmt.Sprintf(`INSERT INTO threads VALUES ('%s',%d)`, missing, baseTime.Add(97*time.Minute).Unix()),
+		fmt.Sprintf(`INSERT INTO threads VALUES ('%s',%d)`, home, baseTime.Add(98*time.Minute).Unix()),
+	)
+	createDiscoveryDB(t, codexDB, codexStatements...)
+
+	dshRoot := filepath.Join(base, "dsh")
+	writeDSHSession := func(path string, id string, mod time.Time) {
+		writeDiscoveryFile(t, filepath.Join(dshRoot, "--"+encodeDSHPath(path)+"--", id, "session.v4.jsonl.zstd"),
+			"fixture", mod)
+	}
+	writeDSHSession(workspace, "11111111-1111-4111-8111-111111111111", baseTime.Add(18*time.Minute))
+	writeDSHSession(workspace, "22222222-2222-4222-8222-222222222222", baseTime.Add(24*time.Minute))
+	writeDSHSession(deep, "33333333-3333-4333-8333-333333333333", baseTime.Add(5*time.Minute))
+	writeDSHSession(missing, "44444444-4444-4444-8444-444444444444", baseTime.Add(99*time.Minute))
+
+	mcodeDB := filepath.Join(base, "mcode", "runtime-state.sqlite")
+	if err := os.MkdirAll(filepath.Dir(mcodeDB), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	mcodeStatement := func(kind, dir, display string, hidden int, count int, at time.Time) string {
+		return fmt.Sprintf(
+			`INSERT INTO local_runtime_projects (project_kind, workspace_dir, hidden, display_name, session_count, latest_activity_at_ms) VALUES ('%s','%s',%d,'%s',%d,%d)`,
+			kind, dir, hidden, display, count, at.UnixMilli(),
+		)
+	}
+	createDiscoveryDB(t, mcodeDB,
+		`CREATE TABLE local_runtime_projects (
+		 project_kind TEXT, workspace_dir TEXT, hidden INTEGER,
+		 display_name TEXT, session_count INTEGER, latest_activity_at_ms INTEGER
+		)`,
+		mcodeStatement("workspace", workspace, "Alpha Mini", 0, 4, baseTime.Add(60*time.Minute)),
+		mcodeStatement("workspace", alias, "Alpha Alias", 0, 3, baseTime.Add(80*time.Minute)),
+		mcodeStatement("workspace", beta, "Beta Mini", 0, 1, baseTime.Add(70*time.Minute)),
+		mcodeStatement("workspace", gamma, "Gamma Native", 0, 7, baseTime.Add(90*time.Minute)),
+		mcodeStatement("workspace", deep, "Deep Hidden", 1, 9, baseTime.Add(99*time.Minute)),
+		mcodeStatement("workspace", tempProject, "Temp Project", 0, 9, baseTime.Add(99*time.Minute)),
+		mcodeStatement("workspace", home, "Home Root", 0, 9, baseTime.Add(99*time.Minute)),
+	)
+	beforeMCode := directoryNames(t, filepath.Dir(mcodeDB))
+	beforeCodex := directoryNames(t, filepath.Dir(codexDB))
+
+	scanner := NewScanner(Options{
+		HomeDir:          home,
+		AgyProjectsDir:   agyProjectsDir,
+		AgySQLitePath:    agyDesktopDB,
+		AgyCLISQLitePath: agyCLIDB,
+		CodexStatePath:   codexDB,
+		DSHSessionsDir:   dshRoot,
+		MCodeSQLitePath:  mcodeDB,
+		CodexSessionsDir: filepath.Join(base, "no-codex-sessions"),
+		Now:              func() time.Time { return baseTime.Add(2 * time.Hour) },
+	})
+	projects, err := scanner.DiscoverProjects(context.Background(), []protocol.WorkspaceBinding{
+		{
+			WorkspaceKey: "repo:alpha", PrimaryPath: alias,
+			ExtraPaths: []string{beta},
+		},
+	})
+	if err != nil {
+		t.Fatalf("DiscoverProjects: %v", err)
+	}
+	if len(projects) != 5 {
+		t.Fatalf("projects = %+v, want 5", projects)
+	}
+	wantOrder := []string{canonicalWorkspace, canonicalBeta, canonicalGamma, canonicalCLIOnly, canonicalDeep}
+	for index, path := range wantOrder {
+		if projects[index].PrimaryPath != path {
+			t.Fatalf("projects[%d] path = %q, want %q; list=%+v", index, projects[index].PrimaryPath, path, projects)
+		}
+	}
+	for _, project := range projects {
+		if strings.TrimSpace(project.DisplayName) == "" || strings.TrimSpace(project.SuggestedWorkspaceKey) == "" {
+			t.Fatalf("project is missing a display name or suggested key: %+v", project)
+		}
+		if !protocol.ValidWorkspaceKey(project.SuggestedWorkspaceKey) {
+			t.Fatalf("suggested workspace key is invalid: %+v", project)
+		}
+		if strings.Contains(project.DisplayName, home) || strings.Contains(project.SuggestedWorkspaceKey, home) {
+			t.Fatalf("project leaked the home path: %+v", project)
+		}
+	}
+	alpha, ok := findDiscoveredProject(projects, canonicalWorkspace)
+	if !ok {
+		t.Fatalf("alpha project missing from %+v", projects)
+	}
+	if alpha.DisplayName != "Alpha Codex" || alpha.SuggestedWorkspaceKey != "Alpha-Codex" ||
+		alpha.SessionCount != 17 || alpha.LastActiveAt != baseTime.Add(80*time.Minute).Format(time.RFC3339) {
+		t.Fatalf("alpha aggregate = %+v", alpha)
+	}
+	if strings.Join(alpha.Providers, ",") != "agy,codex,dsh,mcode" {
+		t.Fatalf("alpha providers = %v", alpha.Providers)
+	}
+	if alpha.ProviderHints["agy"] != "proj-alpha" || len(alpha.ProviderHints) != 1 {
+		t.Fatalf("alpha provider hints = %v", alpha.ProviderHints)
+	}
+	if !alpha.AlreadyBound || alpha.BoundWorkspaceKey != "repo:alpha" {
+		t.Fatalf("alpha binding = %+v", alpha)
+	}
+	betaProject, ok := findDiscoveredProject(projects, canonicalBeta)
+	if !ok {
+		t.Fatalf("beta project missing")
+	}
+	if betaProject.DisplayName != "Beta Codex" || betaProject.SessionCount != 3 ||
+		strings.Join(betaProject.Providers, ",") != "agy,codex,mcode" ||
+		betaProject.ProviderHints["agy"] != "proj-beta" ||
+		!betaProject.AlreadyBound || betaProject.BoundWorkspaceKey != "repo:alpha" {
+		t.Fatalf("beta aggregate = %+v", betaProject)
+	}
+	gammaProject, ok := findDiscoveredProject(projects, canonicalGamma)
+	if !ok || gammaProject.DisplayName != "Gamma Native" ||
+		gammaProject.SuggestedWorkspaceKey != "Gamma-Native" ||
+		strings.Join(gammaProject.Providers, ",") != "mcode" ||
+		gammaProject.SessionCount != 7 || gammaProject.AlreadyBound ||
+		len(gammaProject.ProviderHints) != 0 {
+		t.Fatalf("gamma aggregate = %+v ok=%v", gammaProject, ok)
+	}
+	cliProject, ok := findDiscoveredProject(projects, canonicalCLIOnly)
+	if !ok || cliProject.DisplayName != "cli-only" ||
+		strings.Join(cliProject.Providers, ",") != "agy" || cliProject.SessionCount != 1 ||
+		len(cliProject.ProviderHints) != 0 {
+		t.Fatalf("cli-only aggregate = %+v ok=%v", cliProject, ok)
+	}
+	deepProject, ok := findDiscoveredProject(projects, canonicalDeep)
+	if !ok || deepProject.DisplayName != "deep-project" ||
+		strings.Join(deepProject.Providers, ",") != "dsh" ||
+		deepProject.SessionCount != 1 || deepProject.AlreadyBound {
+		t.Fatalf("deep-project aggregate = %+v ok=%v", deepProject, ok)
+	}
+	canonicalTemp := canonicalPath(tempProject)
+	canonicalHome := canonicalPath(home)
+	canonicalMissing := canonicalPath(missing)
+	for _, project := range projects {
+		switch project.PrimaryPath {
+		case canonicalTemp, canonicalHome, canonicalMissing:
+			t.Fatalf("filtered path leaked into projects: %+v", project)
+		}
+	}
+	if fallback := suggestWorkspaceKey("时节", "/opt/example/时节"); !protocol.ValidWorkspaceKey(fallback) {
+		t.Fatalf("non-ASCII display name fallback key is invalid: %q", fallback)
+	}
+	if after := directoryNames(t, filepath.Dir(mcodeDB)); strings.Join(beforeMCode, ",") != strings.Join(after, ",") {
+		t.Fatalf("immutable project read changed mcode directory entries: %v -> %v", beforeMCode, after)
+	}
+	if after := directoryNames(t, filepath.Dir(codexDB)); strings.Join(beforeCodex, ",") != strings.Join(after, ",") {
+		t.Fatalf("immutable project read changed codex directory entries: %v -> %v", beforeCodex, after)
+	}
+}
+
+func TestDiscoverProjectsMissingStoresDegradeToEmpty(t *testing.T) {
+	base := t.TempDir()
+	home := filepath.Join(base, "home")
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	scanner := NewScanner(Options{HomeDir: home})
+	projects, err := scanner.DiscoverProjects(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("DiscoverProjects: %v", err)
+	}
+	if len(projects) != 0 {
+		t.Fatalf("missing stores returned %+v", projects)
+	}
+}

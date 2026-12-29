@@ -1237,4 +1237,222 @@ final class WorkspaceDispatchTests: XCTestCase {
         XCTAssertNil(HandoffQuickForward.bodyText(for: gateCard))
         XCTAssertNil(HandoffQuickForward.bodyText(for: reportDoneMessage(outcome: "   ")))
     }
+
+    func testDiscoveredProjectModelsProviderLabelsAndRoleAuthorResolution() throws {
+        let json = """
+        {
+          "v": "0.1",
+          "generated_at": "2026-12-29T10:00:00Z",
+          "projects": [
+            {
+              "display_name": "Alpha",
+              "suggested_workspace_key": "Alpha",
+              "primary_path": "fixtures/alpha",
+              "providers": ["mcode", "agy", "codex", "dsh"],
+              "session_count": 17,
+              "last_active_at": "2026-12-29T10:00:00Z",
+              "provider_hints": {"agy": "project-alpha"},
+              "already_bound": true,
+              "bound_workspace_key": "repo:alpha"
+            }
+          ]
+        }
+        """
+        let list = try JSONDecoder().decode(
+            DiscoveredProjectList.self, from: Data(json.utf8)
+        )
+        XCTAssertEqual(list.v, "0.1")
+        XCTAssertEqual(list.generatedAt, "2026-12-29T10:00:00Z")
+        let project = try XCTUnwrap(list.projects.first)
+        XCTAssertEqual(project.id, "fixtures/alpha")
+        XCTAssertEqual(project.displayName, "Alpha")
+        XCTAssertEqual(project.suggestedWorkspaceKey, "Alpha")
+        XCTAssertEqual(project.sessionCount, 17)
+        XCTAssertEqual(project.lastActiveAt, "2026-12-29T10:00:00Z")
+        XCTAssertEqual(project.providerHints, ["agy": "project-alpha"])
+        XCTAssertTrue(project.alreadyBound)
+        XCTAssertEqual(project.boundWorkspaceKey, "repo:alpha")
+        XCTAssertEqual(
+            project.providerLabels,
+            ["MiniMax", "Antigravity", "Codex", "DSF"]
+        )
+        XCTAssertEqual(
+            DiscoveredProject.providerLabel("unknown-provider"),
+            "unknown-provider"
+        )
+        let roundTrip = try JSONDecoder().decode(
+            DiscoveredProjectList.self, from: JSONEncoder().encode(list)
+        )
+        XCTAssertEqual(roundTrip, list)
+
+        let minimal = try JSONDecoder().decode(
+            DiscoveredProject.self,
+            from: Data("{\"display_name\":\"Legacy\"}".utf8)
+        )
+        XCTAssertEqual(minimal.displayName, "Legacy")
+        XCTAssertTrue(minimal.providers.isEmpty)
+        XCTAssertTrue(minimal.providerHints.isEmpty)
+        XCTAssertFalse(minimal.alreadyBound)
+        XCTAssertNil(minimal.lastActiveAt)
+        XCTAssertNil(minimal.boundWorkspaceKey)
+
+        let role = makeRole(
+            slot: "executor", name: "执行官", providerKind: "dsf", sortOrder: 2
+        )
+        let report = MessageView(
+            id: "msg_admin_report", missionID: "mis_alpha", runID: nil,
+            sessionID: nil, turnID: nil, authorID: "executor",
+            kind: PigeonMessageKind.reportDone,
+            body: .object([
+                "kind": .string("done"),
+                "outcome": .string("完成"),
+                "artifact_ids": .array([]),
+            ]),
+            entityRef: nil, replyTo: nil, opID: nil,
+            createdAt: "2026-12-29T10:00:01Z"
+        )
+        let display = HumanPresentation.authorDisplay(
+            for: report, sessions: [], roles: [role]
+        )
+        XCTAssertEqual(display.name, "执行官")
+        XCTAssertEqual(display.slot, "executor")
+        XCTAssertFalse(display.isHuman)
+    }
+
+    func testStoreLoadsDiscoveredProjectsCachesAndRefreshes() async throws {
+        let http = DiscoveredHTTPTransport()
+        http.inner.snapshotHandler = { Fixtures.snapshot() }
+        http.inner.messagesHandler = { _, _ in Fixtures.emptyMessageList() }
+        http.inner.eventsHandler = { after, _ in Fixtures.emptyEvents(after: after) }
+        http.inner.quotasHandler = { Fixtures.emptyQuotaList() }
+
+        let first = DiscoveredProject(
+            displayName: "Alpha",
+            suggestedWorkspaceKey: "Alpha",
+            primaryPath: "fixtures/alpha",
+            providers: ["codex"],
+            sessionCount: 1,
+            providerHints: ["agy": "project-alpha"]
+        )
+        let second = DiscoveredProject(
+            displayName: "Alpha",
+            suggestedWorkspaceKey: "Alpha",
+            primaryPath: "fixtures/alpha",
+            providers: ["codex", "dsh"],
+            sessionCount: 3,
+            providerHints: ["agy": "project-alpha"],
+            alreadyBound: true,
+            boundWorkspaceKey: "repo:alpha"
+        )
+        var version = 1
+        http.discoveredHandler = {
+            if version == 1 {
+                return DiscoveredProjectList(
+                    generatedAt: "2026-12-29T10:00:00Z", projects: [first]
+                )
+            }
+            return DiscoveredProjectList(
+                generatedAt: "2026-12-29T10:05:00Z", projects: [second]
+            )
+        }
+
+        let ws = FakeWSStreaming()
+        let (stream, continuation) = AsyncThrowingStream<PigeonWSFrame, Error>.makeStream()
+        continuation.yield(helloFrame())
+        ws.queued = [stream]
+        let store = PigeonStore(
+            http: http, ws: ws,
+            tokenStore: InMemoryTokenStore(initial: "token-discovery"),
+            profileStore: InMemoryProfileStore(baseURL: baseURL, device: device())
+        )
+        await store.restore()
+        let online = await waitFor { store.connectionState == .online }
+        XCTAssertTrue(online)
+        let autoLoaded = await waitFor { store.discoveredProjects == [first] }
+        XCTAssertTrue(autoLoaded)
+        let callsAfterAuto = http.discoveredCalls
+        XCTAssertGreaterThanOrEqual(callsAfterAuto, 1)
+        XCTAssertNil(store.discoveredProjectsError)
+
+        await store.loadDiscoveredProjects()
+        XCTAssertEqual(http.discoveredCalls, callsAfterAuto)
+        XCTAssertEqual(store.discoveredProjects, [first])
+
+        version = 2
+        http.discoveredHandler = {
+            try await Task.sleep(nanoseconds: 80_000_000)
+            return DiscoveredProjectList(
+                generatedAt: "2026-12-29T10:05:00Z", projects: [second]
+            )
+        }
+        let reload = Task { await store.loadDiscoveredProjects(force: true) }
+        let sawLoading = await waitFor { store.discoveredProjectsLoading }
+        XCTAssertTrue(sawLoading)
+        await reload.value
+        XCTAssertEqual(http.discoveredCalls, callsAfterAuto + 1)
+        XCTAssertEqual(store.discoveredProjects, [second])
+        XCTAssertFalse(store.discoveredProjectsLoading)
+        XCTAssertNil(store.discoveredProjectsError)
+
+        continuation.finish()
+        store.unpairLocal()
+        XCTAssertTrue(store.discoveredProjects.isEmpty)
+        XCTAssertNil(store.discoveredProjectsError)
+    }
+}
+
+private final class DiscoveredHTTPTransport: PigeonHTTPTransport {
+    let inner = FakeHTTPTransport()
+    var discoveredCalls = 0
+    var discoveredHandler: (() async throws -> DiscoveredProjectList)?
+
+    var baseURL: URL? {
+        get { inner.baseURL }
+        set { inner.baseURL = newValue }
+    }
+
+    var bearerToken: String? {
+        get { inner.bearerToken }
+        set { inner.bearerToken = newValue }
+    }
+
+    func snapshot() async throws -> PigeonSnapshot {
+        try await inner.snapshot()
+    }
+
+    func events(after: Int64, limit: Int) async throws -> EventsBatch {
+        try await inner.events(after: after, limit: limit)
+    }
+
+    func messages(missionID: String, limit: Int) async throws -> MessageList {
+        try await inner.messages(missionID: missionID, limit: limit)
+    }
+
+    func artifactPreview(artifactID: String, maxBytes: Int?) async throws -> ArtifactPreview {
+        try await inner.artifactPreview(artifactID: artifactID, maxBytes: maxBytes)
+    }
+
+    func quotas() async throws -> QuotaList {
+        try await inner.quotas()
+    }
+
+    func fetchDiscoveredProjects() async throws -> DiscoveredProjectList {
+        discoveredCalls += 1
+        if let discoveredHandler {
+            return try await discoveredHandler()
+        }
+        return DiscoveredProjectList()
+    }
+
+    func command(_ command: DeviceCommand) async throws -> CommandResponse {
+        try await inner.command(command)
+    }
+
+    func stop(reason: String, msgID: String) async throws -> StopResponse {
+        try await inner.stop(reason: reason, msgID: msgID)
+    }
+
+    func pairComplete(code: String, name: String, platform: String) async throws -> PairCompleteResponse {
+        try await inner.pairComplete(code: code, name: name, platform: platform)
+    }
 }

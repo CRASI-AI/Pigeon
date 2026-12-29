@@ -265,6 +265,114 @@ public struct WorkspaceSessionList: Codable, Equatable, Sendable {
     }
 }
 
+/// One existing project/workspace found read-only on the Hub machine. Paths
+/// appear only in this authenticated control-plane response and are never
+/// included in push payloads.
+public struct DiscoveredProject: Codable, Equatable, Sendable, Identifiable {
+    public let displayName: String
+    public let suggestedWorkspaceKey: String
+    public let primaryPath: String
+    public let providers: [String]
+    public let sessionCount: Int
+    public let lastActiveAt: String?
+    public let providerHints: [String: String]
+    public let alreadyBound: Bool
+    public let boundWorkspaceKey: String?
+
+    public var id: String { primaryPath }
+
+    public init(
+        displayName: String,
+        suggestedWorkspaceKey: String,
+        primaryPath: String,
+        providers: [String] = [],
+        sessionCount: Int = 0,
+        lastActiveAt: String? = nil,
+        providerHints: [String: String] = [:],
+        alreadyBound: Bool = false,
+        boundWorkspaceKey: String? = nil
+    ) {
+        self.displayName = displayName
+        self.suggestedWorkspaceKey = suggestedWorkspaceKey
+        self.primaryPath = primaryPath
+        self.providers = providers
+        self.sessionCount = sessionCount
+        self.lastActiveAt = lastActiveAt
+        self.providerHints = providerHints
+        self.alreadyBound = alreadyBound
+        self.boundWorkspaceKey = boundWorkspaceKey
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case displayName = "display_name"
+        case suggestedWorkspaceKey = "suggested_workspace_key"
+        case primaryPath = "primary_path"
+        case providers
+        case sessionCount = "session_count"
+        case lastActiveAt = "last_active_at"
+        case providerHints = "provider_hints"
+        case alreadyBound = "already_bound"
+        case boundWorkspaceKey = "bound_workspace_key"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        displayName = try c.decodeIfPresent(String.self, forKey: .displayName) ?? ""
+        suggestedWorkspaceKey = try c.decodeIfPresent(String.self, forKey: .suggestedWorkspaceKey) ?? ""
+        primaryPath = try c.decodeIfPresent(String.self, forKey: .primaryPath) ?? ""
+        providers = try c.decodeIfPresent([String].self, forKey: .providers) ?? []
+        sessionCount = try c.decodeIfPresent(Int.self, forKey: .sessionCount) ?? 0
+        lastActiveAt = try c.decodeIfPresent(String.self, forKey: .lastActiveAt)
+        providerHints = try c.decodeIfPresent([String: String].self, forKey: .providerHints) ?? [:]
+        alreadyBound = try c.decodeIfPresent(Bool.self, forKey: .alreadyBound) ?? false
+        boundWorkspaceKey = try c.decodeIfPresent(String.self, forKey: .boundWorkspaceKey)
+    }
+
+    public static func providerLabel(_ provider: String) -> String {
+        switch provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "agy": return "Antigravity"
+        case "codex": return "Codex"
+        case "dsh": return "DSF"
+        case "mcode": return "MiniMax"
+        default: return provider
+        }
+    }
+
+    /// Lightweight source badges such as ["Antigravity", "Codex"].
+    public var providerLabels: [String] {
+        providers.map { provider in Self.providerLabel(provider) }
+    }
+}
+
+public struct DiscoveredProjectList: Codable, Equatable, Sendable {
+    public let v: String
+    public let generatedAt: String
+    public let projects: [DiscoveredProject]
+
+    public init(
+        v: String = "0.1",
+        generatedAt: String = "",
+        projects: [DiscoveredProject] = []
+    ) {
+        self.v = v
+        self.generatedAt = generatedAt
+        self.projects = projects
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case v
+        case generatedAt = "generated_at"
+        case projects
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        v = try c.decodeIfPresent(String.self, forKey: .v) ?? "0.1"
+        generatedAt = try c.decodeIfPresent(String.self, forKey: .generatedAt) ?? ""
+        projects = try c.decodeIfPresent([DiscoveredProject].self, forKey: .projects) ?? []
+    }
+}
+
 public struct DispatchReceipt: Codable, Equatable, Sendable {
     public let runID: String
     public let state: String
@@ -819,13 +927,14 @@ public struct QuotaSnapshot: Codable, Equatable, Sendable {
     public let status: String
     public let windows: [QuotaWindow]
     public let balance: Double?
+    public let currency: String?
     public let sampledAt: String?
     public let expiresAt: String?
     public let source: String
     public let note: String?
 
     enum CodingKeys: String, CodingKey {
-        case slot, provider, status, windows, balance
+        case slot, provider, status, windows, balance, currency
         case sampledAt = "sampled_at"
         case expiresAt = "expires_at"
         case source, note

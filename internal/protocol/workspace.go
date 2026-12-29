@@ -73,6 +73,29 @@ type WorkspaceSessionList struct {
 	Sessions     []WorkspaceSessionRef `json:"sessions"`
 }
 
+// DiscoveredProject is one existing local project/workspace found by the
+// read-only discovery scan. PrimaryPath is returned only over the
+// authenticated control-plane API and is never part of a push payload.
+type DiscoveredProject struct {
+	DisplayName           string            `json:"display_name"`
+	SuggestedWorkspaceKey string            `json:"suggested_workspace_key"`
+	PrimaryPath           string            `json:"primary_path"`
+	Providers             []string          `json:"providers"`
+	SessionCount          int               `json:"session_count"`
+	LastActiveAt          string            `json:"last_active_at,omitempty"`
+	ProviderHints         map[string]string `json:"provider_hints,omitempty"`
+	AlreadyBound          bool              `json:"already_bound"`
+	BoundWorkspaceKey     string            `json:"bound_workspace_key,omitempty"`
+}
+
+// DiscoveredProjectList is the authenticated read response for
+// GET /v0/discovery/projects.
+type DiscoveredProjectList struct {
+	V           string              `json:"v"`
+	GeneratedAt string              `json:"generated_at"`
+	Projects    []DiscoveredProject `json:"projects"`
+}
+
 const (
 	TelemetryScopeWorkspace = "workspace"
 	TelemetryScopeGlobal    = "global"

@@ -1,4 +1,7 @@
 import SwiftUI
+#if os(macOS)
+import UniformTypeIdentifiers
+#endif
 
 private struct WorkspaceEditorContext: Identifiable {
     let id = UUID()
@@ -237,6 +240,11 @@ private struct WorkspaceEditorSheet: View {
     @State private var antigravityProject: String
     @State private var defaultPermission: WorkspacePermissionTier
     @State private var submitting = false
+    @State private var selectedDiscoveredPath: String?
+    #if os(macOS)
+    @State private var pickingPrimaryFolder = false
+    @State private var pickingExtraFolders = false
+    #endif
     @FocusState private var focusedField: Field?
 
     init(store: PigeonStore, existing: WorkspaceBinding?, initialWorkspaceKey: String?) {
@@ -262,6 +270,9 @@ private struct WorkspaceEditorSheet: View {
     var body: some View {
         NavigationStack {
             Form {
+                if existing == nil {
+                    discoveredProjectSection
+                }
                 Section {
                     VStack(alignment: .leading, spacing: 6) {
                         fieldCaption("项目标签")
@@ -284,19 +295,50 @@ private struct WorkspaceEditorSheet: View {
                 Section {
                     VStack(alignment: .leading, spacing: 6) {
                         fieldCaption("主目录（必填）")
-                        TextField("", text: $primaryPath, prompt: Text("例如 /Projects/MyProject"))
-                            .font(.callout.monospaced())
-                            .focused($focusedField, equals: .primaryPath)
-                            .autocorrectionDisabled()
-                            #if os(iOS)
-                            .textInputAutocapitalization(.never)
-                            .keyboardType(.asciiCapable)
-                            .submitLabel(.next)
-                            .onSubmit { focusedField = .extraPaths }
+                        HStack(spacing: 8) {
+                            TextField("", text: $primaryPath, prompt: Text("例如 /Projects/MyProject"))
+                                .font(.callout.monospaced())
+                                .focused($focusedField, equals: .primaryPath)
+                                .autocorrectionDisabled()
+                                #if os(iOS)
+                                .textInputAutocapitalization(.never)
+                                .keyboardType(.asciiCapable)
+                                .submitLabel(.next)
+                                .onSubmit { focusedField = .extraPaths }
+                                #endif
+                            #if os(macOS)
+                            Button {
+                                pickingPrimaryFolder = true
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "plus")
+                                    Text("选择文件夹")
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .accessibilityLabel("选择主目录文件夹")
                             #endif
+                        }
                     }
                     VStack(alignment: .leading, spacing: 6) {
-                        fieldCaption("附加目录（可选，留空即可）")
+                        HStack(spacing: 8) {
+                            fieldCaption("附加目录（可选，留空即可）")
+                            Spacer(minLength: 8)
+                            #if os(macOS)
+                            Button {
+                                pickingExtraFolders = true
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "plus")
+                                    Text("添加文件夹")
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .accessibilityLabel("添加附加目录文件夹")
+                            #endif
+                        }
                         TextField(
                             "", text: $extraPathsText,
                             prompt: Text("可选，多个目录用逗号或换行分隔"), axis: .vertical
@@ -370,6 +412,26 @@ private struct WorkspaceEditorSheet: View {
                 }
             }
             .formStyle(.grouped)
+            #if os(macOS)
+            .fileImporter(
+                isPresented: $pickingPrimaryFolder,
+                allowedContentTypes: [.folder]
+            ) { result in
+                if case .success(let url) = result {
+                    primaryPath = url.path(percentEncoded: false)
+                    selectedDiscoveredPath = nil
+                }
+            }
+            .fileImporter(
+                isPresented: $pickingExtraFolders,
+                allowedContentTypes: [.folder],
+                allowsMultipleSelection: true
+            ) { result in
+                if case .success(let urls) = result {
+                    appendExtraPaths(urls)
+                }
+            }
+            #endif
             #if os(iOS)
             .scrollDismissesKeyboard(.interactively)
             .toolbar {
@@ -395,8 +457,210 @@ private struct WorkspaceEditorSheet: View {
             #if os(macOS)
             .frame(minWidth: 520, minHeight: 480)
             #endif
+            .task {
+                if existing == nil {
+                    await store.loadDiscoveredProjects(force: true)
+                }
+            }
+            .onChange(of: primaryPath) { _, newValue in
+                clearDiscoverySelectionIfEdited(path: newValue)
+            }
+            .onChange(of: workspaceKey) { _, newValue in
+                clearDiscoverySelectionIfEdited(key: newValue)
+            }
         }
     }
+
+    private var discoveredProjectSection: some View {
+        Section {
+            if store.discoveredProjectsLoading && store.discoveredProjects.isEmpty {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("正在扫描已有项目…")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+            } else if let error = store.discoveredProjectsError, store.discoveredProjects.isEmpty {
+                Text("暂时无法读取已有项目：\(error)")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            } else if store.discoveredProjects.isEmpty {
+                Text("没有发现可直接使用的已有项目，可在下方手动填写。")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(store.discoveredProjects) { project in
+                        discoveredProjectRow(project)
+                    }
+                }
+            }
+            HStack(spacing: 8) {
+                Button {
+                    Task { await store.loadDiscoveredProjects(force: true) }
+                } label: {
+                    HStack(spacing: 4) {
+                        if store.discoveredProjectsLoading {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                        Text("刷新")
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(store.discoveredProjectsLoading)
+                Spacer(minLength: 8)
+                Button {
+                    startManualEntry()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "square.and.pencil")
+                        Text("手动新建")
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        } header: {
+            Text("从已有项目 / 工作区选择")
+        } footer: {
+            Text("点选未绑定项目会自动填入标签与主目录，填入后仍可继续手动修改；「手动新建」会清空这些输入。")
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    @ViewBuilder
+    private func discoveredProjectRow(_ project: DiscoveredProject) -> some View {
+        let selected = selectedDiscoveredPath == project.primaryPath
+        let content = VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(project.displayName)
+                    .font(.callout.weight(.semibold))
+                    .lineLimit(1)
+                if project.alreadyBound {
+                    Text("已绑定")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.secondary.opacity(0.14), in: Capsule())
+                } else if selected {
+                    Text("已选择")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.accentColor.opacity(0.14), in: Capsule())
+                }
+                Spacer(minLength: 0)
+            }
+            Text(project.primaryPath)
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+                .truncationMode(.middle)
+                .textSelection(.enabled)
+            HStack(spacing: 4) {
+                ForEach(project.providerLabels, id: \.self) { label in
+                    Text(label)
+                        .font(.caption2.weight(.medium))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.secondary.opacity(0.12), in: Capsule())
+                }
+                if project.alreadyBound, let key = project.boundWorkspaceKey, !key.isEmpty {
+                    Text("→ \(key)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            (selected && !project.alreadyBound)
+                ? Color.accentColor.opacity(0.08)
+                : Color.secondary.opacity(0.06),
+            in: RoundedRectangle(cornerRadius: 10)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10).stroke(
+                (selected && !project.alreadyBound)
+                    ? Color.accentColor.opacity(0.35)
+                    : Color.secondary.opacity(0.14)
+            )
+        )
+        .contentShape(Rectangle())
+
+        if project.alreadyBound {
+            content.opacity(0.65)
+        } else {
+            Button {
+                applyDiscoveredProject(project)
+            } label: {
+                content
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("选择项目 \(project.displayName)")
+        }
+    }
+
+    private func applyDiscoveredProject(_ project: DiscoveredProject) {
+        focusedField = nil
+        selectedDiscoveredPath = project.primaryPath
+        workspaceKey = project.suggestedWorkspaceKey
+        primaryPath = project.primaryPath
+        antigravityProject = project.providerHints["agy"] ?? ""
+    }
+
+    private func startManualEntry() {
+        selectedDiscoveredPath = nil
+        workspaceKey = ""
+        primaryPath = ""
+        antigravityProject = ""
+        focusedField = .workspaceKey
+    }
+
+    private func clearDiscoverySelectionIfEdited(path: String) {
+        guard let selected = selectedDiscoveredPath,
+              let project = store.discoveredProjects.first(where: { project in
+                  project.primaryPath == selected
+              }),
+              path.trimmingCharacters(in: .whitespacesAndNewlines) != project.primaryPath else { return }
+        selectedDiscoveredPath = nil
+    }
+
+    private func clearDiscoverySelectionIfEdited(key: String) {
+        guard let selected = selectedDiscoveredPath,
+              let project = store.discoveredProjects.first(where: { project in
+                  project.primaryPath == selected
+              }),
+              key.trimmingCharacters(in: .whitespacesAndNewlines) != project.suggestedWorkspaceKey else { return }
+        selectedDiscoveredPath = nil
+    }
+
+    #if os(macOS)
+    private func appendExtraPaths(_ urls: [URL]) {
+        var parts = extraPathsText.components(separatedBy: CharacterSet(charactersIn: ",\n"))
+            .map { part in part.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { part in !part.isEmpty }
+        var seen = Set(parts)
+        var changed = false
+        for url in urls {
+            let path = url.path(percentEncoded: false)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !path.isEmpty, seen.insert(path).inserted else { continue }
+            parts.append(path)
+            changed = true
+        }
+        if changed {
+            extraPathsText = parts.joined(separator: "\n")
+        }
+    }
+    #endif
 
     private func fieldCaption(_ text: String) -> some View {
         Text(text)

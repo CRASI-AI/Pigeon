@@ -127,13 +127,33 @@ struct NewMissionSheet: View {
     @State private var title = ""
     @State private var workspaceKey = ""
     @State private var submitting = false
+    @State private var selectedDiscoveredPath: String?
 
     private var existingProjects: [String] {
         var seen = Set<String>()
-        return store.missions
+        let missionKeys = store.missions
             .map { mission in mission.workspaceKey.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { project in !project.isEmpty && seen.insert(project).inserted }
-            .sorted()
+        let bindingKeys = store.workspaceBindings
+            .map { binding in binding.workspaceKey.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { project in !project.isEmpty && seen.insert(project).inserted }
+        return (missionKeys + bindingKeys).sorted()
+    }
+
+    private var unboundDiscoveredProjects: [DiscoveredProject] {
+        let existingKeys = Set(existingProjects)
+        return store.discoveredProjects.filter { project in
+            !project.alreadyBound && !existingKeys.contains(project.suggestedWorkspaceKey)
+        }
+    }
+
+    private var selectedDiscoveredProject: DiscoveredProject? {
+        guard let path = selectedDiscoveredPath else { return nil }
+        return store.discoveredProjects.first { project in project.primaryPath == path }
+    }
+
+    private var hasProjectChoices: Bool {
+        !existingProjects.isEmpty || !unboundDiscoveredProjects.isEmpty
     }
 
     var body: some View {
@@ -142,8 +162,21 @@ struct NewMissionSheet: View {
                 Section {
                     TextField("群聊名称", text: $title, prompt: Text("例如：Pigeon 界面打磨"))
                     TextField("所属项目", text: $workspaceKey, prompt: Text("例如：Pigeon"))
-                    if !existingProjects.isEmpty {
-                        existingProjectPicker
+                    if hasProjectChoices {
+                        projectPicker
+                    } else if store.discoveredProjectsLoading {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("正在扫描已有项目…")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    if let selected = selectedDiscoveredProject {
+                        Text("创建群聊时会自动绑定目录 \(selected.primaryPath)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 } header: {
                     Text("群聊信息")
@@ -161,8 +194,32 @@ struct NewMissionSheet: View {
                     Button {
                         submitting = true
                         Task {
+                            let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+                            var trimmedKey = workspaceKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if let project = selectedDiscoveredProject {
+                                if project.alreadyBound,
+                                   let boundKey = project.boundWorkspaceKey,
+                                   !boundKey.isEmpty,
+                                   store.workspaceBinding(for: trimmedKey) == nil {
+                                    trimmedKey = boundKey
+                                    workspaceKey = boundKey
+                                }
+                                if store.workspaceBinding(for: trimmedKey) == nil {
+                                    let bound = await store.upsertWorkspace(
+                                        workspaceKey: trimmedKey,
+                                        primaryPath: project.primaryPath,
+                                        extraPaths: [],
+                                        providerHints: project.providerHints,
+                                        defaultPermission: .readonly
+                                    )
+                                    if !bound {
+                                        submitting = false
+                                        return
+                                    }
+                                }
+                            }
                             let ok = await store.createMission(
-                                title: title, workspaceKey: workspaceKey, templateRef: "core/0.1"
+                                title: trimmedTitle, workspaceKey: trimmedKey, templateRef: "core/0.1"
                             )
                             submitting = false
                             if ok { dismiss() }
@@ -193,22 +250,55 @@ struct NewMissionSheet: View {
                     Button("取消") { dismiss() }
                 }
             }
+            .task {
+                await store.loadDiscoveredProjects(force: true)
+            }
+            .onChange(of: workspaceKey) { _, newValue in
+                guard let path = selectedDiscoveredPath,
+                      let project = store.discoveredProjects.first(where: { project in
+                          project.primaryPath == path
+                      }) else {
+                    return
+                }
+                if newValue.trimmingCharacters(in: .whitespacesAndNewlines) != project.suggestedWorkspaceKey {
+                    selectedDiscoveredPath = nil
+                }
+            }
         }
         #if os(macOS)
         .frame(minWidth: 440, minHeight: 360)
         #endif
     }
 
-    private var existingProjectPicker: some View {
+    private var projectPicker: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("已有项目")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                Text("已有项目 / 工作区")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer(minLength: 8)
+                Button {
+                    Task { await store.loadDiscoveredProjects(force: true) }
+                } label: {
+                    HStack(spacing: 4) {
+                        if store.discoveredProjectsLoading {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                        }
+                        Text("刷新")
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(store.discoveredProjectsLoading)
+            }
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     ForEach(existingProjects, id: \.self) { project in
                         let selected = workspaceKey.trimmingCharacters(in: .whitespacesAndNewlines) == project
                         Button {
+                            selectedDiscoveredPath = nil
                             workspaceKey = project
                         } label: {
                             Text(project)
@@ -231,9 +321,47 @@ struct NewMissionSheet: View {
                         .buttonStyle(.plain)
                         .accessibilityLabel("选择项目 \(project)")
                     }
+                    ForEach(unboundDiscoveredProjects) { project in
+                        let selected = selectedDiscoveredPath == project.primaryPath
+                        Button {
+                            selectedDiscoveredPath = project.primaryPath
+                            workspaceKey = project.suggestedWorkspaceKey
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(project.displayName)
+                                    .font(.caption.weight(selected ? .semibold : .regular))
+                                    .lineLimit(1)
+                                    .foregroundStyle(selected ? Color.accentColor : Color.primary)
+                                Text(discoveredSourceText(project))
+                                    .font(.caption2)
+                                    .lineLimit(1)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(
+                                selected ? Color.accentColor.opacity(0.14) : Color.secondary.opacity(0.10),
+                                in: RoundedRectangle(cornerRadius: 8)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8).stroke(
+                                    selected ? Color.accentColor.opacity(0.35) : Color.secondary.opacity(0.14),
+                                    lineWidth: 1
+                                )
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("选择未绑定项目 \(project.displayName)")
+                    }
                 }
                 .padding(.vertical, 1)
             }
         }
+    }
+
+    private func discoveredSourceText(_ project: DiscoveredProject) -> String {
+        let labels = project.providerLabels
+        let sources = labels.isEmpty ? "已有项目" : labels.joined(separator: "/")
+        return "未绑定 · \(sources)"
     }
 }

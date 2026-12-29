@@ -3,6 +3,7 @@ package quota
 import (
 	"context"
 	"encoding/json"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +14,18 @@ import (
 
 	"pigeon/internal/protocol"
 )
+
+const (
+	quotaTestHTTPOK           = 200
+	quotaTestHTTPUnauthorized = 401
+	quotaTestHTTPServerError  = 500
+)
+
+type quotaHandlerFunc func(protocol.QuotaResponseWriter, *protocol.QuotaHTTPRequest)
+
+func (f quotaHandlerFunc) ServeHTTP(w protocol.QuotaResponseWriter, r *protocol.QuotaHTTPRequest) {
+	f(w, r)
+}
 
 const agyFixture = `{"command":{"data":{"groups":[
  {"name":"Gemini Models","buckets":[
@@ -549,5 +562,768 @@ func TestAggregatorReconfigureRefreshesNewEntriesAndKeepsSnapshotNonBlocking(t *
 	agg.Reconfigure(nil)
 	if got := agg.Snapshot(); len(got) != 0 {
 		t.Fatalf("empty role table should have no quota cards: %+v", got)
+	}
+}
+
+func quotaWriteFixture(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeDeepSeekCredentialsFixture(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "credentials.yaml")
+	quotaWriteFixture(t, path, content)
+	return path
+}
+
+func writeMiniMaxAuthFixture(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "auth.json")
+	quotaWriteFixture(t, path, content)
+	return path
+}
+
+func miniMaxAuthFixture(t *testing.T, records map[string]any) string {
+	t.Helper()
+	encoded, err := json.Marshal(map[string]any{"records": records})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(encoded)
+}
+
+func miniMaxSuccessPayload() map[string]any {
+	return map[string]any{
+		"model_remains": []map[string]any{{
+			"end_time":                           1800000000000,
+			"weekly_end_time":                    1800000600000,
+			"current_interval_remaining_percent": 73.5,
+			"current_weekly_remaining_percent":   41.0,
+			"current_interval_total_count":       0,
+			"current_interval_usage_count":       0,
+			"current_weekly_total_count":         0,
+			"current_weekly_usage_count":         0,
+			"model_name":                         "general",
+		}},
+		"base_resp": map[string]any{"status_code": 0, "status_msg": "success"},
+	}
+}
+
+type quotaRoundTripFunc func(*protocol.QuotaHTTPRequest) (*protocol.QuotaHTTPResponse, error)
+
+func (f quotaRoundTripFunc) RoundTrip(
+	request *protocol.QuotaHTTPRequest,
+) (*protocol.QuotaHTTPResponse, error) {
+	return f(request)
+}
+
+func TestDeepSeekProviderUsesBearerAndPrefersCNYBalance(t *testing.T) {
+	key := "fixture-deepseek-key"
+	cnyAmount := "42.50"
+	usdAmount := "7.25"
+	credentials := "version: 1\nrefs:\n  OTHER: fixture-other\n  DEEPSEEK_API_KEY: \"" + key + "\"\n"
+	path := writeDeepSeekCredentialsFixture(t, credentials)
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var gotAuth, gotAccept, gotPath string
+	srv := httptest.NewServer(quotaHandlerFunc(func(w protocol.QuotaResponseWriter, r *protocol.QuotaHTTPRequest) {
+		mu.Lock()
+		gotAuth, gotAccept, gotPath = r.Header.Get("Authorization"), r.Header.Get("Accept"), r.URL.Path
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"is_available": true,
+			"balance_infos": []map[string]any{
+				{"currency": "USD", "total_balance": usdAmount},
+				{"currency": "CNY", "total_balance": cnyAmount},
+			},
+		})
+	}))
+	defer srv.Close()
+	s := NewDeepSeekProvider(DeepSeekOptions{
+		CredentialsFile: path,
+		Endpoint:        srv.URL + "/user/balance",
+		HTTPClient:      srv.Client(),
+	}).Snapshot(context.Background())
+	if s.Status != protocol.QuotaStatusOK || s.Balance == nil || s.Currency != "CNY" ||
+		s.Source != "deepseek-api" || s.Provider != "deepseek" ||
+		len(s.Windows) != 0 || s.SampledAt == "" || s.Note != "" {
+		t.Fatalf("unexpected deepseek snapshot status=%q note=%q windows=%d", s.Status, s.Note, len(s.Windows))
+	}
+	wantAmount := 42.5
+	if *s.Balance != wantAmount {
+		t.Fatal("deepseek snapshot did not keep the expected fixture amount")
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(before) {
+		t.Fatal("deepseek credentials fixture changed")
+	}
+	mu.Lock()
+	auth, accept, pathSeen := gotAuth, gotAccept, gotPath
+	mu.Unlock()
+	if auth != "Bearer "+key {
+		t.Fatal("deepseek request did not carry the fixture key")
+	}
+	if accept != "application/json" || pathSeen != "/user/balance" {
+		t.Fatalf("deepseek request headers/path = %q %q", accept, pathSeen)
+	}
+}
+
+func TestDeepSeekProviderCredentialVariantsAndFirstCurrencyFallback(t *testing.T) {
+	key := "fixture-deepseek-key"
+	numericTotal := 19.0
+	var mu sync.Mutex
+	var auth string
+	var requests atomic.Int64
+	srv := httptest.NewServer(quotaHandlerFunc(func(w protocol.QuotaResponseWriter, r *protocol.QuotaHTTPRequest) {
+		requests.Add(1)
+		mu.Lock()
+		auth = r.Header.Get("Authorization")
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"is_available": true,
+			"balance_infos": []map[string]any{{
+				"currency":      "USD",
+				"total_balance": numericTotal,
+			}},
+		})
+	}))
+	defer srv.Close()
+	cases := []struct {
+		name             string
+		body             string
+		wantUnconfigured bool
+	}{
+		{"unquoted", "refs:\n  DEEPSEEK_API_KEY: " + key + "\n", false},
+		{"single quoted with spaces", "refs:\n  DEEPSEEK_API_KEY :  ' " + key + " '  # trailing\n", false},
+		{"quoted key and value", "refs:\n  \"DEEPSEEK_API_KEY\": \"" + key + "\"\n", false},
+		{"double quoted with spaces", "refs:\n  DEEPSEEK_API_KEY:\t\" " + key + " \"\n", false},
+		{"other section only", "records:\n  DEEPSEEK_API_KEY: " + key + "\n", true},
+		{"missing key", "refs:\n  OTHER: " + key + "\n", true},
+		{"empty value", "refs:\n  DEEPSEEK_API_KEY:\n", true},
+		{"null value", "refs:\n  DEEPSEEK_API_KEY: null\n", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeDeepSeekCredentialsFixture(t, tc.body)
+			before := requests.Load()
+			s := NewDeepSeekProvider(DeepSeekOptions{
+				CredentialsFile: path,
+				Endpoint:        srv.URL,
+				HTTPClient:      srv.Client(),
+			}).Snapshot(context.Background())
+			if tc.wantUnconfigured {
+				if s.Status != protocol.QuotaStatusUnconfigured || s.Balance != nil ||
+					s.Currency != "" || len(s.Windows) != 0 || s.Note == "" {
+					t.Fatalf("unexpected unconfigured snapshot status=%q note=%q", s.Status, s.Note)
+				}
+				if requests.Load() != before {
+					t.Fatal("unconfigured credentials triggered a request")
+				}
+				return
+			}
+			if s.Status != protocol.QuotaStatusOK || s.Balance == nil ||
+				*s.Balance != numericTotal || s.Currency != "USD" {
+				t.Fatalf("unexpected fallback snapshot status=%q currency=%q note=%q",
+					s.Status, s.Currency, s.Note)
+			}
+			mu.Lock()
+			got := auth
+			mu.Unlock()
+			if got != "Bearer "+key {
+				t.Fatal("deepseek credential variant was not sent as the bearer key")
+			}
+			if requests.Load() != before+1 {
+				t.Fatal("configured credential did not trigger exactly one request")
+			}
+		})
+	}
+}
+
+func TestDeepSeekProviderMissingOrUnreadableCredentialsIsHonest(t *testing.T) {
+	missingPath := filepath.Join(t.TempDir(), "absent.yaml")
+	s := NewDeepSeekProvider(DeepSeekOptions{CredentialsFile: missingPath}).Snapshot(context.Background())
+	if s.Status != protocol.QuotaStatusUnconfigured || len(s.Windows) != 0 ||
+		s.Balance != nil || s.Currency != "" || s.Note == "" {
+		t.Fatalf("missing credentials status=%q note=%q", s.Status, s.Note)
+	}
+	directoryPath := t.TempDir()
+	s = NewDeepSeekProvider(DeepSeekOptions{CredentialsFile: directoryPath}).Snapshot(context.Background())
+	if s.Status != protocol.QuotaStatusUnavailable || s.Note == "" {
+		t.Fatalf("unreadable credentials status=%q note=%q", s.Status, s.Note)
+	}
+}
+
+func TestDeepSeekProviderHTTPAndDecodeFailuresAreSanitized(t *testing.T) {
+	key := "fixture-deepseek-key"
+	path := writeDeepSeekCredentialsFixture(t, "refs:\n  DEEPSEEK_API_KEY: \""+key+"\"\n")
+	leak := "upstream-secret-body"
+	cases := []struct {
+		name       string
+		status     int
+		body       string
+		wantInNote string
+	}{
+		{"unauthorized", quotaTestHTTPUnauthorized, leak, "HTTP 401"},
+		{"server error", quotaTestHTTPServerError, leak, "HTTP 500"},
+		{"invalid json", quotaTestHTTPOK, "{not-json", "not valid JSON"},
+		{"empty balances", quotaTestHTTPOK, `{"is_available":true,"balance_infos":[]}`, "balance information"},
+		{"invalid amount", quotaTestHTTPOK, `{"is_available":true,"balance_infos":[{"currency":"CNY","total_balance":"not-a-number"}]}`, "balance information"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(quotaHandlerFunc(func(w protocol.QuotaResponseWriter, r *protocol.QuotaHTTPRequest) {
+				if tc.status != quotaTestHTTPOK {
+					w.WriteHeader(tc.status)
+				}
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			s := NewDeepSeekProvider(DeepSeekOptions{
+				CredentialsFile: path,
+				Endpoint:        srv.URL,
+				HTTPClient:      srv.Client(),
+			}).Snapshot(context.Background())
+			if s.Status != protocol.QuotaStatusUnavailable || s.Balance != nil ||
+				len(s.Windows) != 0 || !strings.Contains(s.Note, tc.wantInNote) {
+				t.Fatalf("failure status=%q note=%q", s.Status, s.Note)
+			}
+			if strings.Contains(s.Note, key) || strings.Contains(s.Note, leak) {
+				t.Fatalf("failure note leaked sensitive fixture data: %q", s.Note)
+			}
+		})
+	}
+}
+
+func TestDeepSeekProviderNetworkFailureAndTimeoutAreSanitized(t *testing.T) {
+	key := "fixture-deepseek-key"
+	path := writeDeepSeekCredentialsFixture(t, "refs:\n  DEEPSEEK_API_KEY: \""+key+"\"\n")
+	closed := httptest.NewServer(quotaHandlerFunc(func(protocol.QuotaResponseWriter, *protocol.QuotaHTTPRequest) {}))
+	endpoint := closed.URL
+	client := closed.Client()
+	closed.Close()
+	s := NewDeepSeekProvider(DeepSeekOptions{
+		CredentialsFile: path,
+		Endpoint:        endpoint,
+		HTTPClient:      client,
+	}).Snapshot(context.Background())
+	if s.Status != protocol.QuotaStatusUnavailable || s.Note == "" ||
+		strings.Contains(s.Note, key) {
+		t.Fatalf("network failure status=%q note=%q", s.Status, s.Note)
+	}
+
+	release := make(chan struct{})
+	srv := httptest.NewServer(quotaHandlerFunc(func(w protocol.QuotaResponseWriter, r *protocol.QuotaHTTPRequest) {
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer func() {
+		close(release)
+		srv.Close()
+	}()
+	start := time.Now()
+	s = NewDeepSeekProvider(DeepSeekOptions{
+		CredentialsFile: path,
+		Endpoint:        srv.URL,
+		Timeout:         30 * time.Millisecond,
+		HTTPClient:      srv.Client(),
+	}).Snapshot(context.Background())
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("deepseek timeout took %v", elapsed)
+	}
+	if s.Status != protocol.QuotaStatusUnavailable || !strings.Contains(s.Note, "timed out") ||
+		strings.Contains(s.Note, key) {
+		t.Fatalf("timeout status=%q note=%q", s.Status, s.Note)
+	}
+}
+
+func TestQuotaSnapshotCurrencyJSONFieldIsOptional(t *testing.T) {
+	amount := 3.0
+	withCurrency := protocol.QuotaSnapshot{
+		Slot: "executor", Provider: "deepseek", Status: protocol.QuotaStatusOK,
+		Windows: []protocol.QuotaWindow{}, Balance: &amount, Currency: "CNY",
+		Source: "deepseek-api",
+	}
+	encoded, err := json.Marshal(withCurrency)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(encoded), `"currency":"CNY"`) {
+		t.Fatalf("currency was omitted from snapshot JSON: %s", encoded)
+	}
+	withoutCurrency := protocol.QuotaSnapshot{
+		Slot: "executor", Provider: "deepseek", Status: protocol.QuotaStatusUnconfigured,
+		Windows: []protocol.QuotaWindow{}, Source: "deepseek-api",
+	}
+	encoded, err = json.Marshal(withoutCurrency)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), `"currency"`) {
+		t.Fatalf("empty currency should stay omitted: %s", encoded)
+	}
+}
+
+func TestMiniMaxProviderUsesNewestTokenAndGeneralWindows(t *testing.T) {
+	olderToken := "fixture-minimax-older-token"
+	newerToken := "fixture-minimax-newer-token"
+	authContent := miniMaxAuthFixture(t, map[string]any{
+		"older": map[string]any{
+			"accessToken": olderToken, "expiresAtMs": 1000, "generation": 9,
+		},
+		"newer": map[string]any{
+			"accessToken": newerToken, "expiresAtMs": 2000, "generation": 1,
+		},
+		"blank": map[string]any{
+			"accessToken": "   ", "expiresAtMs": 9999, "generation": 99,
+		},
+	})
+	path := writeMiniMaxAuthFixture(t, authContent)
+	intervalEnd := int64(1800000000000)
+	weeklyEnd := int64(1800000600000)
+	intervalPercent := 73.5
+	weeklyPercent := 41.0
+	var mu sync.Mutex
+	var gotAuth, gotAccept string
+	srv := httptest.NewServer(quotaHandlerFunc(func(w protocol.QuotaResponseWriter, r *protocol.QuotaHTTPRequest) {
+		mu.Lock()
+		gotAuth, gotAccept = r.Header.Get("Authorization"), r.Header.Get("Accept")
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"model_remains": []map[string]any{
+				{
+					"model_name":                         "other",
+					"current_interval_remaining_percent": 1.0,
+					"current_weekly_remaining_percent":   2.0,
+				},
+				{
+					"model_name":                         "general",
+					"end_time":                           intervalEnd,
+					"weekly_end_time":                    weeklyEnd,
+					"current_interval_remaining_percent": intervalPercent,
+					"current_weekly_remaining_percent":   weeklyPercent,
+					"current_interval_total_count":       0,
+					"current_interval_usage_count":       0,
+					"current_weekly_total_count":         0,
+					"current_weekly_usage_count":         0,
+				},
+			},
+			"base_resp": map[string]any{"status_code": 0, "status_msg": "success"},
+		})
+	}))
+	defer srv.Close()
+	s := NewMiniMaxProvider(MiniMaxOptions{
+		AuthFile:   path,
+		Endpoint:   srv.URL,
+		HTTPClient: srv.Client(),
+	}).Snapshot(context.Background())
+	if s.Status != protocol.QuotaStatusOK || s.Provider != "minimax" ||
+		s.Source != "minimax-api" || len(s.Windows) != 2 ||
+		s.Balance != nil || s.Currency != "" || s.SampledAt == "" {
+		t.Fatalf("unexpected minimax snapshot status=%q note=%q windows=%d",
+			s.Status, s.Note, len(s.Windows))
+	}
+	wantIntervalReset := time.UnixMilli(intervalEnd).UTC().Format(time.RFC3339)
+	wantWeeklyReset := time.UnixMilli(weeklyEnd).UTC().Format(time.RFC3339)
+	first, second := s.Windows[0], s.Windows[1]
+	if first.Name != "5h" || first.RemainingPercent != intervalPercent ||
+		first.ResetsAt != wantIntervalReset {
+		t.Fatalf("unexpected minimax interval window: %+v", first)
+	}
+	if second.Name != "weekly" || second.RemainingPercent != weeklyPercent ||
+		second.ResetsAt != wantWeeklyReset {
+		t.Fatalf("unexpected minimax weekly window: %+v", second)
+	}
+	mu.Lock()
+	authHeader, accept := gotAuth, gotAccept
+	mu.Unlock()
+	if authHeader != "Bearer "+newerToken {
+		t.Fatal("minimax request did not carry the newest fixture token")
+	}
+	if accept != "application/json" {
+		t.Fatalf("minimax Accept = %q", accept)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != authContent {
+		t.Fatal("minimax auth fixture changed")
+	}
+}
+
+func TestMiniMaxProviderTokenSelectionUsesExpiryThenGeneration(t *testing.T) {
+	tokenA := "fixture-minimax-token-a"
+	tokenB := "fixture-minimax-token-b"
+	tokenC := "fixture-minimax-token-c"
+	cases := []struct {
+		name    string
+		records map[string]any
+		want    string
+	}{
+		{
+			"expiry wins over generation",
+			map[string]any{
+				"a": map[string]any{"accessToken": tokenA, "expiresAtMs": 1000, "generation": 90},
+				"b": map[string]any{"accessToken": tokenB, "expiresAtMs": 2000, "generation": 1},
+			},
+			tokenB,
+		},
+		{
+			"generation breaks equal expiry",
+			map[string]any{
+				"a": map[string]any{"accessToken": tokenA, "expiresAtMs": 3000, "generation": 4},
+				"c": map[string]any{"accessToken": tokenC, "expiresAtMs": 3000, "generation": 8},
+			},
+			tokenC,
+		},
+		{
+			"generation fallback without expiry",
+			map[string]any{
+				"a": map[string]any{"accessToken": tokenA, "generation": 3},
+				"c": map[string]any{"accessToken": tokenC, "generation": 11},
+			},
+			tokenC,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeMiniMaxAuthFixture(t, miniMaxAuthFixture(t, tc.records))
+			var mu sync.Mutex
+			var authHeader string
+			srv := httptest.NewServer(quotaHandlerFunc(func(w protocol.QuotaResponseWriter, r *protocol.QuotaHTTPRequest) {
+				mu.Lock()
+				authHeader = r.Header.Get("Authorization")
+				mu.Unlock()
+				_ = json.NewEncoder(w).Encode(miniMaxSuccessPayload())
+			}))
+			defer srv.Close()
+			s := NewMiniMaxProvider(MiniMaxOptions{
+				AuthFile: path, Endpoint: srv.URL, HTTPClient: srv.Client(),
+			}).Snapshot(context.Background())
+			if s.Status != protocol.QuotaStatusOK || len(s.Windows) != 2 {
+				t.Fatalf("token selection snapshot status=%q note=%q", s.Status, s.Note)
+			}
+			mu.Lock()
+			got := authHeader
+			mu.Unlock()
+			if got != "Bearer "+tc.want {
+				t.Fatal("minimax request did not carry the expected fixture token")
+			}
+		})
+	}
+}
+
+func TestMiniMaxProviderFallsBackToCountsClampsAndOmitsUnknownWindows(t *testing.T) {
+	token := "fixture-minimax-token"
+	path := writeMiniMaxAuthFixture(t, miniMaxAuthFixture(t, map[string]any{
+		"one": map[string]any{"accessToken": token, "expiresAtMs": 2000, "generation": 1},
+	}))
+	cases := []struct {
+		name       string
+		entry      map[string]any
+		wantStatus string
+		wantNames  []string
+		wantPcts   []float64
+	}{
+		{
+			name: "count fallback",
+			entry: map[string]any{
+				"model_name":                   "general",
+				"current_interval_total_count": 200,
+				"current_interval_usage_count": 50,
+				"current_weekly_total_count":   100,
+				"current_weekly_usage_count":   80,
+				"end_time":                     0,
+				"weekly_end_time":              0,
+			},
+			wantStatus: protocol.QuotaStatusOK,
+			wantNames:  []string{"5h", "weekly"},
+			wantPcts:   []float64{75, 20},
+		},
+		{
+			name: "percent clamp",
+			entry: map[string]any{
+				"model_name":                         "general",
+				"current_interval_remaining_percent": 150.0,
+				"current_weekly_remaining_percent":   -12.5,
+			},
+			wantStatus: protocol.QuotaStatusOK,
+			wantNames:  []string{"5h", "weekly"},
+			wantPcts:   []float64{100, 0},
+		},
+		{
+			name: "zero percent is preserved",
+			entry: map[string]any{
+				"model_name":                         "general",
+				"current_interval_remaining_percent": 0.0,
+				"current_interval_total_count":       100,
+				"current_interval_usage_count":       0,
+				"current_weekly_remaining_percent":   nil,
+				"current_weekly_total_count":         100,
+				"current_weekly_usage_count":         0,
+			},
+			wantStatus: protocol.QuotaStatusOK,
+			wantNames:  []string{"5h", "weekly"},
+			wantPcts:   []float64{0, 100},
+		},
+		{
+			name: "first entry fallback",
+			entry: map[string]any{
+				"model_name":                         "other",
+				"current_interval_remaining_percent": 55.0,
+			},
+			wantStatus: protocol.QuotaStatusOK,
+			wantNames:  []string{"5h"},
+			wantPcts:   []float64{55},
+		},
+		{
+			name: "no remaining information",
+			entry: map[string]any{
+				"model_name":                   "general",
+				"current_interval_total_count": 0,
+				"current_weekly_total_count":   0,
+			},
+			wantStatus: protocol.QuotaStatusUnavailable,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := map[string]any{
+				"model_remains": []map[string]any{tc.entry},
+				"base_resp":     map[string]any{"status_code": 0, "status_msg": "success"},
+			}
+			srv := httptest.NewServer(quotaHandlerFunc(func(w protocol.QuotaResponseWriter, r *protocol.QuotaHTTPRequest) {
+				_ = json.NewEncoder(w).Encode(payload)
+			}))
+			defer srv.Close()
+			s := NewMiniMaxProvider(MiniMaxOptions{
+				AuthFile: path, Endpoint: srv.URL, HTTPClient: srv.Client(),
+			}).Snapshot(context.Background())
+			if s.Status != tc.wantStatus {
+				t.Fatalf("window fallback status=%q note=%q", s.Status, s.Note)
+			}
+			if len(s.Windows) != len(tc.wantNames) {
+				t.Fatalf("window fallback count=%d want=%d note=%q",
+					len(s.Windows), len(tc.wantNames), s.Note)
+			}
+			for i, name := range tc.wantNames {
+				if s.Windows[i].Name != name || s.Windows[i].RemainingPercent != tc.wantPcts[i] {
+					t.Fatalf("window fallback entry=%d name=%q pct=%v",
+						i, s.Windows[i].Name, s.Windows[i].RemainingPercent)
+				}
+			}
+			if tc.name == "count fallback" {
+				for _, window := range s.Windows {
+					if window.ResetsAt != "" {
+						t.Fatalf("zero reset time should stay empty: %+v", window)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestMiniMaxProviderRejectsNonZeroBaseResponseAndMissingStatus(t *testing.T) {
+	token := "fixture-minimax-token"
+	path := writeMiniMaxAuthFixture(t, miniMaxAuthFixture(t, map[string]any{
+		"one": map[string]any{"accessToken": token, "expiresAtMs": 2000, "generation": 1},
+	}))
+	cases := []struct {
+		name       string
+		payload    map[string]any
+		wantInNote string
+	}{
+		{
+			"login expired",
+			map[string]any{
+				"base_resp": map[string]any{
+					"status_code": 1004, "status_msg": token + " upstream-secret",
+				},
+			},
+			"login expired",
+		},
+		{
+			"numeric error",
+			map[string]any{
+				"base_resp": map[string]any{
+					"status_code": 1001, "status_msg": "upstream-secret",
+				},
+			},
+			"error status 1001",
+		},
+		{"missing base response", map[string]any{"model_remains": []any{}}, "status code"},
+		{
+			"missing status code",
+			map[string]any{"base_resp": map[string]any{"status_msg": "success"}},
+			"status code",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(quotaHandlerFunc(func(w protocol.QuotaResponseWriter, r *protocol.QuotaHTTPRequest) {
+				_ = json.NewEncoder(w).Encode(tc.payload)
+			}))
+			defer srv.Close()
+			s := NewMiniMaxProvider(MiniMaxOptions{
+				AuthFile: path, Endpoint: srv.URL, HTTPClient: srv.Client(),
+			}).Snapshot(context.Background())
+			if s.Status != protocol.QuotaStatusUnavailable || len(s.Windows) != 0 ||
+				!strings.Contains(s.Note, tc.wantInNote) {
+				t.Fatalf("base response failure status=%q note=%q", s.Status, s.Note)
+			}
+			if strings.Contains(s.Note, token) || strings.Contains(s.Note, "upstream-secret") {
+				t.Fatalf("base response failure note leaked sensitive fixture data: %q", s.Note)
+			}
+		})
+	}
+}
+
+func TestMiniMaxProviderMissingOrTokenlessAuthIsUnconfigured(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "auth.json")
+	s := NewMiniMaxProvider(MiniMaxOptions{AuthFile: missing}).Snapshot(context.Background())
+	if s.Status != protocol.QuotaStatusUnconfigured || len(s.Windows) != 0 ||
+		s.Balance != nil || s.Note == "" {
+		t.Fatalf("missing auth status=%q note=%q", s.Status, s.Note)
+	}
+	tokenless := writeMiniMaxAuthFixture(t, miniMaxAuthFixture(t, map[string]any{
+		"one": map[string]any{"accessToken": "   ", "expiresAtMs": 2000},
+		"two": map[string]any{"generation": 3},
+	}))
+	s = NewMiniMaxProvider(MiniMaxOptions{AuthFile: tokenless}).Snapshot(context.Background())
+	if s.Status != protocol.QuotaStatusUnconfigured || len(s.Windows) != 0 || s.Note == "" {
+		t.Fatalf("tokenless auth status=%q note=%q", s.Status, s.Note)
+	}
+	malformed := writeMiniMaxAuthFixture(t, `{"records":`)
+	s = NewMiniMaxProvider(MiniMaxOptions{AuthFile: malformed}).Snapshot(context.Background())
+	if s.Status != protocol.QuotaStatusUnavailable ||
+		!strings.Contains(s.Note, "not valid JSON") {
+		t.Fatalf("malformed auth status=%q note=%q", s.Status, s.Note)
+	}
+}
+
+func TestMiniMaxProviderHTTPAndDecodeFailuresAreSanitized(t *testing.T) {
+	token := "fixture-minimax-token"
+	path := writeMiniMaxAuthFixture(t, miniMaxAuthFixture(t, map[string]any{
+		"one": map[string]any{"accessToken": token, "expiresAtMs": 2000},
+	}))
+	cases := []struct {
+		name       string
+		status     int
+		body       string
+		wantInNote string
+	}{
+		{"unauthorized", quotaTestHTTPUnauthorized, token + " upstream-secret", "HTTP 401"},
+		{"invalid json", quotaTestHTTPOK, "{not-json", "not valid JSON"},
+		{
+			"empty models",
+			quotaTestHTTPOK,
+			`{"base_resp":{"status_code":0,"status_msg":"success"},"model_remains":[]}`,
+			"no quota windows",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(quotaHandlerFunc(func(w protocol.QuotaResponseWriter, r *protocol.QuotaHTTPRequest) {
+				if tc.status != quotaTestHTTPOK {
+					w.WriteHeader(tc.status)
+				}
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer srv.Close()
+			s := NewMiniMaxProvider(MiniMaxOptions{
+				AuthFile: path, Endpoint: srv.URL, HTTPClient: srv.Client(),
+			}).Snapshot(context.Background())
+			if s.Status != protocol.QuotaStatusUnavailable || len(s.Windows) != 0 ||
+				!strings.Contains(s.Note, tc.wantInNote) {
+				t.Fatalf("http failure status=%q note=%q", s.Status, s.Note)
+			}
+			if strings.Contains(s.Note, token) || strings.Contains(s.Note, "upstream-secret") {
+				t.Fatalf("http failure note leaked sensitive fixture data: %q", s.Note)
+			}
+		})
+	}
+}
+
+func TestMiniMaxProviderDefaultsChooseRegionAuthAndEndpoint(t *testing.T) {
+	cnToken := "fixture-minimax-cn-token"
+	globalToken := "fixture-minimax-global-token"
+	cases := []struct {
+		name        string
+		writeCN     bool
+		writeGlobal bool
+		wantToken   string
+		wantHost    string
+	}{
+		{"cn preferred when both exist", true, true, cnToken, "api.minimaxi.com"},
+		{"global fallback when cn absent", false, true, globalToken, "api.minimax.io"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			cnPath := filepath.Join(home, ".minimax", "auth", "prod", "cn", "mcode-public", "auth.json")
+			globalPath := filepath.Join(home, ".minimax", "auth", "prod", "global", "mcode-public", "auth.json")
+			if tc.writeCN {
+				quotaWriteFixture(t, cnPath, miniMaxAuthFixture(t, map[string]any{
+					"cn": map[string]any{"accessToken": cnToken, "expiresAtMs": 2000},
+				}))
+			}
+			if tc.writeGlobal {
+				quotaWriteFixture(t, globalPath, miniMaxAuthFixture(t, map[string]any{
+					"global": map[string]any{"accessToken": globalToken, "expiresAtMs": 2000},
+				}))
+			}
+			var mu sync.Mutex
+			var gotHost, gotAuth, gotPath string
+			srv := httptest.NewServer(quotaHandlerFunc(func(w protocol.QuotaResponseWriter, r *protocol.QuotaHTTPRequest) {
+				mu.Lock()
+				gotAuth = r.Header.Get("Authorization")
+				mu.Unlock()
+				_ = json.NewEncoder(w).Encode(miniMaxSuccessPayload())
+			}))
+			defer srv.Close()
+			targetHost := strings.TrimPrefix(srv.URL, "http://")
+			client := protocol.NewQuotaHTTPClient()
+			client.Transport = quotaRoundTripFunc(func(req *protocol.QuotaHTTPRequest) (*protocol.QuotaHTTPResponse, error) {
+				mu.Lock()
+				gotHost, gotPath = req.URL.Host, req.URL.Path
+				mu.Unlock()
+				clone := req.Clone(req.Context())
+				clone.URL.Scheme = "http"
+				clone.URL.Host = targetHost
+				return protocol.QuotaDefaultTransport().RoundTrip(clone)
+			})
+			s := NewMiniMaxProvider(MiniMaxOptions{HTTPClient: client}).Snapshot(context.Background())
+			if s.Status != protocol.QuotaStatusOK || len(s.Windows) != 2 {
+				t.Fatalf("default auth snapshot status=%q note=%q", s.Status, s.Note)
+			}
+			mu.Lock()
+			host, authHeader, path := gotHost, gotAuth, gotPath
+			mu.Unlock()
+			if host != tc.wantHost {
+				t.Fatalf("default minimax endpoint host=%q want=%q", host, tc.wantHost)
+			}
+			if path != "/v1/api/openplatform/coding_plan/remains" {
+				t.Fatalf("default minimax endpoint path=%q", path)
+			}
+			if authHeader != "Bearer "+tc.wantToken {
+				t.Fatal("minimax request did not carry the regional fixture token")
+			}
+		})
 	}
 }

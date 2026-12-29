@@ -124,13 +124,31 @@ private struct QuotaSlotCard: View {
                     Text("云端订阅额度暂未开放")
                         .font(.callout.weight(.semibold))
                         .foregroundStyle(.secondary)
-                } else if quota.windows.isEmpty {
-                    Text("暂未读取到云端额度窗口")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
                 } else {
-                    ForEach(Array(quota.windows.enumerated()), id: \.offset) { _, window in
-                        QuotaWindowRow(window: window)
+                    if let balance = quota.balance {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text("官方余额")
+                                .font(.callout.weight(.semibold))
+                            Spacer(minLength: 8)
+                            Text(HumanPresentation.quotaBalanceText(balance, currency: quota.currency))
+                                .font(.callout.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(.primary)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                    }
+                    if quota.windows.isEmpty {
+                        if quota.balance == nil {
+                            Text("暂未读取到云端额度窗口")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                        }
+                    } else {
+                        ForEach(Array(quota.windows.enumerated()), id: \.offset) { _, window in
+                            QuotaWindowRow(window: window)
+                        }
                     }
                 }
                 if let friendlyNote = HumanPresentation.friendlyQuotaNote(quota.note) {

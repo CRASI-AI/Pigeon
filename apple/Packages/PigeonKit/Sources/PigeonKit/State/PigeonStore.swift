@@ -54,6 +54,9 @@ public final class PigeonStore: ObservableObject {
     @Published public private(set) var workspaceSessionsByKey: [String: [WorkspaceSessionRef]] = [:]
     @Published public private(set) var workspaceSessionsLoadingKey: String?
     @Published public private(set) var workspaceSessionsError: String?
+    @Published public private(set) var discoveredProjects: [DiscoveredProject] = []
+    @Published public private(set) var discoveredProjectsLoading = false
+    @Published public private(set) var discoveredProjectsError: String?
     @Published public private(set) var workspaceTelemetryByKey: [String: TelemetryList] = [:]
     @Published public private(set) var workspaceTelemetryError: String?
     @Published public private(set) var lastErrorMessage: String?
@@ -79,6 +82,7 @@ public final class PigeonStore: ObservableObject {
     private var apnsDeviceToken: String?
     private var uploadedAPNSToken: String?
     private var isUploadingAPNSToken = false
+    private var discoveredProjectsLoaded = false
 
     private let http: any PigeonHTTPTransport
     private let ws: any PigeonWSStreaming
@@ -232,6 +236,7 @@ public final class PigeonStore: ObservableObject {
         startSyncLoop()
         uploadedAPNSToken = nil
         Task { [weak self] in await self?.uploadAPNSTokenIfPossible() }
+        Task { [weak self] in await self?.loadDiscoveredProjects() }
     }
 
     /// Pair with a one-time code: POST /v0/pair/complete. The returned bearer
@@ -275,6 +280,10 @@ public final class PigeonStore: ObservableObject {
             workspaceSessionsByKey = [:]
             workspaceSessionsLoadingKey = nil
             workspaceSessionsError = nil
+            discoveredProjects = []
+            discoveredProjectsLoading = false
+            discoveredProjectsError = nil
+            discoveredProjectsLoaded = false
             workspaceTelemetryByKey = [:]
             workspaceTelemetryError = nil
             lastSyncedAt = nil
@@ -313,6 +322,10 @@ public final class PigeonStore: ObservableObject {
         workspaceSessionsByKey = [:]
         workspaceSessionsLoadingKey = nil
         workspaceSessionsError = nil
+        discoveredProjects = []
+        discoveredProjectsLoading = false
+        discoveredProjectsError = nil
+        discoveredProjectsLoaded = false
         workspaceTelemetryByKey = [:]
         workspaceTelemetryError = nil
         pendingNavigationMissionID = nil
@@ -614,6 +627,7 @@ public final class PigeonStore: ObservableObject {
             case .hello:
                 connectionState = .online
                 lastErrorMessage = nil
+                Task { [weak self] in await self?.loadDiscoveredProjects() }
             case .events:
                 connectionState = .online
                 lastSyncedAt = Date()
@@ -643,6 +657,10 @@ public final class PigeonStore: ObservableObject {
         workspaceSessionsByKey = [:]
         workspaceSessionsLoadingKey = nil
         workspaceSessionsError = nil
+        discoveredProjects = []
+        discoveredProjectsLoading = false
+        discoveredProjectsError = nil
+        discoveredProjectsLoaded = false
         workspaceTelemetryByKey = [:]
         workspaceTelemetryError = nil
         lastSyncedAt = nil
@@ -1203,6 +1221,27 @@ public final class PigeonStore: ObservableObject {
             handleUnauthorized()
         } catch {
             workspaceSessionsError = Self.message(for: error)
+        }
+    }
+
+    /// Fetch existing local projects/workspaces discovered read-only on the
+    /// Hub machine. Results are cached in memory; callers that are about to
+    /// bind a project pass `force: true` so already-bound markers stay fresh.
+    public func loadDiscoveredProjects(force: Bool = false) async {
+        guard connectionState != .unpaired, connectionState != .revoked else { return }
+        guard !discoveredProjectsLoading else { return }
+        if !force, discoveredProjectsLoaded { return }
+        discoveredProjectsLoading = true
+        discoveredProjectsError = nil
+        defer { discoveredProjectsLoading = false }
+        do {
+            let list = try await http.fetchDiscoveredProjects()
+            discoveredProjects = list.projects
+            discoveredProjectsLoaded = true
+        } catch let error as PigeonClientError where error.isUnauthorized {
+            handleUnauthorized()
+        } catch {
+            discoveredProjectsError = Self.message(for: error)
         }
     }
 

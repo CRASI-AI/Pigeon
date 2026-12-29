@@ -286,6 +286,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /v0/missions/{id}/messages", s.authed(s.handleMissionMessages))
 	mux.HandleFunc("GET /v0/missions/{id}/telemetry", s.authed(s.handleMissionTelemetry))
 	mux.HandleFunc("GET /v0/workspaces/{key}/sessions", s.authed(s.handleWorkspaceSessions))
+	mux.HandleFunc("GET /v0/discovery/projects", s.authed(s.handleDiscoveredProjects))
 	mux.HandleFunc("GET /v0/artifacts/{id}", s.authed(s.handleArtifact))
 	mux.HandleFunc("GET /v0/quotas", s.authed(s.handleQuotas))
 	mux.HandleFunc("GET /v0/telemetry", s.authed(s.handleTelemetry))
@@ -532,6 +533,31 @@ func (s *Server) handleWorkspaceSessions(w http.ResponseWriter, r *http.Request,
 		if discoverErr == nil {
 			out = discovered
 		}
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleDiscoveredProjects(w http.ResponseWriter, r *http.Request, _ protocol.DeviceView) {
+	out := protocol.DiscoveredProjectList{
+		V: protocol.Version, GeneratedAt: time.Now().UTC().Format(time.RFC3339),
+		Projects: []protocol.DiscoveredProject{},
+	}
+	if s.discovery == nil {
+		writeJSON(w, http.StatusOK, out)
+		return
+	}
+	bindings, err := s.hub.ListWorkspaceBindings(r.Context())
+	if err != nil {
+		writeProtocolError(w, err)
+		return
+	}
+	projects, err := s.discovery.DiscoverProjects(r.Context(), bindings)
+	if err != nil {
+		writeProtocolError(w, err)
+		return
+	}
+	if projects != nil {
+		out.Projects = projects
 	}
 	writeJSON(w, http.StatusOK, out)
 }

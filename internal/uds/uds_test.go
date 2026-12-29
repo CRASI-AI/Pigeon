@@ -10,9 +10,11 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"pigeon/internal/apns"
 	"pigeon/internal/core"
 	"pigeon/internal/protocol"
 	"pigeon/internal/store"
@@ -205,6 +207,293 @@ func TestUDSAdminAndRPCBusinessFlow(t *testing.T) {
 	var malformed protocol.Receipt
 	if err := json.Unmarshal(body, &malformed); err != nil || malformed.Error == nil || malformed.Error.Code != protocol.CodeInvalidJSON {
 		t.Fatalf("malformed RPC response=%s err=%v", body, err)
+	}
+}
+
+func waitUDSReportPush(t *testing.T, ch <-chan protocol.EventView) protocol.EventView {
+	t.Helper()
+	select {
+	case evt := <-ch:
+		return evt
+	case <-time.After(2 * time.Second):
+		t.Fatal("APNs push hook was not invoked")
+		return protocol.EventView{}
+	}
+}
+
+func TestUDSAdminReportMissionWorkspaceArchivedStoppedAndRedactedPush(t *testing.T) {
+	f := newUDSFixture(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+
+	var first, second, archived core.MissionView
+	decodeAdminResult(t, f.admin(t, AdminCreateMission, core.CreateMissionInput{
+		Title: "UDS report first", WorkspaceKey: "repo:uds-report",
+	}), &first)
+	time.Sleep(5 * time.Millisecond)
+	decodeAdminResult(t, f.admin(t, AdminCreateMission, core.CreateMissionInput{
+		Title: "UDS report second", WorkspaceKey: "repo:uds-report",
+	}), &second)
+	time.Sleep(5 * time.Millisecond)
+	decodeAdminResult(t, f.admin(t, AdminCreateMission, core.CreateMissionInput{
+		Title: "UDS report archived", WorkspaceKey: "repo:uds-report",
+	}), &archived)
+	pairing, err := f.hub.CreatePairing(ctx, core.CreatePairingInput{TTLSeconds: 60, Name: "uds-report-mac", Platform: "macos"})
+	if err != nil {
+		t.Fatalf("CreatePairing: %v", err)
+	}
+	paired, err := f.hub.CompletePairing(ctx, protocol.PairCompleteRequest{
+		Code: pairing.Code, Name: "uds-report-mac", Platform: "macos",
+	})
+	if err != nil {
+		t.Fatalf("CompletePairing: %v", err)
+	}
+	if _, err := f.hub.HandleDeviceCommand(ctx, paired.Device.ID, protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "uds-report-archive", Action: protocol.CommandArchiveMission,
+		MissionID: archived.ID, ExpectedRev: archived.Rev,
+	}); err != nil {
+		t.Fatalf("archive mission: %v", err)
+	}
+
+	pushes := make(chan protocol.EventView, 8)
+	f.hub.SetPushEventHook(func(evt protocol.EventView) { pushes <- evt })
+
+	probeResp, err := f.client.Report(ctx, core.AdminReportInput{
+		WorkspaceKey: "repo:uds-report", Slot: "mapper", Status: "progress", Summary: "UDS_SELECT_SECRET_BODY",
+	})
+	if err != nil {
+		t.Fatalf("Report workspace probe: %v", err)
+	}
+	if !probeResp.OK {
+		t.Fatalf("Report workspace probe failed: %+v", probeResp.Error)
+	}
+	var probe core.AdminReportResult
+	if err := json.Unmarshal(probeResp.Result, &probe); err != nil {
+		t.Fatal(err)
+	}
+	if probe.MissionID != second.ID || probe.Status != "progress" {
+		t.Fatalf("workspace selection result = %+v, want mission %s", probe, second.ID)
+	}
+	select {
+	case evt := <-pushes:
+		t.Fatalf("progress report triggered a push hook: %+v", evt)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	doneResp, err := f.client.Report(ctx, core.AdminReportInput{
+		MissionID: first.ID, Summary: "UDS_DONE_SECRET_BODY",
+	})
+	if err != nil {
+		t.Fatalf("Report by mission: %v", err)
+	}
+	if !doneResp.OK {
+		t.Fatalf("Report by mission failed: %+v", doneResp.Error)
+	}
+	var done core.AdminReportResult
+	if err := json.Unmarshal(doneResp.Result, &done); err != nil {
+		t.Fatal(err)
+	}
+	if done.MissionID != first.ID || done.Slot != "executor" || done.Status != "done" ||
+		done.AuthorID != "executor" || done.MessageKind != "report.done" || done.EventSeq == 0 {
+		t.Fatalf("done result = %+v", done)
+	}
+	donePush := waitUDSReportPush(t, pushes)
+	if donePush.Kind != "report.done" || donePush.MissionID != first.ID ||
+		donePush.Seq != done.EventSeq || len(donePush.Projection) != 0 {
+		t.Fatalf("done push = %+v", donePush)
+	}
+	title, ok := f.hub.MissionTitle(ctx, donePush.MissionID)
+	if !ok {
+		t.Fatal("mission title unavailable for push payload")
+	}
+	payload, err := apns.BuildPayload(apns.Notification{
+		Kind: donePush.Kind, MissionID: donePush.MissionID, MissionTitle: title,
+	})
+	if err != nil {
+		t.Fatalf("BuildPayload: %v", err)
+	}
+	if strings.Contains(string(payload), "UDS_DONE_SECRET_BODY") ||
+		strings.Contains(string(payload), "repo:uds-report") {
+		t.Fatalf("APNs payload leaked report body or workspace path: %s", payload)
+	}
+
+	progressResp, err := f.client.Report(ctx, core.AdminReportInput{
+		MissionID: first.ID, Slot: "reviewer", Status: "progress", Summary: "UDS_PROGRESS_SECRET_BODY",
+	})
+	if err != nil {
+		t.Fatalf("Report progress: %v", err)
+	}
+	if !progressResp.OK {
+		t.Fatalf("Report progress failed: %+v", progressResp.Error)
+	}
+	var progress core.AdminReportResult
+	if err := json.Unmarshal(progressResp.Result, &progress); err != nil {
+		t.Fatal(err)
+	}
+	if progress.AuthorID != "reviewer" || progress.Status != "progress" ||
+		progress.MessageKind != "report.progress" {
+		t.Fatalf("progress result = %+v", progress)
+	}
+	select {
+	case evt := <-pushes:
+		t.Fatalf("progress report triggered a push hook: %+v", evt)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	workspaceResp, err := f.client.Report(ctx, core.AdminReportInput{
+		WorkspaceKey: "repo:uds-report", Status: "failed", Summary: "UDS_FAILED_SECRET_BODY",
+	})
+	if err != nil {
+		t.Fatalf("Report by workspace: %v", err)
+	}
+	if !workspaceResp.OK {
+		t.Fatalf("Report by workspace failed: %+v", workspaceResp.Error)
+	}
+	var byWorkspace core.AdminReportResult
+	if err := json.Unmarshal(workspaceResp.Result, &byWorkspace); err != nil {
+		t.Fatal(err)
+	}
+	if byWorkspace.MissionID != second.ID || byWorkspace.Status != "failed" ||
+		byWorkspace.MessageKind != "report.done" {
+		t.Fatalf("workspace selection result = %+v, want mission %s", byWorkspace, second.ID)
+	}
+	failedPush := waitUDSReportPush(t, pushes)
+	if failedPush.Kind != "report.done" || failedPush.MissionID != second.ID ||
+		failedPush.Seq != byWorkspace.EventSeq || len(failedPush.Projection) != 0 {
+		t.Fatalf("failed push = %+v", failedPush)
+	}
+	failedTitle, ok := f.hub.MissionTitle(ctx, failedPush.MissionID)
+	if !ok {
+		t.Fatal("failed mission title unavailable")
+	}
+	failedPayload, err := apns.BuildPayload(apns.Notification{
+		Kind: failedPush.Kind, MissionID: failedPush.MissionID, MissionTitle: failedTitle,
+	})
+	if err != nil {
+		t.Fatalf("BuildPayload failed: %v", err)
+	}
+	if strings.Contains(string(failedPayload), "UDS_FAILED_SECRET_BODY") ||
+		strings.Contains(string(failedPayload), "repo:uds-report") {
+		t.Fatalf("failed APNs payload leaked report body or workspace path: %s", failedPayload)
+	}
+
+	archivedResp, err := f.client.Report(ctx, core.AdminReportInput{
+		MissionID: archived.ID, Summary: "must be rejected",
+	})
+	if err != nil {
+		t.Fatalf("Report archived transport: %v", err)
+	}
+	if archivedResp.OK || archivedResp.Error == nil ||
+		archivedResp.Error.Code != protocol.CodeDenied {
+		t.Fatalf("archived report response = %+v", archivedResp)
+	}
+	missingResp, err := f.client.Report(ctx, core.AdminReportInput{
+		WorkspaceKey: "repo:missing-report", Summary: "no mission",
+	})
+	if err != nil {
+		t.Fatalf("Report missing workspace transport: %v", err)
+	}
+	if missingResp.OK || missingResp.Error == nil ||
+		missingResp.Error.Code != protocol.CodeNotFound {
+		t.Fatalf("missing workspace report response = %+v", missingResp)
+	}
+
+	firstMessages, err := f.hub.ListMissionMessages(ctx, first.ID, 100)
+	if err != nil {
+		t.Fatalf("ListMissionMessages first: %v", err)
+	}
+	var sawDone, sawProgress bool
+	for _, message := range firstMessages.Messages {
+		switch message.ID {
+		case done.MessageID:
+			sawDone = true
+			if message.AuthorID != "executor" || message.Kind != "report.done" {
+				t.Fatalf("done message = %+v", message)
+			}
+			var body protocol.ReportDone
+			if err := json.Unmarshal(message.Body, &body); err != nil {
+				t.Fatal(err)
+			}
+			if body.Outcome != "UDS_DONE_SECRET_BODY" || body.Kind != "done" {
+				t.Fatalf("done body = %+v", body)
+			}
+		case progress.MessageID:
+			sawProgress = true
+			if message.AuthorID != "reviewer" || message.Kind != "report.progress" {
+				t.Fatalf("progress message = %+v", message)
+			}
+			var body protocol.ReportProgress
+			if err := json.Unmarshal(message.Body, &body); err != nil {
+				t.Fatal(err)
+			}
+			if body.Text != "UDS_PROGRESS_SECRET_BODY" {
+				t.Fatalf("progress body = %+v", body)
+			}
+		}
+	}
+	if !sawDone || !sawProgress {
+		t.Fatalf("first mission messages missing report: %+v", firstMessages.Messages)
+	}
+	secondMessages, err := f.hub.ListMissionMessages(ctx, second.ID, 100)
+	if err != nil {
+		t.Fatalf("ListMissionMessages second: %v", err)
+	}
+	var sawProbe bool
+	var sawFailed bool
+	for _, message := range secondMessages.Messages {
+		if message.ID == probe.MessageID {
+			sawProbe = true
+			if message.AuthorID != "mapper" || message.Kind != "report.progress" {
+				t.Fatalf("probe message = %+v", message)
+			}
+			var body protocol.ReportProgress
+			if err := json.Unmarshal(message.Body, &body); err != nil {
+				t.Fatal(err)
+			}
+			if body.Text != "UDS_SELECT_SECRET_BODY" {
+				t.Fatalf("probe progress body = %+v", body)
+			}
+		}
+		if message.ID == byWorkspace.MessageID {
+			sawFailed = true
+			if message.AuthorID != "executor" || message.Kind != "report.done" {
+				t.Fatalf("failed message = %+v", message)
+			}
+			var body protocol.ReportDone
+			if err := json.Unmarshal(message.Body, &body); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.HasPrefix(body.Outcome, "执行失败") ||
+				body.Outcome != "执行失败：UDS_FAILED_SECRET_BODY" {
+				t.Fatalf("failed outcome = %q", body.Outcome)
+			}
+		}
+	}
+	if !sawProbe || !sawFailed {
+		t.Fatalf("second mission messages missing probe/failure: %+v", secondMessages.Messages)
+	}
+	for _, result := range []core.AdminReportResult{probe, done, progress, byWorkspace} {
+		batch, err := f.hub.EventsAfter(ctx, result.EventSeq-1, 1)
+		if err != nil {
+			t.Fatalf("EventsAfter: %v", err)
+		}
+		if len(batch.Events) != 1 || batch.Events[0].Seq != result.EventSeq ||
+			batch.Events[0].Kind != "message.appended" || batch.Events[0].EntityRef != result.MessageID {
+			t.Fatalf("report event not persisted: %+v", batch.Events)
+		}
+	}
+
+	var stop core.ControlView
+	decodeAdminResult(t, f.admin(t, AdminStop, map[string]any{"reason": "uds report stop"}), &stop)
+	stoppedResp, err := f.client.Report(ctx, core.AdminReportInput{
+		MissionID: first.ID, Summary: "must be rejected while stopped",
+	})
+	if err != nil {
+		t.Fatalf("Report stopped transport: %v", err)
+	}
+	if stoppedResp.OK || stoppedResp.Error == nil ||
+		stoppedResp.Error.Code != protocol.CodeStopped {
+		t.Fatalf("stopped report response = %+v", stoppedResp)
 	}
 }
 
