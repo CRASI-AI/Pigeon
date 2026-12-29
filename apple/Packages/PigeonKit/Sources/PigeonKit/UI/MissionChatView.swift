@@ -1425,7 +1425,15 @@ private struct MessageRow: View {
                 GateCardView(store: store, message: message)
             }
         case PigeonMessageKind.reportArtifact:
-            ArtifactCardView(store: store, message: message)
+            ArtifactCardView(
+                store: store,
+                message: message,
+                forwardRoles: quickForwardRoles,
+                canForward: store.canWrite && !isArchivedMission,
+                onForwardCode: { role, codeBody in
+                    onForward(role, codeBody)
+                }
+            )
         default:
             if message.kind == PigeonMessageKind.commandDispatch {
                 Text(plainText)
@@ -1440,6 +1448,11 @@ private struct MessageRow: View {
                     renderedBody.text,
                     roleDisplayName: { slot in
                         HumanPresentation.roleDisplayName(slot: slot, roles: store.roles)
+                    },
+                    forwardRoles: quickForwardRoles,
+                    canForward: store.canWrite && !isArchivedMission,
+                    onForwardCode: { role, codeBody in
+                        onForward(role, codeBody)
                     }
                 )
                 .textSelection(.enabled)

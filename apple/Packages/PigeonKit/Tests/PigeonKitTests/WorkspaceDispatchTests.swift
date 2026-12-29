@@ -1300,6 +1300,62 @@ final class WorkspaceDispatchTests: XCTestCase {
         XCTAssertNil(HandoffQuickForward.bodyText(for: reportDoneMessage(outcome: "   ")))
     }
 
+    func testCodeBlockForwardTargetsIncludeAllReadyExecutionRoles() {
+        let roles = [
+            makeRole(
+                slot: "orchestrator", name: "大脑", providerKind: "codex",
+                sortOrder: 0
+            ),
+            makeRole(
+                slot: "executor", name: "执行官", providerKind: "dsf",
+                sortOrder: 1
+            ),
+            makeRole(
+                slot: "reviewer", name: "评审", providerKind: "codex",
+                sortOrder: 2
+            ),
+            makeRole(
+                slot: "mapper", name: "测绘", providerKind: "mcode",
+                sortOrder: 3
+            ),
+            makeRole(
+                slot: "disabled", name: "停用", providerKind: "codex",
+                sortOrder: 4, enabled: false
+            ),
+        ]
+        XCTAssertEqual(
+            HandoffQuickForward.eligibleRoles(roles).map(\.slot),
+            ["orchestrator", "executor", "reviewer", "mapper"]
+        )
+    }
+
+    func testArtifactPreviewOffersMarkdownRenderingForMarkdownOrFences() {
+        XCTAssertTrue(
+            ArtifactPreviewPresentation.supportsMarkdownRendering(
+                mediaType: "text/markdown; charset=utf-8",
+                content: "# 标题\n正文"
+            )
+        )
+        XCTAssertTrue(
+            ArtifactPreviewPresentation.supportsMarkdownRendering(
+                mediaType: "text/plain",
+                content: "外层说明\n```markdown\n@执行官\n施工\n```"
+            )
+        )
+        XCTAssertTrue(
+            ArtifactPreviewPresentation.supportsMarkdownRendering(
+                mediaType: "application/octet-stream",
+                content: "> - 列表\n>   ```markdown\n>   @评审\n>   ```"
+            )
+        )
+        XCTAssertFalse(
+            ArtifactPreviewPresentation.supportsMarkdownRendering(
+                mediaType: "text/plain",
+                content: "只有普通文本，没有围栏代码。"
+            )
+        )
+    }
+
     func testDiscoveredProjectModelsProviderLabelsAndRoleAuthorResolution() throws {
         let json = """
         {

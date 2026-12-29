@@ -281,4 +281,97 @@ final class MarkdownMessageTests: XCTestCase {
             ).isEmpty
         )
     }
+
+    func testQuotedMarkdownFenceExtractsOnlyPureCodeBodyForForwarding() {
+        let parsed = blocks("""
+        外层聊天说明不能进入施工单。
+
+        > 引用说明也不能进入。
+        > ```markdown
+        > @执行官
+        > 修复围栏代码块转派
+        > ```
+
+        结尾聊天说明。
+        """)
+        guard parsed.count == 3,
+              case .quote(let quoted) = parsed[1] else {
+            return XCTFail("unexpected quoted fence parse result: \(parsed)")
+        }
+        XCTAssertTrue(quoted.contains { block in
+            if case .codeBlock(let language, _) = block {
+                return language == "markdown"
+            }
+            return false
+        })
+        let bodies = parsed.flatMap { block in
+            block.containedForwardableCodeBodies
+        }
+        XCTAssertEqual(bodies, ["@执行官\n修复围栏代码块转派"])
+        let body = bodies[0]
+        XCTAssertFalse(body.contains("```"))
+        XCTAssertFalse(body.contains("外层聊天"))
+        XCTAssertFalse(body.contains("引用说明"))
+        XCTAssertFalse(body.contains("结尾聊天"))
+    }
+
+    func testListNestedMarkdownFenceExtractsOnlyPureCodeBodyForForwarding() {
+        let parsed = blocks("""
+        外层聊天说明。
+        - 施工单如下：
+          ```markdown
+          @评审
+          检查列表内嵌代码块
+          ```
+        - 普通条目
+        """)
+        guard parsed.count == 2,
+              case .list(let items) = parsed[1],
+              items.count == 2 else {
+            return XCTFail("unexpected list fence parse result: \(parsed)")
+        }
+        guard case .codeBlock(let language, let code) = items[0].blocks.first else {
+            return XCTFail("expected a nested code block in list item: \(items[0])")
+        }
+        XCTAssertEqual(language, "markdown")
+        XCTAssertEqual(code, "@评审\n检查列表内嵌代码块")
+        let bodies = parsed.flatMap { block in
+            block.containedForwardableCodeBodies
+        }
+        XCTAssertEqual(bodies, ["@评审\n检查列表内嵌代码块"])
+        XCTAssertFalse(bodies[0].contains("```"))
+        XCTAssertFalse(bodies[0].contains("外层聊天"))
+        XCTAssertFalse(bodies[0].contains("施工单如下"))
+        XCTAssertTrue(items[1].blocks.isEmpty)
+        XCTAssertEqual(items[1].text, "普通条目")
+    }
+
+    func testBlankCodeBlockDoesNotOfferForwarding() {
+        let parsed = blocks("```\n   \n```")
+        guard parsed.count == 1,
+              case .codeBlock(_, let code) = parsed[0] else {
+            return XCTFail("unexpected blank code block parse result: \(parsed)")
+        }
+        XCTAssertNil(MarkdownCodeForwarding.normalizedBody(code))
+        XCTAssertFalse(
+            MarkdownCodeForwarding.isForwardAvailable(
+                code: code, hasRoles: true, hasHandler: true
+            )
+        )
+        XCTAssertTrue(
+            MarkdownCodeForwarding.isForwardAvailable(
+                code: "@执行官\n补齐单测", hasRoles: true, hasHandler: true
+            )
+        )
+        XCTAssertFalse(
+            MarkdownCodeForwarding.isForwardAvailable(
+                code: "@执行官\n补齐单测", hasRoles: false, hasHandler: true
+            )
+        )
+        XCTAssertFalse(
+            MarkdownCodeForwarding.isForwardAvailable(
+                code: "@执行官\n补齐单测", hasRoles: true, hasHandler: false
+            )
+        )
+    }
 }

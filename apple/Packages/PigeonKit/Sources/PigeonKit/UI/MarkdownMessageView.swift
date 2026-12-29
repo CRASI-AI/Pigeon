@@ -12,6 +12,21 @@ struct MarkdownListItem: Equatable, Sendable {
     let ordinal: Int?
     let text: String
     let children: [MarkdownListItem]
+    let blocks: [MarkdownBlock]
+
+    init(
+        ordered: Bool,
+        ordinal: Int?,
+        text: String,
+        children: [MarkdownListItem],
+        blocks: [MarkdownBlock] = []
+    ) {
+        self.ordered = ordered
+        self.ordinal = ordinal
+        self.text = text
+        self.children = children
+        self.blocks = blocks
+    }
 
     var marker: String {
         ordered ? "\(ordinal ?? 1)." : "•"
@@ -31,6 +46,59 @@ indirect enum MarkdownBlock: Equatable, Sendable {
     case quote([MarkdownBlock])
     case list([MarkdownListItem])
     case divider
+}
+
+enum MarkdownCodeForwarding {
+    static func normalizedBody(_ code: String) -> String? {
+        let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    static func isForwardAvailable(
+        code: String,
+        hasRoles: Bool,
+        hasHandler: Bool
+    ) -> Bool {
+        hasHandler && hasRoles && normalizedBody(code) != nil
+    }
+}
+
+extension MarkdownBlock {
+    /// Pure body of a fenced code block, excluding the outer chat text and
+    /// the fence delimiters. Blank code blocks are not forwardable.
+    var forwardableCodeBody: String? {
+        guard case .codeBlock(_, let code) = self else { return nil }
+        return MarkdownCodeForwarding.normalizedBody(code)
+    }
+
+    /// Collects forwardable code bodies at the top level and inside quotes or
+    /// list items (including nested lists).
+    var containedForwardableCodeBodies: [String] {
+        switch self {
+        case .codeBlock(_, let code):
+            if let body = MarkdownCodeForwarding.normalizedBody(code) {
+                return [body]
+            }
+            return []
+        case .quote(let blocks):
+            return blocks.flatMap(\.containedForwardableCodeBodies)
+        case .list(let items):
+            return MarkdownListItem.containedForwardableCodeBodies(in: items)
+        default:
+            return []
+        }
+    }
+}
+
+extension MarkdownListItem {
+    static func containedForwardableCodeBodies(
+        in items: [MarkdownListItem]
+    ) -> [String] {
+        items.flatMap { item in
+            item.blocks.flatMap(\.containedForwardableCodeBodies)
+                + containedForwardableCodeBodies(in: item.children)
+        }
+    }
 }
 
 /// Pure value-type block parser. It handles the small, predictable Markdown
@@ -257,6 +325,7 @@ struct MarkdownDocument: Equatable, Sendable {
         let ordinal: Int?
         var text: String
         var children: [ListBuilderNode] = []
+        var blocks: [MarkdownBlock] = []
 
         init(ordered: Bool, ordinal: Int?, text: String) {
             self.ordered = ordered
@@ -269,7 +338,8 @@ struct MarkdownDocument: Equatable, Sendable {
                 ordered: ordered,
                 ordinal: ordinal,
                 text: text,
-                children: children.map { child in child.snapshot() }
+                children: children.map { child in child.snapshot() },
+                blocks: blocks
             )
         }
     }
@@ -347,6 +417,32 @@ struct MarkdownDocument: Equatable, Sendable {
         return nil
     }
 
+    private static func stripLeadingIndent(_ line: String, upTo limit: Int) -> String {
+        var index = line.startIndex
+        var consumed = 0
+        while index < line.endIndex && consumed < limit {
+            let character = line[index]
+            if character == " " {
+                consumed += 1
+            } else if character == "\t" {
+                consumed += 4
+            } else {
+                break
+            }
+            index = line.index(after: index)
+        }
+        return String(line[index...])
+    }
+
+    private static func parseFenceOpenIgnoringIndent(_ line: String) -> FenceOpen? {
+        var index = line.startIndex
+        while index < line.endIndex,
+              line[index] == " " || line[index] == "\t" {
+            index = line.index(after: index)
+        }
+        return parseFenceOpen(String(line[index...]))
+    }
+
     private static func parseList(
         lines: [String],
         start: Int
@@ -370,6 +466,13 @@ struct MarkdownDocument: Equatable, Sendable {
                 if next < lines.count,
                    !isDivider(lines[next]),
                    parseListItem(lines[next]) != nil {
+                    index = next
+                    continue
+                }
+                if next < lines.count,
+                   let top = stack.last,
+                   leadingIndent(lines[next]) > top.indent,
+                   parseFenceOpenIgnoringIndent(lines[next]) != nil {
                     index = next
                     continue
                 }
@@ -405,6 +508,46 @@ struct MarkdownDocument: Equatable, Sendable {
                     }
                 }
                 index += 1
+                continue
+            }
+
+            if let top = stack.last,
+               leadingIndent(line) > top.indent,
+               let fence = parseFenceOpenIgnoringIndent(line) {
+                let baseIndent = leadingIndent(line)
+                var end = index + 1
+                var codeLines: [String] = []
+                while end < lines.count {
+                    let candidate = stripLeadingIndent(
+                        lines[end], upTo: baseIndent
+                    )
+                    if isFenceClose(
+                        candidate,
+                        character: fence.character,
+                        minimumCount: fence.count
+                    ) {
+                        break
+                    }
+                    codeLines.append(candidate)
+                    end += 1
+                }
+                let code = codeLines.joined(separator: "\n")
+                if fence.language.lowercased() == "pigeon-dispatch",
+                   let proposal = PigeonDispatchProposal(json: code) {
+                    top.node.blocks.append(
+                        .dispatchProposal(proposal, raw: code)
+                    )
+                } else {
+                    top.node.blocks.append(
+                        .codeBlock(
+                            language: fence.language.isEmpty
+                                ? nil
+                                : fence.language,
+                            code: code
+                        )
+                    )
+                }
+                index = end < lines.count ? end + 1 : end
                 continue
             }
 
@@ -550,13 +693,22 @@ struct MarkdownInlineFormatter {
 public struct MarkdownMessageView: View {
     private let document: MarkdownDocument
     private let roleDisplayName: (String) -> String
+    private let forwardRoles: [RoleProfile]
+    private let canForward: Bool
+    private let onForwardCode: ((RoleProfile, String) -> Void)?
 
     public init(
         _ markdown: String,
-        roleDisplayName: @escaping (String) -> String = { slot in slot }
+        roleDisplayName: @escaping (String) -> String = { slot in slot },
+        forwardRoles: [RoleProfile] = [],
+        canForward: Bool = false,
+        onForwardCode: ((RoleProfile, String) -> Void)? = nil
     ) {
         self.document = MarkdownDocument.parse(markdown)
         self.roleDisplayName = roleDisplayName
+        self.forwardRoles = forwardRoles
+        self.canForward = canForward
+        self.onForwardCode = onForwardCode
     }
 
     public var body: some View {
@@ -564,7 +716,10 @@ public struct MarkdownMessageView: View {
             ForEach(Array(document.blocks.enumerated()), id: \.offset) { _, block in
                 MarkdownBlockView(
                     block: block,
-                    roleDisplayName: roleDisplayName
+                    roleDisplayName: roleDisplayName,
+                    forwardRoles: forwardRoles,
+                    canForward: canForward,
+                    onForwardCode: onForwardCode
                 )
             }
         }
@@ -587,6 +742,9 @@ private struct MarkdownInlineText: View {
 private struct MarkdownBlockView: View {
     let block: MarkdownBlock
     let roleDisplayName: (String) -> String
+    let forwardRoles: [RoleProfile]
+    let canForward: Bool
+    let onForwardCode: ((RoleProfile, String) -> Void)?
 
     @ViewBuilder
     var body: some View {
@@ -598,7 +756,14 @@ private struct MarkdownBlockView: View {
             MarkdownInlineText(text: text, font: .callout)
                 .frame(maxWidth: .infinity, alignment: .leading)
         case .codeBlock(let language, let code):
-            MarkdownCodeBlockView(language: language, code: code)
+            MarkdownCodeBlockView(
+                language: language,
+                code: code,
+                roleDisplayName: roleDisplayName,
+                forwardRoles: forwardRoles,
+                canForward: canForward,
+                onForwardCode: onForwardCode
+            )
         case .dispatchProposal(let proposal, let raw):
             MarkdownDispatchProposalView(
                 proposal: proposal,
@@ -608,10 +773,21 @@ private struct MarkdownBlockView: View {
         case .table(let header, let alignments, let rows):
             MarkdownTableView(header: header, alignments: alignments, rows: rows)
         case .quote(let blocks):
-            MarkdownQuoteView(blocks: blocks, roleDisplayName: roleDisplayName)
+            MarkdownQuoteView(
+                blocks: blocks,
+                roleDisplayName: roleDisplayName,
+                forwardRoles: forwardRoles,
+                canForward: canForward,
+                onForwardCode: onForwardCode
+            )
         case .list(let items):
             MarkdownListBlockView(
-                items: items, depth: 0, roleDisplayName: roleDisplayName
+                items: items,
+                depth: 0,
+                roleDisplayName: roleDisplayName,
+                forwardRoles: forwardRoles,
+                canForward: canForward,
+                onForwardCode: onForwardCode
             )
         case .divider:
             Rectangle()
@@ -635,11 +811,23 @@ private struct MarkdownBlockView: View {
 private struct MarkdownCodeBlockView: View {
     let language: String?
     let code: String
+    let roleDisplayName: (String) -> String
+    let forwardRoles: [RoleProfile]
+    let canForward: Bool
+    let onForwardCode: ((RoleProfile, String) -> Void)?
 
     private var displayLanguage: String {
         guard let language else { return "代码" }
         let trimmed = language.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? "代码" : trimmed
+    }
+
+    private var showsForward: Bool {
+        MarkdownCodeForwarding.isForwardAvailable(
+            code: code,
+            hasRoles: !forwardRoles.isEmpty,
+            hasHandler: onForwardCode != nil
+        )
     }
 
     var body: some View {
@@ -652,12 +840,16 @@ private struct MarkdownCodeBlockView: View {
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                    .truncationMode(.tail)
                 Spacer(minLength: 8)
                 PigeonCopyButton(
                     text: code,
-                    title: "复制代码",
+                    title: showsForward ? "复制" : "复制代码",
                     copiedTitle: "已复制"
                 )
+                if showsForward {
+                    forwardMenu
+                }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
@@ -681,6 +873,41 @@ private struct MarkdownCodeBlockView: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .stroke(Color.secondary.opacity(0.18), lineWidth: 1)
         )
+    }
+
+    private var forwardMenu: some View {
+        Menu {
+            ForEach(forwardRoles) { role in
+                Button {
+                    guard let body = MarkdownCodeForwarding.normalizedBody(code)
+                    else { return }
+                    onForwardCode?(role, body)
+                } label: {
+                    Label(
+                        "@\(roleDisplayName(role.slot))",
+                        systemImage: "person.crop.circle"
+                    )
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "arrowshape.turn.up.right")
+                Text("转派给…")
+            }
+            .font(.caption2.weight(.semibold))
+            .lineLimit(1)
+            .fixedSize(horizontal: true, vertical: false)
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Color.secondary.opacity(0.10), in: Capsule())
+            .overlay(Capsule().stroke(Color.secondary.opacity(0.18), lineWidth: 1))
+        }
+        .menuIndicator(.hidden)
+        .fixedSize(horizontal: true, vertical: false)
+        .disabled(!canForward)
+        .help("把这段代码填入底部输入栏并选择转派角色，不会直接发送")
+        .accessibilityLabel("转派代码给其他角色")
     }
 }
 
@@ -764,11 +991,20 @@ private struct MarkdownTableCell: View {
 private struct MarkdownQuoteView: View {
     let blocks: [MarkdownBlock]
     let roleDisplayName: (String) -> String
+    let forwardRoles: [RoleProfile]
+    let canForward: Bool
+    let onForwardCode: ((RoleProfile, String) -> Void)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
-                MarkdownBlockView(block: block, roleDisplayName: roleDisplayName)
+                MarkdownBlockView(
+                    block: block,
+                    roleDisplayName: roleDisplayName,
+                    forwardRoles: forwardRoles,
+                    canForward: canForward,
+                    onForwardCode: onForwardCode
+                )
             }
         }
         .padding(.leading, 12)
@@ -792,6 +1028,9 @@ private struct MarkdownListBlockView: View {
     let items: [MarkdownListItem]
     let depth: Int
     let roleDisplayName: (String) -> String
+    let forwardRoles: [RoleProfile]
+    let canForward: Bool
+    let onForwardCode: ((RoleProfile, String) -> Void)?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -799,7 +1038,10 @@ private struct MarkdownListBlockView: View {
                 MarkdownListItemView(
                     item: item,
                     depth: depth,
-                    roleDisplayName: roleDisplayName
+                    roleDisplayName: roleDisplayName,
+                    forwardRoles: forwardRoles,
+                    canForward: canForward,
+                    onForwardCode: onForwardCode
                 )
             }
         }
@@ -811,6 +1053,9 @@ private struct MarkdownListItemView: View {
     let item: MarkdownListItem
     let depth: Int
     let roleDisplayName: (String) -> String
+    let forwardRoles: [RoleProfile]
+    let canForward: Bool
+    let onForwardCode: ((RoleProfile, String) -> Void)?
 
     private var markerText: String {
         if item.ordered { return "\(item.ordinal ?? 1)." }
@@ -831,11 +1076,28 @@ private struct MarkdownListItemView: View {
                 MarkdownInlineText(text: item.text, font: .callout)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
+            if !item.blocks.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(item.blocks.enumerated()), id: \.offset) { _, block in
+                        MarkdownBlockView(
+                            block: block,
+                            roleDisplayName: roleDisplayName,
+                            forwardRoles: forwardRoles,
+                            canForward: canForward,
+                            onForwardCode: onForwardCode
+                        )
+                    }
+                }
+                .padding(.leading, 24)
+            }
             if !item.children.isEmpty {
                 MarkdownListBlockView(
                     items: item.children,
                     depth: depth + 1,
-                    roleDisplayName: roleDisplayName
+                    roleDisplayName: roleDisplayName,
+                    forwardRoles: forwardRoles,
+                    canForward: canForward,
+                    onForwardCode: onForwardCode
                 )
                 .padding(.leading, 18)
             }
