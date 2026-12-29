@@ -48,6 +48,7 @@ struct MissionChatView: View {
     @State private var showingWorkspaceBinding = false
     @State private var telemetryPopoverTarget: MissionSessionTelemetryTarget?
     @State private var historyTarget: MissionSessionHistoryTarget?
+    @State private var workspaceFileRequest: WorkspaceFilePreviewRequest?
     @State private var sessionFeedback: String?
     @State private var selectedTarget: ComposerTarget = .noteOnly
     @State private var composerSessionPreference: ComposerSessionPreference = .resumeBound
@@ -228,6 +229,19 @@ struct MissionChatView: View {
                         }
                     )
                 }
+                .sheet(item: $workspaceFileRequest) { request in
+                    WorkspaceFilePreviewSheet(
+                        store: store,
+                        missionID: missionID,
+                        target: request.target,
+                        forwardRoles: HandoffQuickForward.eligibleRoles(store.roles),
+                        canForward: store.canWrite && !isArchived,
+                        onForwardCode: { role, codeBody in
+                            workspaceFileRequest = nil
+                            forwardMessage(codeBody, to: role)
+                        }
+                    )
+                }
                 #if os(iOS)
                 .sheet(item: $telemetryPopoverTarget) { target in
                     NavigationStack {
@@ -294,6 +308,9 @@ struct MissionChatView: View {
             if target != nil { dismissKeyboard() }
         }
         .onChange(of: historyTarget) { _, target in
+            if target != nil { dismissKeyboard() }
+        }
+        .onChange(of: workspaceFileRequest) { _, target in
             if target != nil { dismissKeyboard() }
         }
         .onAppear {
@@ -649,6 +666,12 @@ struct MissionChatView: View {
                                     containerWidth: containerWidth,
                                     onForward: { role, text in
                                         forwardMessage(text, to: role)
+                                    },
+                                    onOpenFileLink: { target in
+                                        dismissKeyboard()
+                                        workspaceFileRequest = WorkspaceFilePreviewRequest(
+                                            target: target
+                                        )
                                     }
                                 )
                                 .id(message.id)
@@ -1816,6 +1839,7 @@ private struct MessageRow: View {
     let message: MessageView
     let containerWidth: CGFloat
     let onForward: (RoleProfile, String) -> Void
+    let onOpenFileLink: (WorkspaceFileLinkTarget) -> Void
     @State private var selectedReportDoneArtifact: ReportDoneArtifactTarget?
     @State private var selectedImageAttachment: ImageAttachmentPreviewTarget?
 
@@ -2253,7 +2277,8 @@ private struct MessageRow: View {
                 canForward: store.canWrite && !isArchivedMission,
                 onForwardCode: { role, codeBody in
                     onForward(role, codeBody)
-                }
+                },
+                onOpenFileLink: onOpenFileLink
             )
             .textSelection(.enabled)
         }

@@ -3033,3 +3033,134 @@ func TestMissionSessionHistoryWithoutReaderReturnsEmptyList(t *testing.T) {
 		t.Fatalf("history without reader = %+v", list)
 	}
 }
+
+func TestMissionFilePreviewIsAuthenticatedBoundedAndSafe(t *testing.T) {
+	e := newAPIEnv(t)
+	root := t.TempDir()
+	primary := filepath.Join(root, "workspace")
+	extra := filepath.Join(root, "extra")
+	outside := filepath.Join(root, "outside")
+	for _, dir := range []string{primary, extra, outside} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err := e.hub.HandleDeviceCommand(context.Background(), e.macDevice.ID, protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "api_workspace_files_bind",
+		Action: protocol.CommandUpsertWorkspace, ExpectedRev: 0,
+		WorkspaceKey: e.mission.WorkspaceKey, WorkspacePrimaryPath: primary,
+		WorkspaceExtraPaths: []string{extra},
+	})
+	if err != nil {
+		t.Fatalf("bind workspace: %v", err)
+	}
+	if err := os.WriteFile(
+		filepath.Join(primary, "README.md"), []byte("# 标题\n\n中文内容\n"), 0o600,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(
+		filepath.Join(primary, "main.go"),
+		[]byte("package main\n\nfunc main() {\n\tprintln(\"hi\")\n}\n"), 0o600,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(
+		filepath.Join(primary, ".env"), []byte("TOKEN=hidden\n"), 0o600,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "leak.txt"), []byte("leak\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(
+		filepath.Join(outside, "leak.txt"), filepath.Join(primary, "escape.txt"),
+	); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(
+		filepath.Join(primary, "nul.bin"), []byte("a\x00b"), 0o600,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	basePath := "/v0/missions/" + e.mission.ID + "/files"
+	status, _ := e.do("GET", basePath+"?path=README.md", "", nil)
+	if status != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated file preview status = %d, want 401", status)
+	}
+
+	status, body := e.do("GET", basePath+"?path=README.md", e.macToken, nil)
+	if status != http.StatusOK {
+		t.Fatalf("markdown preview status=%d body=%s", status, body)
+	}
+	var markdown protocol.WorkspaceFilePreview
+	if err := json.Unmarshal(body, &markdown); err != nil {
+		t.Fatalf("decode markdown preview: %v", err)
+	}
+	if markdown.V != protocol.Version || markdown.MissionID != e.mission.ID ||
+		markdown.WorkspaceKey != e.mission.WorkspaceKey ||
+		markdown.Kind != "markdown" || markdown.Language != "markdown" ||
+		markdown.RelativePath != "README.md" || markdown.Content != "# 标题\n\n中文内容\n" {
+		t.Fatalf("markdown preview = %+v", markdown)
+	}
+
+	codeQuery := url.Values{}
+	codeQuery.Set("path", filepath.Join(primary, "main.go"))
+	codeQuery.Set("start_line", "3")
+	codeQuery.Set("end_line", "5")
+	status, body = e.do("GET", basePath+"?"+codeQuery.Encode(), e.macToken, nil)
+	if status != http.StatusOK {
+		t.Fatalf("code preview status=%d body=%s", status, body)
+	}
+	var code protocol.WorkspaceFilePreview
+	if err := json.Unmarshal(body, &code); err != nil {
+		t.Fatalf("decode code preview: %v", err)
+	}
+	if code.Kind != "code" || code.Language != "go" || code.RelativePath != "main.go" ||
+		code.HighlightStart != 3 || code.HighlightEnd != 5 {
+		t.Fatalf("code preview = %+v", code)
+	}
+
+	escapeQuery := url.Values{}
+	escapeQuery.Set("path", filepath.Join(primary, "..", "outside", "leak.txt"))
+	status, body = e.do("GET", basePath+"?"+escapeQuery.Encode(), e.macToken, nil)
+	if status != http.StatusBadRequest {
+		t.Fatalf("traversal preview status=%d body=%s", status, body)
+	}
+	var traversal protocol.CommandResponse
+	if err := json.Unmarshal(body, &traversal); err != nil ||
+		traversal.Error == nil || traversal.Error.Code != protocol.CodeDenied {
+		t.Fatalf("traversal preview response = %s err=%v", body, err)
+	}
+
+	for _, pathValue := range []string{"escape.txt", ".env"} {
+		query := url.Values{}
+		query.Set("path", pathValue)
+		status, body = e.do("GET", basePath+"?"+query.Encode(), e.macToken, nil)
+		if status != http.StatusBadRequest {
+			t.Fatalf("%s preview status=%d body=%s", pathValue, status, body)
+		}
+		var denied protocol.CommandResponse
+		if err := json.Unmarshal(body, &denied); err != nil ||
+			denied.Error == nil || denied.Error.Code != protocol.CodeDenied {
+			t.Fatalf("%s preview response = %s err=%v", pathValue, body, err)
+		}
+	}
+
+	status, body = e.do("GET", basePath+"?path=nul.bin", e.macToken, nil)
+	if status != http.StatusBadRequest {
+		t.Fatalf("binary preview status=%d body=%s", status, body)
+	}
+	var binary protocol.CommandResponse
+	if err := json.Unmarshal(body, &binary); err != nil ||
+		binary.Error == nil || binary.Error.Code != protocol.CodeInvalidArgument ||
+		binary.Error.Message != "暂仅支持预览文本、Markdown 与代码文件" {
+		t.Fatalf("binary preview response = %s err=%v", body, err)
+	}
+
+	status, body = e.do("GET", basePath+"?path=main.go&start_line=abc", e.macToken, nil)
+	if status != http.StatusBadRequest {
+		t.Fatalf("bad line query status=%d body=%s, want 400", status, body)
+	}
+}

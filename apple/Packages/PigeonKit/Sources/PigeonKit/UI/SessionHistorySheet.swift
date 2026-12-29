@@ -1,4 +1,7 @@
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 
 /// Read-only chronological history of one bound native session. The sheet is
 /// shared by macOS and iOS; it never writes to provider stores and never logs
@@ -19,6 +22,7 @@ struct SessionHistorySheet: View {
     @State private var loading = false
     @State private var errorMessage: String?
     @State private var scrollTarget: String?
+    @State private var workspaceFileRequest: WorkspaceFilePreviewRequest?
 
     init(
         store: PigeonStore,
@@ -83,6 +87,19 @@ struct SessionHistorySheet: View {
         }
         .task(id: "\(missionID)|\(slot)") {
             await reload(limit: 40)
+        }
+        .sheet(item: $workspaceFileRequest) { request in
+            WorkspaceFilePreviewSheet(
+                store: store,
+                missionID: missionID,
+                target: request.target,
+                forwardRoles: forwardRoles,
+                canForward: canForward,
+                onForwardCode: { role, codeBody in
+                    workspaceFileRequest = nil
+                    forward(role, codeBody)
+                }
+            )
         }
     }
 
@@ -191,6 +208,12 @@ struct SessionHistorySheet: View {
                                     canForward: canForward,
                                     onForward: { role, text in
                                         forward(role, text)
+                                    },
+                                    onOpenFileLink: { target in
+                                        dismissKeyboard()
+                                        workspaceFileRequest = WorkspaceFilePreviewRequest(
+                                            target: target
+                                        )
                                     }
                                 )
                                 .id(item.id)
@@ -255,6 +278,14 @@ struct SessionHistorySheet: View {
         dismiss()
         onForward(role, text)
     }
+
+    private func dismissKeyboard() {
+        #if os(iOS)
+        UIApplication.shared.sendAction(
+            #selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil
+        )
+        #endif
+    }
 }
 
 private struct SessionHistoryRow: View {
@@ -265,6 +296,7 @@ private struct SessionHistoryRow: View {
     let forwardRoles: [RoleProfile]
     let canForward: Bool
     let onForward: (RoleProfile, String) -> Void
+    let onOpenFileLink: (WorkspaceFileLinkTarget) -> Void
 
     private let avatarSize: CGFloat = 26
     private let avatarGap: CGFloat = 8
@@ -366,7 +398,8 @@ private struct SessionHistoryRow: View {
                         canForward: canForward,
                         onForwardCode: { role, code in
                             onForward(role, code)
-                        }
+                        },
+                        onOpenFileLink: onOpenFileLink
                     )
                     .textSelection(.enabled)
                     if item.truncated {

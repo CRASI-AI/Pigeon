@@ -1,72 +1,102 @@
 # Pigeon（信鸽）
 
 > 个人 Mac 上的群聊式 AI 研发指挥台，Mac + iPhone 原生双端。
-> 当前工作区基线：`develop @ 53f4776` + schema v3 与群归档/删除收口。
-> 权威事实见 [docs/current-state.md](docs/current-state.md)；日常用法见 [docs/user-guide.md](docs/user-guide.md)。
+> 当前口径：**2026-12-30** · 分支 `develop` · SQLite **schema v4** · **Wave 5e**
+> （含 Wave 4a/4b 与 Wave 5a–5e 收口）。
+> 权威字段、路由与边界见 [docs/current-state.md](docs/current-state.md)；日常用法见
+> [docs/user-guide.md](docs/user-guide.md)。
 
 ## 2 分钟看懂 Pigeon
 
-Pigeon 把「你 + 多个 AI Harness」的协作收进一个一个群聊：每个大主题一个群，Harness 通过
-MCP 汇报进度、提交只读产物、发起需要你拍板的门禁；你在 Mac 或 iPhone 上看到同一份事实，
-离机也能收到锁屏提醒并点击直达。
+Pigeon 把「你 + 四家 AI 研发引擎」的协作收进一个一个群聊：每个大主题一个群，角色通过
+MCP 汇报进度、提交只读产物、发起需要你拍板的门禁；你也可以直接在群里 `@角色` 派发、
+选模型与推理强度、发图片，并在 Mac 或 iPhone 上看到同一份事实。
 
 - **唯一真源**：`pigeond serve` 是单进程 Hub，状态全部在私有目录的 SQLite WAL 里；
-  审批、账本、会话、事件、角色和额度缓存共用一条事件流。
-- **双工原生客户端**：同一个 SwiftUI `PigeonKit` 包服务 macOS 14+ 与 iOS 17+，共享
-  模型、归并器、传输层和 UI；客户端不做本地审批裁决。
-- **Harness 轻接入**：`pigeond mcp` 是无状态 stdio MCP 代理，只暴露 4 个工具：
-  `report`、`ask_human`、`gate_wait`、`handoff`。
+  群聊、角色、会话、审批、账本、事件、工作区绑定、额度与遥测缓存共用一条事件流。
+- **双端原生客户端**：同一个 SwiftUI `PigeonKit` 包服务 macOS 14+ 与 iOS 17+，共享
+  模型、归并器、传输层和 UI；客户端不做本地审批裁决，也没有第三方 Swift 依赖。
+- **四家引擎统一接入**：Antigravity（`agy`）、Codex、DeepSeek Harness（`dsh`/`dsf`）、
+  MiniMax Code（`mcode`/`m4`）都可做上行 MCP、下行执行、只读遥测、项目/会话发现与额度读取。
+- **外部会话只读同步**：把桌面或外部已有会话关联到某个角色后，群内可实时看到其进展，
+  并翻看多轮历史记录；观察链路只读，不改写原始会话。
+- **工作区文档/代码预览**：群聊 Markdown 回复里的 `file://` 文档/代码链接可直接点开，
+  Markdown 富文本渲染、代码带行号/轻量语法着色/行号锚点高亮，纯文本可读可复制。
 - **默认不暴露公网**：`--http-addr` 缺省关闭，只接受回环或显式私网单播地址（含 Tailscale）；
-  除一次性配对完成外，所有 `/v0/*` 都要设备 Bearer Token。
-- **锁屏只推脱敏摘要**：APNs 仅发送 4 类中性事件，内容只有固定标题 + 截断后的任务名，
+  除一次性配对完成外，所有 `/v0/*` 都要设备 Bearer Token。Tailscale Serve 只给 tailnet，
+  **不要启用 funnel**。
+- **锁屏只推脱敏摘要**：APNs 只发送 4 类中性事件，内容只有固定标题 + 截断后的任务名，
   点击通知按 `mission_id` 直达群聊。
-- **诚实边界**：当前已落地到 Wave 3b；自动唤起 Harness 的下行 Adapter、四家遥测/压缩
-  读取、workspace 租约的对外入口等属于 Wave 4，详见 [current-state 的衔接清单](docs/current-state.md#9-wave-4-衔接清单)。
 
 ## 一图看懂架构
 
 ```text
- Harness 会话（四家之一）
-        │  stdio MCP（4 个工具）
-        ▼
-  pigeond mcp  ── 私有 UDS（0700 目录 / 0600 socket）──┐
-                                                       │
- Mac / iPhone  ◄── HTTPS/WSS（Tailscale Serve，仅 tailnet）──►  pigeond serve
-  SwiftUI + PigeonKit       设备 Bearer Token（Keychain）      ├─ SQLite WAL（schema v3）
-                                                               ├─ core：门禁 / 账本 / 租约 / 事件
-  pigeond admin / 本机 CLI ── 本机 UDS ────────────────────────┤
-                                                               └─ 只读额度缓存 + APNs 中性摘要
- APNs（可选） ◄── 4 类脱敏摘要 ── internal/apns
+ 四家 Harness CLI / 本地会话存储
+   ├─ 上行 MCP（4 工具）──► pigeond mcp ──私有 UDS──┐
+   ├─ 下行执行 ───────────► internal/adapter Manager ─┤
+   └─ 只读发现/遥测/历史 ─► discovery / telemetry / observer ─┤
+                                                             ▼
+ Mac / iPhone   ◄── HTTPS/WSS（Tailscale Serve，仅 tailnet）──►  pigeond serve
+ SwiftUI + PigeonKit       设备 Bearer Token（Keychain）        ├─ SQLite WAL（schema v4）
+                                                               ├─ core：群 / 门禁 / 账本 / 租约 / 事件 / 文件预览
+ pigeond admin / 本机 CLI ── 本机 UDS ──────────────────────────┤
+                                                               ├─ 四家额度只读缓存 + 遥测缓存
+                                                               └─ 中性 APNs 摘要（可选）
 ```
 
-完整拓扑与端口边界：HTTP 只为 `127.0.0.1:8787` 供本机 Tailscale Serve 反代，**不启用
-`tailscale funnel`**，也不监听 `0.0.0.0` / `::`。UDS 是本机管理面；HTTP/WS 是双端同步面。
+完整拓扑与端口边界：HTTP 只为 `127.0.0.1:8787` 供本机 Tailscale Serve 反代，不监听
+`0.0.0.0` / `::`。UDS 是本机管理面；HTTP/WS 是双端同步面；下行执行与只读观察都在本机
+运行，远程客户端不直接读宿主机任意路径。
+
+## Wave 4a/4b + Wave 5a–5e 能力一览
+
+| 能力 | 当前状态 |
+|---|---|
+| 四家只读遥测与上下文健康 | ✅ 读取四家显式压缩事件、token 用量与上下文窗口；群内按当前会话展示健康度/压缩次数，不猜、不阻塞控制面 |
+| 四家全局额度 | ✅ Antigravity 原生用量、Codex 本地额度、**MiniMax 5 小时 + 每周双窗口**、**DeepSeek 官方账户余额与币种**；只读缓存，缺少本地凭据时诚实显示「暂未接入」 |
+| 四家统一执行器 | ✅ 统一 `DispatchJob` 与进程组隔离；`readonly` / `workspace` 写租约 / `elevated_once` 单次提权审批；支持续接/新会话 |
+| 跨角色派发审批 | ✅ 回复、MCP `handoff` 或代码块「转派给…」会生成审批卡；人工批准后才真正派发，杜绝自动越权 |
+| 四家项目/工作区发现 | ✅ 只读扫描四家本地项目与会话，合并后按工作区选择；Mac 可选择本机文件夹，iPhone 可手输 Mac 上的绝对路径 |
+| 外部已绑定会话实时同步 | ✅ `bind_session` / `unbind_session` 挂载或卸载已有会话；后台观察器同步进展；可立即「同步各角色最新进展」 |
+| 多轮历史 | ✅ 按角色读取已绑定原生会话的最近多轮消息（每轮 16 KB 上限、最多 100 条窗口），群聊与会话历史页均可查看 |
+| Markdown 嵌套渲染 | ✅ 标题、引用、嵌套列表、表格、代码块；`markdown` 围栏代码块可富文本/原文切换；表格与代码块可复制 |
+| 代码块转派 | ✅ 助手回复与富文本 Markdown 预览里的代码块「复制 / 转派给…」；转派只填入输入栏，不自动发送 |
+| 工作区 Markdown/代码预览 | ✅ 点击 `file://` 链接或 `#L123` 行号锚点打开只读预览；Markdown 渲染/原文切换、代码行号与行号区间高亮、文本行号与复制、128 KB 截断提示 |
+| 图片输入 | ✅ 双端相册/文件/剪贴板/拖拽发图，单条最多 4 张；服务端校验图片类型与 10 MiB 上限，并随派发传给执行器 |
+| 模型与推理选择 | ✅ `GET /v0/engines/catalog` 只读汇总四家本地模型目录；输入栏按角色显示模型与推理强度胶囊，随派发命令下发 |
+| 群聊与审批 | ✅ 群归档/删除、角色管理、全局急停与显式恢复、只读产物预览、APNs 脱敏推送 |
+| 常驻与远程 | ✅ LaunchAgent 常驻 + Tailscale Serve（仅 tailnet）+ 5G 手机远程使用；Mac 防休眠是远程可用性关键 |
 
 ## 仓库结构
 
 | 路径 | 职责 |
 |---|---|
 | `cmd/pigeond/` | 单一 Go 二进制入口：`serve`（Hub）、`mcp`（stdio 代理）、`admin`（本机 UDS 管理） |
-| `internal/core/` | 领域内核：Mission / Run / Session / Gate / Ledger / Lease / 事件 / Kill Switch |
-| `internal/store/` | SQLite schema v3、增量迁移、短事务 DAO |
-| `internal/protocol/` | 冻结的 v0.1 JSON 信封、同步快照、事件和错误码 |
-| `internal/api/` | 默认关闭的 HTTP/WS 双端同步面、设备鉴权、配对 |
+| `internal/core/` | 领域内核：群 / 角色 / 会话 / 门禁 / 账本 / 租约 / 事件 / 工作区绑定 / 只读文件预览 |
+| `internal/store/` | SQLite schema v4、增量迁移、短事务 DAO |
+| `internal/protocol/` | 冻结的 v0.1 JSON 信封、同步快照、事件、错误码与能力模型 |
+| `internal/api/` | 默认关闭的 HTTP/WS 双端同步面、设备鉴权、配对与只读查询 |
 | `internal/mcp/` | 无状态 4 工具 stdio MCP 代理（不碰 SQLite、不监听网络） |
-| `internal/quota/` | 只读额度 Provider 与后台缓存（不阻塞控制面） |
+| `internal/uds/` | 私有 UDS 服务端、实例锁与运行标记；`uds/client` 是管理/MCP 的轻量客户端 |
+| `internal/adapter/` | 四家统一执行器、进程组清理、写租约、模型目录与跨角色派发桥接 |
+| `internal/discovery/` | 四家项目与会话只读发现 |
+| `internal/observer/` | 外部已绑定会话观察、进展同步与多轮历史读取 |
+| `internal/telemetry/` | 四家本地显式压缩/上下文遥测只读聚合 |
+| `internal/quota/` | 四家只读额度 Provider 与后台缓存 |
 | `internal/apns/` | stdlib-only APNs 脱敏推送（ES256 JWT、队列、无效 token 清理） |
 | `internal/archguard/` | 架构边界、依赖面、脱敏红线的机械守卫测试 |
-| `apple/Packages/PigeonKit/` | macOS/iOS 共享 Swift 包：模型、归并、Store、传输、UI、单测 |
+| `apple/Packages/PigeonKit/` | macOS/iOS 共享 Swift 包：模型、归并、Store、传输、Storage、UI、单测 |
 | `apple/PigeonApp/` | 多平台 Xcode 工程、entitlements、APNs bridge |
 | `docs/` | 现状、用户手册、模板、架构历史与各波次脱敏回执 |
 
-## 快速启动与双端配对
+## 快速启动、常驻与远程
 
 前置：Go 1.27+、Xcode 27+；iPhone 真机需要本地签名（见
 [docs/templates/tailscale-serve-and-signing.md](docs/templates/tailscale-serve-and-signing.md)）。
 仓库默认 `PRODUCT_BUNDLE_IDENTIFIER = com.example.pigeon.app`，真实签名值只放在**未入库**的
 `apple/Config/LocalSigning.xcconfig`。
 
-### 1. 启动 Hub
+### 1. 构建并启动 Hub
 
 ```sh
 go build -o ./pigeond ./cmd/pigeond
@@ -74,28 +104,49 @@ go build -o ./pigeond ./cmd/pigeond
 ```
 
 - 不传 `--http-addr` 时，HTTP/WS 完全关闭；`--http-addr` 只允许回环或私网单播地址。
-- 可选额度源：`--agy-proxy <AGY_PROXY_URL>`（只向 `agy usage --json` 子进程注入代理）、
-  `--codex-sessions-dir ~/.codex/sessions`（Codex rollout 只读扫描根目录）。
-- 可选 APNs：`--apns-key-file ~/.pigeon/apns-auth.p8 --apns-key-id <APNS_KEY_ID>
-  --apns-team-id <YOUR_TEAM_ID> --apns-topic <YOUR_BUNDLE_ID> [--apns-env sandbox|production]
-  [--apns-proxy <APNS_PROXY_URL>]`。`--apns-key-file` 为空时静默关闭；`.p8` 永远放仓库外。
-- 本机管理与只读核对：
+- 可选只读数据源参数：`--agy-proxy <URL>`、`--codex-sessions-dir <DIR>`、
+  `--agy-brain-dir <DIR>`、`--dsh-sessions-dir <DIR>`、`--mcode-sessions-dir <DIR>`、
+  `--mcode-config-file <FILE>`。
+- 可选执行器参数：`--codex-bin`、`--agy-bin`、`--dsh-bin`、`--mcode-bin`。
+- 可选 APNs：`--apns-key-file`、`--apns-key-id`、`--apns-team-id`、`--apns-topic`、
+  `--apns-env sandbox|production`、`--apns-proxy`。`--apns-key-file` 为空时静默关闭；
+  `.p8` 永远放仓库外，Key ID / Team ID / Bundle ID 不入库。
+- 本机管理与只读核对：`pigeond admin devices --socket ~/.pigeon/pigeond.sock`。
+
+### 2. LaunchAgent 常驻
+
+把编译好的 `pigeond` 覆盖到私有目录（例如 `~/.pigeon/bin/pigeond`），在
+`~/Library/LaunchAgents/<your.launchd.label>.plist` 配置：
+
+- `ProgramArguments`：`pigeond serve --data-dir ~/.pigeon --http-addr 127.0.0.1:8787`
+  以及你实际使用的只读/执行/APNs 可选参数；
+- `RunAtLoad` 与 `KeepAlive` 均设为 `true`；
+- `EnvironmentVariables` 按需提供 `PATH` 与回环 `NO_PROXY`；
+- 标准输出/错误指向私有日志；plist 仅在**本机**保存，权限收紧，不入库。
 
 ```sh
-./pigeond admin devices --socket ~/.pigeon/pigeond.sock
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/<your.launchd.label>.plist
+launchctl kickstart -k gui/$(id -u)/<your.launchd.label>
+launchctl print gui/$(id -u)/<your.launchd.label>
 ```
 
-### 2. 让手机安全接入
+升级二进制后执行 `kickstart -k`，确认 `state = running` 且 `pid` 更新；不要把真实标签、
+密钥或本机路径写进仓库。LaunchAgent 只保证进程重启，Mac 睡眠时仍然离线。
+
+### 3. Tailscale Serve 与 5G 远程使用
 
 ```sh
 tailscale serve --bg http://127.0.0.1:8787    # 只在 tailnet 内；不要用 tailscale funnel
 tailscale serve status
 ```
 
-把其中形如 `https://<host>.<tailnet>.ts.net` 的地址填进 App「配对与连接」页的「服务端地址」。
-从另一台 tailnet 设备不带令牌访问 `/v0/snapshot` 应得到 401。
+把形如 `https://<host>.<tailnet>.ts.net` 的地址填进 App「配对与连接」页的「服务端地址」。
+iPhone 在 5G 下先打开 Tailscale 并确认在线，同一 tailnet 即可访问该地址；不要开启 funnel，
+也不要把 `pigeond` 绑到 `0.0.0.0` / `::`。Mac 端保持接通电源并关闭自动睡眠（系统设置里的
+电池/显示器选项，或临时用 `caffeinate`），否则手机只会看到离线。从另一台 tailnet 设备
+不带令牌访问 `/v0/snapshot` 应得到 401。
 
-### 3. 一次性配对
+### 4. 一次性配对
 
 ```sh
 ./pigeond admin pair --socket ~/.pigeon/pigeond.sock \
@@ -110,41 +161,20 @@ tailscale serve status
 ./pigeond admin revoke-device --socket ~/.pigeon/pigeond.sock --device-id <device-id>
 ```
 
-### 4. 接入 Harness（上行 MCP）
+### 5. 工作区、会话与上行 MCP
 
-先建一个群（App 或 `pigeond admin create-mission`），再为该群建 run、签发短时
-Capability Token 并把它设为 Harness 的 `PIGEON_TOKEN`：
-
-```sh
-./pigeond admin create-run --socket ~/.pigeon/pigeond.sock --mission-id <mission-id>
-./pigeond admin attach-observe --socket ~/.pigeon/pigeond.sock \
-  --mission-id <mission-id> --run-id <run-id> --slot <role-slot>
-```
-
-`pigeond mcp --socket ~/.pigeon/pigeond.sock` 的完整 DSF / Codex / Antigravity 配置模板见
-[docs/templates/mcp-wiring.md](docs/templates/mcp-wiring.md)。当前 4 个 MCP 工具只做上行
-观察与审批；“派活并自动唤起 Harness”的下行链路尚未落地。
-
-## 已落地功能矩阵
-
-| 能力 | 当前状态 |
-|---|---|
-| Mission 群聊、活账本、Run / Session / Gate、事件游标 | ✅ Wave 1 内核；SQLite schema v3 |
-| 4 个 MCP 工具：`report` / `ask_human` / `gate_wait` / `handoff` | ✅ 无状态 stdio 代理经私有 UDS |
-| HTTP/WS 双端同步、设备配对与撤销、一次性配对码 | ✅ 10 条 `/v0/*` 路由，默认 HTTP 关闭 |
-| 群聊审批卡、群内发消息、只读产物预览 | ✅ 双端，乐观 revision + `msg_id` 幂等 |
-| 全局急停与显式恢复 | ✅ 持久化 `stopped` / `epoch`；旧审批、租约、令牌不复活 |
-| 原生额度 | ✅ Antigravity `agy usage --json`、Codex 本地 rollout；DSF / MiniMax 诚实 `unconfigured` |
-| 动态角色管理 | ✅ schema v3 `role_profiles`、首次启用的 4 个默认角色、双端热同步、额度热刷新 |
-| 群归档 / 解散删除 | ✅ 归档只读留史；删除清 Pigeon 数据与独占产物，不动代码仓库或原始会话 |
-| APNs 锁屏脱敏推送 + 点击直达 | ✅ Wave 3b；四类中性摘要，`POST /v0/devices/apns` 只改自己设备 |
-| 弹性偏置气泡、人类友好文案、表单 `label + prompt:` | ✅ 阶段 A + 本轮收口；新建群不再显示高级设置/协作模板 |
-| 下行执行 Adapter、四家遥测/压缩读取、自动换血 | ⏳ Wave 4（见 current-state） |
+- 在 App 的「项目工作区绑定」里绑定群聊的 `workspace_key` 到 Mac 上的项目目录；可以点选
+  「从已有项目/工作区选择」自动带入，也可以手动填写主目录与附加目录。路径只保存在本机 Hub
+  并仅在已配对设备可见。
+- 绑定后可在群聊里「关联或新建会话」：选择四家已发现会话挂载到某个角色，或准备全新会话；
+  外部会话的进展与多轮历史随观察器只读同步。
+- 上行 MCP 仍只暴露 4 个工具：`report`、`ask_human`、`gate_wait`、`handoff`。`pigeond admin
+  create-run` / `attach-observe` 签发短时 Capability Token；四家配置模板见
+  [docs/templates/mcp-wiring.md](docs/templates/mcp-wiring.md)。
 
 ## 验收基线
 
-在仓库根目录执行（本轮实测均 exit 0；详情与回执见
-[docs/evidence/wave3b/HANDOFF_REPORT.md](docs/evidence/wave3b/HANDOFF_REPORT.md)）：
+在仓库根目录执行：
 
 ```sh
 go vet ./...
@@ -156,14 +186,6 @@ xcodebuild -project apple/PigeonApp/PigeonApp.xcodeproj -scheme PigeonApp \
   -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
 ```
 
-本轮基线：Go 93 个顶层测试（9 个测试包）通过，Swift 61 个测试 0 failures，macOS 与
-iOS Simulator 两个无签名 build 均 `BUILD SUCCEEDED`；本地签名构建与 Mac/iPhone 重装见回执。
-
-真机签名构建另需未入库的本地覆盖配置并带 `-allowProvisioningUpdates`；步骤见签名模板。
-新增/修改文档必须满足脱敏红线：不出现本机用户名绝对路径、真实姓名、邮箱/账号、Team ID、
-APNs Key ID、私人 Bundle ID、具体金额或设备机型代码。
-
-更多入口：[用户实战手册](docs/user-guide.md) · [当前系统权威现状](docs/current-state.md) ·
-[MCP 接入模板](docs/templates/mcp-wiring.md) · [Tailscale 与签名模板](docs/templates/tailscale-serve-and-signing.md)
-· [架构定稿历史基线](docs/architecture-baseline-v1.md)。历史基线中早于本轮的 DSF 压缩/命令集
-描述已过时，冲突时以 `docs/current-state.md` 为准。
+架构边界、零新增依赖、INV-1 中立性与跨仓库脱敏检查由 `internal/archguard` 机械测试守卫；
+新增文档与提交信息不得包含本机绝对路径、用户名、邮箱、Team ID、APNs Key ID、真实 Bundle ID、
+UDID、任何凭据或真实余额数值。

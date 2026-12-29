@@ -2283,6 +2283,94 @@ final class WorkspaceDispatchTests: XCTestCase {
         continuation.finish()
         store.unpairLocal()
     }
+
+    func testWorkspaceFilePreviewDecodesWireShapeAndDefaults() {
+        let preview = Fixtures.decode(WorkspaceFilePreview.self, """
+        {
+          "v": "0.1",
+          "mission_id": "mis_alpha",
+          "workspace_key": "repo:alpha",
+          "display_name": "App.swift",
+          "relative_path": "Sources/App.swift",
+          "kind": "code",
+          "language": "swift",
+          "content": "let value = 1\\n",
+          "total_lines": 1,
+          "highlight_start": 10,
+          "highlight_end": 25,
+          "bytes": 14,
+          "truncated": false,
+          "modified_at": "2026-12-30T00:00:00Z"
+        }
+        """)
+        XCTAssertEqual(preview.v, "0.1")
+        XCTAssertEqual(preview.missionID, "mis_alpha")
+        XCTAssertEqual(preview.workspaceKey, "repo:alpha")
+        XCTAssertEqual(preview.displayName, "App.swift")
+        XCTAssertEqual(preview.relativePath, "Sources/App.swift")
+        XCTAssertEqual(preview.kind, "code")
+        XCTAssertEqual(preview.language, "swift")
+        XCTAssertEqual(preview.content, "let value = 1\n")
+        XCTAssertEqual(preview.totalLines, 1)
+        XCTAssertEqual(preview.highlightStart, 10)
+        XCTAssertEqual(preview.highlightEnd, 25)
+        XCTAssertEqual(preview.bytes, 14)
+        XCTAssertFalse(preview.truncated)
+        XCTAssertEqual(preview.modifiedAt, "2026-12-30T00:00:00Z")
+        XCTAssertTrue(preview.isCode)
+        XCTAssertFalse(preview.isMarkdown)
+
+        let minimal = Fixtures.decode(WorkspaceFilePreview.self, """
+        {"mission_id":"mis_alpha","kind":"markdown","content":"# 标题"}
+        """)
+        XCTAssertEqual(minimal.v, "0.1")
+        XCTAssertEqual(minimal.kind, "markdown")
+        XCTAssertEqual(minimal.content, "# 标题")
+        XCTAssertEqual(minimal.highlightStart, 0)
+        XCTAssertEqual(minimal.highlightEnd, 0)
+        XCTAssertFalse(minimal.truncated)
+        XCTAssertTrue(minimal.isMarkdown)
+    }
+
+    func testWorkspaceCodeHighlighterClassifiesKeywordsCommentsStringsAndNumbers() {
+        let source = """
+        // comment line
+        let value = "text"
+        let count = 42
+        /* block
+        still comment */
+        """
+        let lines = WorkspaceCodeHighlighter.highlightLines(source, language: "swift")
+        XCTAssertEqual(lines.count, 5)
+        XCTAssertEqual(lines.map(\.number), [1, 2, 3, 4, 5])
+        XCTAssertTrue(lines[0].tokens.allSatisfy { token in token.kind == .comment })
+        XCTAssertTrue(lines[1].tokens.contains { token in
+            token.text == "let" && token.kind == .keyword
+        })
+        XCTAssertTrue(lines[1].tokens.contains { token in
+            token.text == "\"text\"" && token.kind == .string
+        })
+        XCTAssertTrue(lines[2].tokens.contains { token in
+            token.text == "42" && token.kind == .number
+        })
+        XCTAssertTrue(lines[3].tokens.allSatisfy { token in token.kind == .comment })
+        XCTAssertTrue(lines[4].tokens.allSatisfy { token in token.kind == .comment })
+
+        let goTokens = WorkspaceCodeHighlighter.tokens(
+            in: "func main() { return 1 } // note",
+            language: "go"
+        )
+        XCTAssertTrue(goTokens.contains { token in
+            token.text == "func" && token.kind == .keyword
+        })
+        XCTAssertTrue(goTokens.contains { token in token.kind == .number })
+        XCTAssertTrue(goTokens.contains { token in token.kind == .comment })
+
+        let textTokens = WorkspaceCodeHighlighter.tokens(
+            in: "let value = 1", language: "text"
+        )
+        XCTAssertTrue(textTokens.allSatisfy { token in token.kind == .plain })
+    }
 }
 
 private final class DiscoveredHTTPTransport: PigeonHTTPTransport {

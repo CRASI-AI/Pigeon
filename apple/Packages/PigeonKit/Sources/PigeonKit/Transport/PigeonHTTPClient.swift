@@ -45,6 +45,9 @@ public protocol PigeonHTTPTransport: AnyObject {
     func events(after: Int64, limit: Int) async throws -> EventsBatch
     func messages(missionID: String, limit: Int) async throws -> MessageList
     func artifactPreview(artifactID: String, maxBytes: Int?) async throws -> ArtifactPreview
+    func fetchWorkspaceFile(
+        missionID: String, path: String, startLine: Int?, endLine: Int?
+    ) async throws -> WorkspaceFilePreview
     func quotas() async throws -> QuotaList
     func telemetry() async throws -> TelemetryList
     func telemetry(workspaceKey: String?) async throws -> TelemetryList
@@ -127,6 +130,14 @@ public extension PigeonHTTPTransport {
         throw PigeonClientError.invalidConfiguration("raw artifact read is not supported by this transport")
     }
 
+    /// Test transports that do not model workspace file previews inherit an
+    /// explicit error instead of silently returning empty content.
+    func fetchWorkspaceFile(
+        missionID: String, path: String, startLine: Int?, endLine: Int?
+    ) async throws -> WorkspaceFilePreview {
+        throw PigeonClientError.invalidConfiguration("workspace file preview is not supported by this transport")
+    }
+
     /// Test transports that do not model APNs uploads inherit this default.
     /// Production `PigeonHTTPClient` overrides it with the real authenticated
     /// `POST /v0/devices/apns` request.
@@ -198,6 +209,27 @@ public final class PigeonHTTPClient: PigeonHTTPTransport {
         var query: [URLQueryItem] = []
         if let maxBytes { query.append(URLQueryItem(name: "max_bytes", value: String(maxBytes))) }
         return try await get("/v0/artifacts/\(escape(artifactID))", query: query)
+    }
+
+    public func fetchWorkspaceFile(
+        missionID: String, path: String, startLine: Int? = nil, endLine: Int? = nil
+    ) async throws -> WorkspaceFilePreview {
+        let id = missionID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty else {
+            throw PigeonClientError.invalidConfiguration("群聊标识不能为空")
+        }
+        let trimmedPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPath.isEmpty else {
+            throw PigeonClientError.invalidConfiguration("文件路径不能为空")
+        }
+        var query: [URLQueryItem] = [URLQueryItem(name: "path", value: trimmedPath)]
+        if let startLine, startLine > 0 {
+            query.append(URLQueryItem(name: "start_line", value: String(startLine)))
+        }
+        if let endLine, endLine > 0 {
+            query.append(URLQueryItem(name: "end_line", value: String(endLine)))
+        }
+        return try await get("/v0/missions/\(escape(id))/files", query: query)
     }
 
     public func quotas() async throws -> QuotaList {

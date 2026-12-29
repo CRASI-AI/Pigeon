@@ -852,6 +852,93 @@ public struct ArtifactPreview: Codable, Equatable, Sendable {
     }
 }
 
+/// One read-only preview of a text, Markdown or code file inside a mission's
+/// bound workspace roots. `relativePath` never contains a host parent path.
+public struct WorkspaceFilePreview: Codable, Equatable, Sendable {
+    public let v: String
+    public let missionID: String
+    public let workspaceKey: String
+    public let displayName: String
+    public let relativePath: String
+    public let kind: String
+    public let language: String
+    public let content: String
+    public let totalLines: Int
+    public let highlightStart: Int
+    public let highlightEnd: Int
+    public let bytes: Int64
+    public let truncated: Bool
+    public let modifiedAt: String
+
+    public init(
+        v: String = "0.1",
+        missionID: String = "",
+        workspaceKey: String = "",
+        displayName: String = "",
+        relativePath: String = "",
+        kind: String = "text",
+        language: String = "text",
+        content: String = "",
+        totalLines: Int = 0,
+        highlightStart: Int = 0,
+        highlightEnd: Int = 0,
+        bytes: Int64 = 0,
+        truncated: Bool = false,
+        modifiedAt: String = ""
+    ) {
+        self.v = v
+        self.missionID = missionID
+        self.workspaceKey = workspaceKey
+        self.displayName = displayName
+        self.relativePath = relativePath
+        self.kind = kind
+        self.language = language
+        self.content = content
+        self.totalLines = totalLines
+        self.highlightStart = highlightStart
+        self.highlightEnd = highlightEnd
+        self.bytes = bytes
+        self.truncated = truncated
+        self.modifiedAt = modifiedAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case v
+        case missionID = "mission_id"
+        case workspaceKey = "workspace_key"
+        case displayName = "display_name"
+        case relativePath = "relative_path"
+        case kind, language, content
+        case totalLines = "total_lines"
+        case highlightStart = "highlight_start"
+        case highlightEnd = "highlight_end"
+        case bytes, truncated
+        case modifiedAt = "modified_at"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        v = try c.decodeIfPresent(String.self, forKey: .v) ?? "0.1"
+        missionID = try c.decodeIfPresent(String.self, forKey: .missionID) ?? ""
+        workspaceKey = try c.decodeIfPresent(String.self, forKey: .workspaceKey) ?? ""
+        displayName = try c.decodeIfPresent(String.self, forKey: .displayName) ?? ""
+        relativePath = try c.decodeIfPresent(String.self, forKey: .relativePath) ?? ""
+        kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "text"
+        language = try c.decodeIfPresent(String.self, forKey: .language) ?? "text"
+        content = try c.decodeIfPresent(String.self, forKey: .content) ?? ""
+        totalLines = try c.decodeIfPresent(Int.self, forKey: .totalLines) ?? 0
+        highlightStart = try c.decodeIfPresent(Int.self, forKey: .highlightStart) ?? 0
+        highlightEnd = try c.decodeIfPresent(Int.self, forKey: .highlightEnd) ?? 0
+        bytes = try c.decodeIfPresent(Int64.self, forKey: .bytes) ?? 0
+        truncated = try c.decodeIfPresent(Bool.self, forKey: .truncated) ?? false
+        modifiedAt = try c.decodeIfPresent(String.self, forKey: .modifiedAt) ?? ""
+    }
+
+    public var isMarkdown: Bool { kind == "markdown" }
+    public var isCode: Bool { kind == "code" }
+    public var isText: Bool { kind == "text" }
+}
+
 public struct MessageView: Codable, Equatable, Sendable, Identifiable {
     public let id: String
     public let missionID: String

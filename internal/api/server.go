@@ -334,6 +334,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /v0/engines/catalog", s.authed(s.handleEngineCatalog))
 	mux.HandleFunc("GET /v0/artifacts/{id}", s.authed(s.handleArtifact))
 	mux.HandleFunc("GET /v0/artifacts/{id}/raw", s.authed(s.handleArtifactRaw))
+	mux.HandleFunc("GET /v0/missions/{id}/files", s.authed(s.handleMissionFile))
 	mux.HandleFunc("POST /v0/missions/{id}/attachments", s.authed(s.handleMissionAttachmentUpload))
 	mux.HandleFunc("GET /v0/quotas", s.authed(s.handleQuotas))
 	mux.HandleFunc("GET /v0/telemetry", s.authed(s.handleTelemetry))
@@ -671,6 +672,42 @@ func (s *Server) handleArtifact(w http.ResponseWriter, r *http.Request, _ protoc
 		maxBytes = n
 	}
 	preview, err := s.hub.ArtifactPreview(r.Context(), r.PathValue("id"), maxBytes)
+	if err != nil {
+		writeProtocolError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, preview)
+}
+
+// handleMissionFile serves one read-only text preview from the mission's
+// bound workspace roots. All path validation, credential filtering and byte
+// caps live in core so every caller shares the same safety boundary.
+func (s *Server) handleMissionFile(w http.ResponseWriter, r *http.Request, _ protocol.DeviceView) {
+	pathValue := r.URL.Query().Get("path")
+	if strings.TrimSpace(pathValue) == "" {
+		writeProtocolError(w, protocol.E(protocol.CodeInvalidArgument, "path is required"))
+		return
+	}
+	startLine, endLine := 0, 0
+	if raw := strings.TrimSpace(r.URL.Query().Get("start_line")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil {
+			writeProtocolError(w, protocol.E(protocol.CodeInvalidArgument, "start_line must be an integer"))
+			return
+		}
+		startLine = n
+	}
+	if raw := strings.TrimSpace(r.URL.Query().Get("end_line")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil {
+			writeProtocolError(w, protocol.E(protocol.CodeInvalidArgument, "end_line must be an integer"))
+			return
+		}
+		endLine = n
+	}
+	preview, err := s.hub.ReadWorkspaceFile(
+		r.Context(), r.PathValue("id"), pathValue, startLine, endLine,
+	)
 	if err != nil {
 		writeProtocolError(w, err)
 		return

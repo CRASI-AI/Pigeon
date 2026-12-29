@@ -465,4 +465,61 @@ final class MarkdownMessageTests: XCTestCase {
         XCTAssertTrue(source.contains("```swift"))
         XCTAssertTrue(source.contains("**不丢符号**"))
     }
+
+    func testWorkspaceFileLinkParserDecodesChinesePathAndLineAnchors() {
+        let chineseURL = URL(
+            string: "file:///tmp/%E4%B8%AD%E6%96%87%E7%9B%AE%E5%BD%95/README.md#L10-L25"
+        )!
+        XCTAssertEqual(
+            WorkspaceFileLinkParser.parse(chineseURL),
+            WorkspaceFileLinkTarget(
+                path: "/tmp/中文目录/README.md",
+                startLine: 10,
+                endLine: 25
+            )
+        )
+
+        let shortRange = URL(string: "file:///tmp/app.swift#L10-25")!
+        XCTAssertEqual(
+            WorkspaceFileLinkParser.parse(shortRange),
+            WorkspaceFileLinkTarget(path: "/tmp/app.swift", startLine: 10, endLine: 25)
+        )
+
+        let singleLine = URL(string: "file:///tmp/app.swift#L10")!
+        XCTAssertEqual(
+            WorkspaceFileLinkParser.parse(singleLine),
+            WorkspaceFileLinkTarget(path: "/tmp/app.swift", startLine: 10, endLine: 10)
+        )
+
+        let noAnchor = URL(string: "file:///tmp/notes.txt")!
+        XCTAssertEqual(
+            WorkspaceFileLinkParser.parse(noAnchor),
+            WorkspaceFileLinkTarget(path: "/tmp/notes.txt", startLine: nil, endLine: nil)
+        )
+
+        let reversed = URL(string: "file:///tmp/app.swift#L25-L10")!
+        XCTAssertEqual(
+            WorkspaceFileLinkParser.parse(reversed),
+            WorkspaceFileLinkTarget(path: "/tmp/app.swift", startLine: 25, endLine: 25)
+        )
+    }
+
+    func testWorkspaceFileLinkParserLeavesExternalLinksAlone() {
+        XCTAssertNil(WorkspaceFileLinkParser.parse(URL(string: "https://example.com/README.md#L10")!))
+        XCTAssertNil(WorkspaceFileLinkParser.parse(URL(string: "http://example.com/app.swift")!))
+        XCTAssertNil(WorkspaceFileLinkParser.parse(URL(string: "mailto:someone%40example.com")!))
+        XCTAssertNil(WorkspaceFileLinkParser.parse(URL(string: "docs/README.md#L10")!))
+    }
+
+    func testInlineMarkdownKeepsWorkspaceFileLinksForParser() {
+        let source = "[文档](file:///tmp/%E4%B8%AD%E6%96%87.md#L10)"
+        let attributed = MarkdownInlineFormatter.attributedString(from: source)
+        let link = attributed.runs.compactMap(\.link).first
+        XCTAssertNotNil(link)
+        guard let link else { return }
+        let target = WorkspaceFileLinkParser.parse(link)
+        XCTAssertEqual(target?.path, "/tmp/中文.md")
+        XCTAssertEqual(target?.startLine, 10)
+        XCTAssertEqual(target?.endLine, 10)
+    }
 }

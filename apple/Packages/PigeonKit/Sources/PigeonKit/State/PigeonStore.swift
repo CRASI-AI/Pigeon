@@ -62,6 +62,7 @@ public final class PigeonStore: ObservableObject {
     @Published public private(set) var lastErrorMessage: String?
     @Published public private(set) var lastCommandErrorMessage: String?
     @Published public private(set) var lastArtifactError: String?
+    @Published public private(set) var lastWorkspaceFileError: String?
     @Published public private(set) var sessionHistoryError: String?
     @Published public private(set) var artifactPreviews: [String: ArtifactPreview] = [:]
     @Published public private(set) var engineCatalog: [String: EngineCatalogEntry] = [:]
@@ -1546,6 +1547,46 @@ public final class PigeonStore: ObservableObject {
         }
     }
 
+    /// Read one bounded preview of a text/Markdown/code file from the
+    /// mission's bound workspace roots. The Hub enforces path containment,
+    /// sensitive-name denial and the 128 KB content ceiling; the client only
+    /// renders the authenticated response or its clear Chinese error.
+    public func loadWorkspaceFile(
+        missionID: String, path: String, startLine: Int? = nil, endLine: Int? = nil
+    ) async -> WorkspaceFilePreview? {
+        lastWorkspaceFileError = nil
+        let id = missionID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty, !trimmedPath.isEmpty else {
+            lastWorkspaceFileError = "缺少群聊或文件路径"
+            return nil
+        }
+        guard connectionState != .unpaired, connectionState != .revoked else {
+            lastWorkspaceFileError = "设备尚未配对或已被撤销"
+            return nil
+        }
+        do {
+            let preview = try await http.fetchWorkspaceFile(
+                missionID: id,
+                path: trimmedPath,
+                startLine: startLine,
+                endLine: endLine
+            )
+            guard preview.missionID.isEmpty || preview.missionID == id else {
+                lastWorkspaceFileError = "返回的文件预览不属于当前群聊"
+                return nil
+            }
+            return preview
+        } catch let error as PigeonClientError where error.isUnauthorized {
+            handleUnauthorized()
+            lastWorkspaceFileError = "设备已失效，请重新配对"
+            return nil
+        } catch {
+            lastWorkspaceFileError = Self.workspaceFileErrorMessage(for: error)
+            return nil
+        }
+    }
+
     /// Read-only native-session history for one mounted role. Returns nil on
     /// failure/offline; `sessionHistoryError` carries a short user-facing
     /// message. Transcript bodies are never logged or cached to disk.
@@ -1657,6 +1698,26 @@ public final class PigeonStore: ObservableObject {
     private static func message(for error: Error) -> String {
         if let clientError = error as? PigeonClientError {
             return clientError.errorDescription ?? "请求失败"
+        }
+        return error.localizedDescription
+    }
+
+    /// Prefer the server's short Chinese business message over the generic
+    /// HTTP envelope so denied paths and binary files read clearly in the UI.
+    private static func workspaceFileErrorMessage(for error: Error) -> String {
+        if let clientError = error as? PigeonClientError {
+            switch clientError {
+            case .http(_, _, let message):
+                if let message, !message.isEmpty { return message }
+            case .commandFailed(let code, let message, _):
+                if !message.isEmpty { return "\(code)：\(message)" }
+            case .unauthorized(let code, let message):
+                if let message, !message.isEmpty { return message }
+                if let code, !code.isEmpty { return "设备未授权（\(code)）" }
+            default:
+                break
+            }
+            return clientError.errorDescription ?? "无法读取文件"
         }
         return error.localizedDescription
     }

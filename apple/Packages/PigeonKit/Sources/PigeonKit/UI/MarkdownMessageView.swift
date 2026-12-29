@@ -1,6 +1,67 @@
 import Foundation
 import SwiftUI
 
+/// One parsed `file://` link target inside a Markdown message. `path` is the
+/// percent-decoded filesystem path; the optional line range comes from a
+/// `#L123`, `#L123-L145` or `#L123-145` fragment.
+public struct WorkspaceFileLinkTarget: Equatable, Sendable {
+    public let path: String
+    public let startLine: Int?
+    public let endLine: Int?
+
+    public init(path: String, startLine: Int? = nil, endLine: Int? = nil) {
+        self.path = path
+        self.startLine = startLine
+        self.endLine = endLine
+    }
+}
+
+/// Pure value-type parser for workspace file links. Ordinary web links and
+/// mailto URLs are deliberately ignored so the system can open them normally.
+public enum WorkspaceFileLinkParser {
+    public static func parse(_ url: URL) -> WorkspaceFileLinkTarget? {
+        guard url.scheme?.lowercased() == "file" else { return nil }
+        let decodedPath = url.path
+        let path: String
+        if !decodedPath.isEmpty, decodedPath != "/" {
+            path = decodedPath
+        } else if let host = url.host, !host.isEmpty, host.lowercased() != "localhost" {
+            path = host.removingPercentEncoding ?? host
+        } else {
+            return nil
+        }
+        guard !path.isEmpty else { return nil }
+        let lines = parseLineFragment(url.fragment)
+        return WorkspaceFileLinkTarget(
+            path: path,
+            startLine: lines?.start,
+            endLine: lines?.end
+        )
+    }
+
+    private static func parseLineFragment(_ fragment: String?) -> (start: Int, end: Int)? {
+        guard let raw = fragment?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return nil }
+        var body = raw
+        guard body.first == "L" || body.first == "l" else { return nil }
+        body.removeFirst()
+        let pieces = body.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+        guard let first = pieces.first,
+              let start = Int(first), start > 0 else { return nil }
+        guard pieces.count == 2 else {
+            return (start, start)
+        }
+        var endText = String(pieces[1])
+        if endText.first == "L" || endText.first == "l" {
+            endText.removeFirst()
+        }
+        guard let parsedEnd = Int(endText), parsedEnd > 0 else {
+            return (start, start)
+        }
+        return (start, max(start, parsedEnd))
+    }
+}
+
 enum MarkdownTableAlignment: Equatable, Sendable {
     case left
     case center
@@ -752,6 +813,7 @@ public struct MarkdownMessageView: View {
     private let forwardRoles: [RoleProfile]
     private let canForward: Bool
     private let onForwardCode: ((RoleProfile, String) -> Void)?
+    private let onOpenFileLink: ((WorkspaceFileLinkTarget) -> Void)?
     private let markdownDepth: Int
 
     public init(
@@ -760,6 +822,7 @@ public struct MarkdownMessageView: View {
         forwardRoles: [RoleProfile] = [],
         canForward: Bool = false,
         onForwardCode: ((RoleProfile, String) -> Void)? = nil,
+        onOpenFileLink: ((WorkspaceFileLinkTarget) -> Void)? = nil,
         markdownDepth: Int = 0
     ) {
         self.document = MarkdownDocument.parse(markdown)
@@ -767,6 +830,7 @@ public struct MarkdownMessageView: View {
         self.forwardRoles = forwardRoles
         self.canForward = canForward
         self.onForwardCode = onForwardCode
+        self.onOpenFileLink = onOpenFileLink
         self.markdownDepth = markdownDepth
     }
 
@@ -779,12 +843,21 @@ public struct MarkdownMessageView: View {
                     forwardRoles: forwardRoles,
                     canForward: canForward,
                     onForwardCode: onForwardCode,
+                    onOpenFileLink: onOpenFileLink,
                     markdownDepth: markdownDepth
                 )
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .textSelection(.enabled)
+        .environment(\.openURL, OpenURLAction { url in
+            guard let onOpenFileLink,
+                  let target = WorkspaceFileLinkParser.parse(url) else {
+                return .systemAction
+            }
+            onOpenFileLink(target)
+            return .handled
+        })
     }
 }
 
@@ -805,6 +878,7 @@ private struct MarkdownBlockView: View {
     let forwardRoles: [RoleProfile]
     let canForward: Bool
     let onForwardCode: ((RoleProfile, String) -> Void)?
+    let onOpenFileLink: ((WorkspaceFileLinkTarget) -> Void)?
     var markdownDepth: Int = 0
 
     @ViewBuilder
@@ -824,6 +898,7 @@ private struct MarkdownBlockView: View {
                 forwardRoles: forwardRoles,
                 canForward: canForward,
                 onForwardCode: onForwardCode,
+                onOpenFileLink: onOpenFileLink,
                 markdownDepth: markdownDepth
             )
         case .dispatchProposal(let proposal, let raw):
@@ -841,6 +916,7 @@ private struct MarkdownBlockView: View {
                 forwardRoles: forwardRoles,
                 canForward: canForward,
                 onForwardCode: onForwardCode,
+                onOpenFileLink: onOpenFileLink,
                 markdownDepth: markdownDepth
             )
         case .list(let items):
@@ -851,6 +927,7 @@ private struct MarkdownBlockView: View {
                 forwardRoles: forwardRoles,
                 canForward: canForward,
                 onForwardCode: onForwardCode,
+                onOpenFileLink: onOpenFileLink,
                 markdownDepth: markdownDepth
             )
         case .divider:
@@ -879,6 +956,7 @@ private struct MarkdownCodeBlockView: View {
     let forwardRoles: [RoleProfile]
     let canForward: Bool
     let onForwardCode: ((RoleProfile, String) -> Void)?
+    let onOpenFileLink: ((WorkspaceFileLinkTarget) -> Void)?
     var markdownDepth: Int = 0
 
     @State private var showingRawSource = false
@@ -976,6 +1054,7 @@ private struct MarkdownCodeBlockView: View {
                     forwardRoles: forwardRoles,
                     canForward: canForward,
                     onForwardCode: onForwardCode,
+                    onOpenFileLink: onOpenFileLink,
                     markdownDepth: markdownDepth + 1
                 )
                 .padding(10)
@@ -1126,6 +1205,7 @@ private struct MarkdownQuoteView: View {
     let forwardRoles: [RoleProfile]
     let canForward: Bool
     let onForwardCode: ((RoleProfile, String) -> Void)?
+    let onOpenFileLink: ((WorkspaceFileLinkTarget) -> Void)?
     var markdownDepth: Int = 0
 
     var body: some View {
@@ -1137,6 +1217,7 @@ private struct MarkdownQuoteView: View {
                     forwardRoles: forwardRoles,
                     canForward: canForward,
                     onForwardCode: onForwardCode,
+                    onOpenFileLink: onOpenFileLink,
                     markdownDepth: markdownDepth
                 )
             }
@@ -1165,6 +1246,7 @@ private struct MarkdownListBlockView: View {
     let forwardRoles: [RoleProfile]
     let canForward: Bool
     let onForwardCode: ((RoleProfile, String) -> Void)?
+    let onOpenFileLink: ((WorkspaceFileLinkTarget) -> Void)?
     var markdownDepth: Int = 0
 
     var body: some View {
@@ -1177,6 +1259,7 @@ private struct MarkdownListBlockView: View {
                     forwardRoles: forwardRoles,
                     canForward: canForward,
                     onForwardCode: onForwardCode,
+                    onOpenFileLink: onOpenFileLink,
                     markdownDepth: markdownDepth
                 )
             }
@@ -1192,6 +1275,7 @@ private struct MarkdownListItemView: View {
     let forwardRoles: [RoleProfile]
     let canForward: Bool
     let onForwardCode: ((RoleProfile, String) -> Void)?
+    let onOpenFileLink: ((WorkspaceFileLinkTarget) -> Void)?
     var markdownDepth: Int = 0
 
     private var markerText: String {
@@ -1222,6 +1306,7 @@ private struct MarkdownListItemView: View {
                             forwardRoles: forwardRoles,
                             canForward: canForward,
                             onForwardCode: onForwardCode,
+                            onOpenFileLink: onOpenFileLink,
                             markdownDepth: markdownDepth
                         )
                     }
@@ -1236,6 +1321,7 @@ private struct MarkdownListItemView: View {
                     forwardRoles: forwardRoles,
                     canForward: canForward,
                     onForwardCode: onForwardCode,
+                    onOpenFileLink: onOpenFileLink,
                     markdownDepth: markdownDepth
                 )
                 .padding(.leading, 18)

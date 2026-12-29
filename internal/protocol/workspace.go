@@ -64,6 +64,27 @@ type WorkspaceBinding struct {
 	UpdatedAt         string            `json:"updated_at"`
 }
 
+// WorkspaceFilePreview is the authenticated, read-only preview of one regular
+// text file inside a mission's bound workspace roots. RelativePath is always
+// relative to the matched root, so no host parent path is disclosed. Content
+// is bounded by the Hub's workspace preview ceiling.
+type WorkspaceFilePreview struct {
+	V              string `json:"v"`
+	MissionID      string `json:"mission_id"`
+	WorkspaceKey   string `json:"workspace_key"`
+	DisplayName    string `json:"display_name"`
+	RelativePath   string `json:"relative_path"`
+	Kind           string `json:"kind"`
+	Language       string `json:"language"`
+	Content        string `json:"content"`
+	TotalLines     int    `json:"total_lines"`
+	HighlightStart int    `json:"highlight_start,omitempty"`
+	HighlightEnd   int    `json:"highlight_end,omitempty"`
+	Bytes          int64  `json:"bytes"`
+	Truncated      bool   `json:"truncated"`
+	ModifiedAt     string `json:"modified_at"`
+}
+
 const (
 	WorkspacePermissionReadOnly  = "readonly"
 	WorkspacePermissionWorkspace = "workspace"
