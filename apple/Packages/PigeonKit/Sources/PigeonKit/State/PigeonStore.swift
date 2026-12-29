@@ -64,6 +64,8 @@ public final class PigeonStore: ObservableObject {
     @Published public private(set) var lastArtifactError: String?
     @Published public private(set) var sessionHistoryError: String?
     @Published public private(set) var artifactPreviews: [String: ArtifactPreview] = [:]
+    @Published public private(set) var engineCatalog: [String: EngineCatalogEntry] = [:]
+    @Published public private(set) var engineCatalogError: String?
     @Published public private(set) var pendingDecisionGateIDs: Set<String> = []
     @Published public private(set) var isPostingMessage = false
     @Published public private(set) var isCreatingMission = false
@@ -86,6 +88,7 @@ public final class PigeonStore: ObservableObject {
     private var uploadedAPNSToken: String?
     private var isUploadingAPNSToken = false
     private var discoveredProjectsLoaded = false
+    private var imageDataCache: [String: Data] = [:]
 
     private let http: any PigeonHTTPTransport
     private let ws: any PigeonWSStreaming
@@ -287,6 +290,9 @@ public final class PigeonStore: ObservableObject {
             discoveredProjectsLoading = false
             discoveredProjectsError = nil
             discoveredProjectsLoaded = false
+            engineCatalog = [:]
+            engineCatalogError = nil
+            imageDataCache = [:]
             workspaceTelemetryByKey = [:]
             workspaceTelemetryError = nil
             lastSyncedAt = nil
@@ -322,6 +328,9 @@ public final class PigeonStore: ObservableObject {
         lastErrorMessage = nil
         lastCommandErrorMessage = nil
         artifactPreviews = [:]
+        engineCatalog = [:]
+        engineCatalogError = nil
+        imageDataCache = [:]
         workspaceSessionsByKey = [:]
         workspaceSessionsLoadingKey = nil
         workspaceSessionsError = nil
@@ -549,6 +558,7 @@ public final class PigeonStore: ObservableObject {
         // must ever hold the WebSocket.
         Task { [weak self] in await self?.refreshQuotas() }
         Task { [weak self] in await self?.refreshTelemetry() }
+        Task { [weak self] in await self?.loadEngineCatalog() }
         Task { [weak self] in await self?.uploadAPNSTokenIfPossible() }
     }
 
@@ -670,6 +680,9 @@ public final class PigeonStore: ObservableObject {
         lastSyncedAt = nil
         lastCommandErrorMessage = nil
         artifactPreviews = [:]
+        engineCatalog = [:]
+        engineCatalogError = nil
+        imageDataCache = [:]
         pendingNavigationMissionID = nil
         uploadedAPNSToken = nil
         connectionState = .revoked
@@ -1118,12 +1131,22 @@ public final class PigeonStore: ObservableObject {
         providerKind: String,
         permission: WorkspacePermissionTier,
         prompt: String,
-        nativeSessionID: String? = nil
+        nativeSessionID: String? = nil,
+        model: String? = nil,
+        reasoningEffort: String? = nil,
+        attachmentIDs: [String] = []
     ) async -> Bool {
         lastCommandErrorMessage = nil
         let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedPrompt.isEmpty else {
+        let trimmedAttachments = attachmentIDs
+            .map { item in item.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { item in !item.isEmpty }
+        guard !trimmedPrompt.isEmpty || !trimmedAttachments.isEmpty else {
             lastCommandErrorMessage = "任务指令不能为空"
+            return false
+        }
+        guard trimmedAttachments.count <= 4 else {
+            lastCommandErrorMessage = "单条消息最多附带 4 张图片"
             return false
         }
         do { try requireWritable() } catch { lastCommandErrorMessage = Self.message(for: error); return false }
@@ -1141,15 +1164,21 @@ public final class PigeonStore: ObservableObject {
         }
         guard !isDispatchingTask else { return false }
         let nativeRef = nativeSessionID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedModel = model?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedEffort = reasoningEffort?.trimmingCharacters(in: .whitespacesAndNewlines)
         isDispatchingTask = true
         defer { isDispatchingTask = false }
         let command = DeviceCommand(
             msgID: newMessageID("cmd"), action: CommandAction.dispatch,
             expectedRev: mission.rev, missionID: missionID,
-            workspaceKey: mission.workspaceKey, text: trimmedPrompt, slot: slot,
+            workspaceKey: mission.workspaceKey,
+            text: trimmedPrompt.isEmpty ? nil : trimmedPrompt, slot: slot,
             objectiveRef: "objective:dispatch", providerKind: providerKind,
             permissionTier: permission.rawValue,
             nativeRef: (nativeRef?.isEmpty ?? true) ? nil : nativeRef,
+            model: (trimmedModel?.isEmpty ?? true) ? nil : trimmedModel,
+            reasoningEffort: (trimmedEffort?.isEmpty ?? true) ? nil : trimmedEffort,
+            attachmentIDs: trimmedAttachments.isEmpty ? nil : trimmedAttachments,
             workspacePrimaryPath: binding.primaryPath,
             workspaceExtraPaths: binding.extraPaths,
             workspaceProviderHints: binding.providerHints,
@@ -1306,6 +1335,110 @@ public final class PigeonStore: ObservableObject {
             handleUnauthorized()
         } catch {
             workspaceSessionsError = Self.message(for: error)
+        }
+    }
+
+    /// Read the engine model/reasoning catalog. `force` asks the server to
+    /// bypass its five-minute cache; ordinary calls reuse the warm server
+    /// catalog and avoid redundant CLI/config scans.
+    public func loadEngineCatalog(force: Bool = false) async {
+        guard connectionState != .unpaired, connectionState != .revoked else { return }
+        if !force, !engineCatalog.isEmpty { return }
+        do {
+            let catalog = try await http.fetchEngineCatalog(refresh: force)
+            engineCatalog = Dictionary(
+                catalog.engines.map { entry in
+                    (entry.provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), entry)
+                },
+                uniquingKeysWith: { _, latest in latest }
+            )
+            engineCatalogError = nil
+        } catch let error as PigeonClientError where error.isUnauthorized {
+            handleUnauthorized()
+        } catch {
+            engineCatalogError = Self.message(for: error)
+        }
+    }
+
+    /// Resolve a role's provider kind (including legacy aliases) against the
+    /// read-only catalog without coupling presentation to provider names.
+    public func engineCatalogEntry(for providerKind: String?) -> EngineCatalogEntry? {
+        let key = (providerKind ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !key.isEmpty else { return nil }
+        if let direct = engineCatalog[key] { return direct }
+        switch key {
+        case "dsf", "deepseek", "deepseek-flash":
+            return engineCatalog["dsh"]
+        case "m4", "minimax", "minimax-code":
+            return engineCatalog["mcode"]
+        case "antigravity":
+            return engineCatalog["agy"]
+        default:
+            return nil
+        }
+    }
+
+    /// Upload one image attachment for a mission and return its metadata
+    /// receipt. Raw image bytes are never stored in error messages or logs.
+    @discardableResult
+    public func uploadAttachment(
+        missionID: String, mediaType: String, data: Data
+    ) async -> UploadedAttachment? {
+        lastCommandErrorMessage = nil
+        let id = missionID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty else {
+            lastCommandErrorMessage = "群聊标识不能为空"
+            return nil
+        }
+        guard !data.isEmpty else {
+            lastCommandErrorMessage = "图片内容为空"
+            return nil
+        }
+        guard data.count <= 10 << 20 else {
+            lastCommandErrorMessage = "单张图片不能超过 10 MB"
+            return nil
+        }
+        do {
+            try requireWritable()
+        } catch {
+            lastCommandErrorMessage = Self.message(for: error)
+            return nil
+        }
+        do {
+            return try await http.uploadMissionAttachment(
+                missionID: id, mediaType: mediaType, data: data
+            )
+        } catch {
+            _ = handleCommandError(error, missionID: id)
+            return nil
+        }
+    }
+
+    /// Load an immutable image artifact through the authenticated raw route.
+    /// Successful bytes stay in a process-memory cache only.
+    @discardableResult
+    public func loadImageData(artifactID: String, force: Bool = false) async -> Data? {
+        let id = artifactID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty else {
+            lastArtifactError = "图片标识不能为空"
+            return nil
+        }
+        if !force, let cached = imageDataCache[id] { return cached }
+        guard connectionState != .unpaired, connectionState != .revoked else {
+            lastArtifactError = "设备尚未配对或已被撤销"
+            return nil
+        }
+        lastArtifactError = nil
+        do {
+            let data = try await http.fetchRawArtifactData(artifactID: id)
+            imageDataCache[id] = data
+            return data
+        } catch let error as PigeonClientError where error.isUnauthorized {
+            handleUnauthorized()
+            return nil
+        } catch {
+            lastArtifactError = Self.message(for: error)
+            return nil
         }
     }
 

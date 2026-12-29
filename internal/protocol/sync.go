@@ -229,6 +229,9 @@ type DeviceCommand struct {
 	Enabled                    *bool             `json:"enabled,omitempty"`
 	PermissionTier             string            `json:"permission_tier,omitempty"`
 	NativeRef                  string            `json:"native_ref,omitempty"`
+	Model                      string            `json:"model,omitempty"`
+	ReasoningEffort            string            `json:"reasoning_effort,omitempty"`
+	AttachmentIDs              []string          `json:"attachment_ids,omitempty"`
 	WorkspacePrimaryPath       string            `json:"workspace_primary_path,omitempty"`
 	WorkspaceExtraPaths        []string          `json:"workspace_extra_paths,omitempty"`
 	WorkspaceProviderHints     map[string]string `json:"workspace_provider_hints,omitempty"`

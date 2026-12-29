@@ -277,6 +277,26 @@ public enum HumanPresentation {
 
     // MARK: - Workspace and dispatch presentation
 
+    /// Chinese label for one neutral reasoning-effort token. Unknown tokens
+    /// are shown verbatim rather than silently mapped to a different level.
+    public static func reasoningEffortDisplayName(_ raw: String) -> String {
+        let value = trimmed(raw)
+        switch value.lowercased() {
+        case "none": return "不思考"
+        case "low": return "低推理"
+        case "medium": return "中推理"
+        case "high": return "高推理"
+        case "xhigh": return "超高推理"
+        case "max": return "极致推理"
+        case "ultra": return "极深推理"
+        default: return value.isEmpty ? "默认推理" : value
+        }
+    }
+
+    public static func reasoningEffortLabel(_ raw: String) -> String {
+        reasoningEffortDisplayName(raw)
+    }
+
     public static func workspacePermissionDisplayName(_ raw: String) -> String {
         switch trimmed(raw).lowercased() {
         case "readonly": return "只读调研"

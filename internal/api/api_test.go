@@ -1,10 +1,12 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"os"
@@ -23,6 +25,21 @@ import (
 	"pigeon/internal/store"
 	"pigeon/internal/telemetry"
 )
+
+type staticCatalogProvider struct {
+	mu          sync.Mutex
+	calls       int
+	lastRefresh bool
+	catalog     protocol.EngineCatalog
+}
+
+func (p *staticCatalogProvider) Catalog(_ context.Context, refresh bool) protocol.EngineCatalog {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.calls++
+	p.lastRefresh = refresh
+	return p.catalog
+}
 
 func TestValidateBindAddrRules(t *testing.T) {
 	allowed := []string{
@@ -62,6 +79,9 @@ func TestHTTPAuthPairingAndSnapshot(t *testing.T) {
 		{"GET", "/v0/events?after=0", ""},
 		{"GET", "/v0/quotas", ""},
 		{"GET", "/v0/artifacts/not-an-id", ""},
+		{"GET", "/v0/engines/catalog", ""},
+		{"GET", "/v0/artifacts/" + "art_" + strings.Repeat("0", 32) + "/raw", ""},
+		{"POST", "/v0/missions/" + "mis_missing" + "/attachments", ""},
 		{"POST", "/v0/commands", `{}`},
 		{"POST", "/v0/stop", `{}`},
 	}
@@ -129,6 +149,171 @@ func TestHTTPAuthPairingAndSnapshot(t *testing.T) {
 	// Malformed command bodies are strict-decoded and rejected.
 	if status, _ := e.do("POST", "/v0/commands", e.macToken, `{"v":"0.1","msg_id":"x","action":"post","expected_rev":1,"unknown":true}`); status != http.StatusBadRequest {
 		t.Fatalf("strict decode status=%d, want 400", status)
+	}
+}
+
+func TestHTTPEngineCatalogIsAuthenticatedReadOnlyAndHonorsRefresh(t *testing.T) {
+	provider := &staticCatalogProvider{catalog: protocol.EngineCatalog{
+		V: protocol.Version, GeneratedAt: "2026-12-29T08:00:00Z",
+		Engines: []protocol.EngineCatalogEntry{
+			{
+				Provider: "engine-a", SupportsModel: true, SupportsEffort: true,
+				SupportsImages: true, DefaultEfforts: []string{"low", "high"},
+				Models: []protocol.EngineModelOption{{ID: "model-a", DisplayName: "Model A"}},
+			},
+			{Provider: "engine-b", SupportsImages: true, Models: []protocol.EngineModelOption{}},
+		},
+	}}
+	e := newAPIEnv(t, func(opts *Options) { opts.Catalog = provider })
+	if status, _ := e.do("GET", "/v0/engines/catalog", "", nil); status != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated catalog status = %d, want 401", status)
+	}
+	status, body := e.do("GET", "/v0/engines/catalog", e.macToken, nil)
+	if status != http.StatusOK {
+		t.Fatalf("catalog status=%d body=%s", status, body)
+	}
+	var got protocol.EngineCatalog
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatalf("decode catalog: %v (%s)", err, body)
+	}
+	if got.V != protocol.Version || len(got.Engines) != 2 || got.Engines[0].Models[0].ID != "model-a" {
+		t.Fatalf("catalog = %+v", got)
+	}
+	provider.mu.Lock()
+	if provider.calls != 1 || provider.lastRefresh {
+		t.Fatalf("first catalog call = calls:%d refresh:%v", provider.calls, provider.lastRefresh)
+	}
+	provider.mu.Unlock()
+	status, _ = e.do("GET", "/v0/engines/catalog?refresh=1", e.iphoneToken, nil)
+	if status != http.StatusOK {
+		t.Fatalf("forced catalog status = %d", status)
+	}
+	provider.mu.Lock()
+	if provider.calls != 2 || !provider.lastRefresh {
+		t.Fatalf("forced catalog call = calls:%d refresh:%v", provider.calls, provider.lastRefresh)
+	}
+	provider.mu.Unlock()
+	// A second authenticated device gets the same read-only catalog.
+	if status, _ := e.do("GET", "/v0/engines/catalog", e.iphoneToken, nil); status != http.StatusOK {
+		t.Fatalf("iphone catalog status = %d", status)
+	}
+}
+
+func TestHTTPImagesUploadFetchHeadersLimitsAndDispatch(t *testing.T) {
+	e := newAPIEnv(t)
+	ctx := context.Background()
+	png := []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 'I', 'H', 'D', 'R'}
+	doRaw := func(method, path, token, contentType string, body []byte) (int, http.Header, []byte) {
+		t.Helper()
+		req, err := http.NewRequest(method, e.base+path, bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		resp, err := e.client.Do(req)
+		if err != nil {
+			t.Fatalf("%s %s: %v", method, path, err)
+		}
+		defer resp.Body.Close()
+		out, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("read %s %s: %v", method, path, err)
+		}
+		return resp.StatusCode, resp.Header.Clone(), out
+	}
+
+	path := "/v0/missions/" + e.mission.ID + "/attachments"
+	if status, _, _ := doRaw("POST", path, "", "image/png", png); status != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated upload status = %d, want 401", status)
+	}
+	if status, _, _ := doRaw("POST", path, e.macToken, "image/gif", []byte("GIF89a")); status != http.StatusBadRequest {
+		t.Fatalf("unsupported upload status = %d, want 400", status)
+	}
+	if status, _, _ := doRaw("POST", path, e.macToken, "image/png", bytes.Repeat([]byte{0}, 10<<20+1)); status == http.StatusOK {
+		t.Fatal("oversized upload succeeded")
+	}
+	status, _, body := doRaw("POST", path, e.macToken, "image/png", png)
+	if status != http.StatusOK {
+		t.Fatalf("upload status=%d body=%s", status, body)
+	}
+	var uploaded protocol.UploadedAttachment
+	if err := json.Unmarshal(body, &uploaded); err != nil {
+		t.Fatalf("decode upload: %v (%s)", err, body)
+	}
+	if uploaded.ID == "" || uploaded.MediaType != "image/png" ||
+		uploaded.Bytes != int64(len(png)) || uploaded.Digest != protocol.SHA256Hex(png) {
+		t.Fatalf("uploaded = %+v", uploaded)
+	}
+	// Same digest in the same mission is idempotent.
+	status, _, body = doRaw("POST", path, e.iphoneToken, "image/png", png)
+	if status != http.StatusOK {
+		t.Fatalf("idempotent upload status=%d body=%s", status, body)
+	}
+	var again protocol.UploadedAttachment
+	if err := json.Unmarshal(body, &again); err != nil || again.ID != uploaded.ID {
+		t.Fatalf("idempotent upload = %+v err=%v", again, err)
+	}
+
+	rawPath := "/v0/artifacts/" + uploaded.ID + "/raw"
+	if status, _, _ := doRaw("GET", rawPath, "", "", nil); status != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated raw status = %d, want 401", status)
+	}
+	status, headers, body := doRaw("GET", rawPath, e.macToken, "", nil)
+	if status != http.StatusOK {
+		t.Fatalf("raw status=%d body=%s", status, body)
+	}
+	if !bytes.Equal(body, png) ||
+		headers.Get("Content-Type") != "image/png" ||
+		headers.Get("Cache-Control") != "private, max-age=3600" ||
+		headers.Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("raw response headers=%v body=%x", headers, body)
+	}
+	_, textArtifactID := e.reportArtifact("api-text.txt", []byte("not image"), "text/plain")
+	if status, _, _ := doRaw("GET", "/v0/artifacts/"+textArtifactID+"/raw", e.macToken, "", nil); status != http.StatusBadRequest {
+		t.Fatalf("non-image raw status = %d, want 400", status)
+	}
+
+	snap := e.snapshot(e.macToken)
+	status, body = e.do("POST", "/v0/commands", e.macToken, map[string]any{
+		"v": protocol.Version, "msg_id": "cmd_http_image_dispatch", "action": "dispatch",
+		"expected_rev": snap.Missions[0].Rev, "mission_id": e.mission.ID,
+		"slot": "executor", "provider_kind": "engine-a", "permission_tier": "readonly",
+		"model": "model-a", "reasoning_effort": "high", "attachment_ids": []string{uploaded.ID},
+	})
+	if status != http.StatusOK {
+		t.Fatalf("image dispatch status=%d body=%s", status, body)
+	}
+	var cmdResp protocol.CommandResponse
+	if err := json.Unmarshal(body, &cmdResp); err != nil || cmdResp.Status != protocol.StatusOK {
+		t.Fatalf("image dispatch response = %s err=%v", body, err)
+	}
+	messages, err := e.hub.ListMissionMessages(ctx, e.mission.ID, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, message := range messages.Messages {
+		if message.Kind != "command.dispatch" {
+			continue
+		}
+		var dispatchBody map[string]any
+		if err := json.Unmarshal(message.Body, &dispatchBody); err != nil {
+			t.Fatal(err)
+		}
+		if dispatchBody["prompt"] == "请查看附图" && dispatchBody["model"] == "model-a" &&
+			dispatchBody["reasoning_effort"] == "high" {
+			if ids, _ := dispatchBody["attachment_ids"].([]any); len(ids) == 1 && ids[0] == uploaded.ID {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("dispatch message did not preserve image options: %+v", messages.Messages)
 	}
 }
 

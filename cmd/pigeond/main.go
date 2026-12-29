@@ -277,6 +277,11 @@ External execution binary overrides: --codex-bin, --agy-bin, --dsh-bin and
 	runnerManager.Register(adapter.NewAgyRunner(*agyBin))
 	runnerManager.Register(adapter.NewDSHRunner(*dshBin))
 	runnerManager.Register(adapter.NewMCodeRunner(*mcodeBin))
+	catalogProvider := adapter.NewCatalogProvider(adapter.CatalogOptions{
+		AgyBin:            *agyBin,
+		AgyProxyURL:       strings.TrimSpace(*agyProxy),
+		MiniMaxConfigPath: *mcodeConfigFile,
+	})
 	if !runnerManager.Attach() {
 		_ = st.Close()
 		_ = lock.Close()
@@ -335,7 +340,8 @@ External execution binary overrides: --codex-bin, --agy-bin, --dsh-bin and
 			telAgg.Reconfigure(buildTelemetryEntriesFromRoles(current, *agyBrainDir, *codexSessionsDir, *dshSessionsDir, *mcodeSessionsDir, *mcodeConfigFile))
 		})
 		apiSrv, err = api.Listen(*httpAddr, hub, api.Options{
-			Quota: agg, Telemetry: telAgg, Discovery: scanner, Observer: obs, Logger: logger,
+			Quota: agg, Telemetry: telAgg, Discovery: scanner, Catalog: catalogProvider,
+			Observer: obs, Logger: logger,
 		})
 		if err != nil {
 			qcancel()

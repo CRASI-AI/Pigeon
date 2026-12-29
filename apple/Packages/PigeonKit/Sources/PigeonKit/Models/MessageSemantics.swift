@@ -240,14 +240,36 @@ public struct DispatchMessageBody: Codable, Equatable, Sendable {
     public let operationID: String
     public let slot: String
     public let objectiveRef: String
+    public let model: String?
+    public let reasoningEffort: String?
+    public let attachmentIDs: [String]?
+
+    public init(
+        runID: String, operationID: String, slot: String, objectiveRef: String,
+        model: String? = nil, reasoningEffort: String? = nil,
+        attachmentIDs: [String]? = nil
+    ) {
+        self.runID = runID
+        self.operationID = operationID
+        self.slot = slot
+        self.objectiveRef = objectiveRef
+        self.model = model
+        self.reasoningEffort = reasoningEffort
+        self.attachmentIDs = attachmentIDs
+    }
 
     enum CodingKeys: String, CodingKey {
         case runID = "run_id"
         case operationID = "operation_id"
         case slot
         case objectiveRef = "objective_ref"
+        case model
+        case reasoningEffort = "reasoning_effort"
+        case attachmentIDs = "attachment_ids"
     }
 }
+
+public typealias CommandDispatchBody = DispatchMessageBody
 
 public extension MessageView {
     var chatText: String? {
@@ -276,6 +298,10 @@ public extension MessageView {
 
     var dispatchBody: DispatchMessageBody? {
         body.decoded(DispatchMessageBody.self)
+    }
+
+    var dispatchAttachmentIDs: [String] {
+        dispatchBody?.attachmentIDs ?? []
     }
 
     var artifactID: String? {

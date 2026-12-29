@@ -69,6 +69,17 @@ func (r *MCodeRunner) Arguments(spec DispatchSpec) ([]string, error) {
 	case PermissionElevatedOnce:
 		args = append(args, "--permission", "full")
 	}
+	if model := strings.TrimSpace(spec.Model); model != "" {
+		args = append(args, "--model", model)
+	}
+	if effort := strings.TrimSpace(spec.ReasoningEffort); effort != "" {
+		args = append(args, "--effort", effort)
+	}
+	for _, path := range spec.AttachmentPaths {
+		if trimmed := strings.TrimSpace(path); trimmed != "" {
+			args = append(args, "--file", trimmed)
+		}
+	}
 	if spec.NativeSessionID != "" {
 		args = append(args, "--session", spec.NativeSessionID)
 	}

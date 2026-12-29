@@ -135,6 +135,144 @@ func TestCodexArgumentsRespectVerifiedExecResumeSurface(t *testing.T) {
 	}
 }
 
+func TestRunnerArgumentsMapModelEffortAndImageFlags(t *testing.T) {
+	base := t.TempDir()
+	workspace := filepath.Join(base, "work")
+	if err := os.MkdirAll(workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	attDir := filepath.Join(base, "attachments")
+	imageOne := filepath.Join(attDir, "attachment-1.png")
+	imageTwo := filepath.Join(attDir, "attachment-2.jpg")
+
+	codex := NewCodexRunner("codex")
+	newSpec := DispatchSpec{
+		PrimaryPath: workspace, Permission: PermissionReadOnly, Prompt: "inspect",
+		Model: "model-codex", ReasoningEffort: "xhigh",
+		AttachmentPaths: []string{imageOne, imageTwo}, AttachmentDir: attDir,
+	}
+	newArgs, err := codex.Arguments(newSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newJoined := strings.Join(newArgs, " ")
+	for _, needle := range []string{
+		"-m model-codex", "--effort xhigh", "-i " + imageOne, "-i " + imageTwo,
+	} {
+		if !strings.Contains(newJoined, needle) {
+			t.Fatalf("new codex args missing %q: %v", needle, newArgs)
+		}
+	}
+	if newArgs[len(newArgs)-1] != "inspect" {
+		t.Fatalf("new codex prompt should stay last: %v", newArgs)
+	}
+	resumeSpec := newSpec
+	resumeSpec.NativeSessionID = "thread-123"
+	resumeArgs, err := codex.Arguments(resumeSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resumeJoined := strings.Join(resumeArgs, " ")
+	for _, needle := range []string{
+		"exec resume --json", "-m model-codex", "--effort xhigh", imageOne, imageTwo,
+		"请使用文件读取工具直接查看并结合回答",
+	} {
+		if !strings.Contains(resumeJoined, needle) {
+			t.Fatalf("resume codex args missing %q: %v", needle, resumeArgs)
+		}
+	}
+	for _, arg := range resumeArgs {
+		if arg == "-i" || arg == "--image" {
+			t.Fatalf("resume codex args should describe image paths in prompt, not -i: %v", resumeArgs)
+		}
+	}
+	if resumeArgs[len(resumeArgs)-1] == "inspect" || !strings.Contains(resumeArgs[len(resumeArgs)-1], imageTwo) {
+		t.Fatalf("resume codex prompt should contain image paths: %v", resumeArgs)
+	}
+
+	agy := NewAgyRunner("agy")
+	agy.CLIStoreDir = t.TempDir()
+	agyArgs, err := agy.Arguments(newSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agyJoined := strings.Join(agyArgs, " ")
+	for _, needle := range []string{
+		"--model model-codex", "--effort xhigh", "--add-dir " + attDir,
+	} {
+		if !strings.Contains(agyJoined, needle) {
+			t.Fatalf("agy args missing %q: %v", needle, agyArgs)
+		}
+	}
+	printArg := agyArgs[len(agyArgs)-1]
+	if !strings.Contains(printArg, "用户附带了以下本地图片文件，请使用文件读取工具直接查看并结合回答：") ||
+		!strings.Contains(printArg, imageOne) || !strings.Contains(printArg, imageTwo) {
+		t.Fatalf("agy prompt missing image instructions: %q", printArg)
+	}
+
+	mcode := NewMCodeRunner("mcode")
+	mcodeArgs, err := mcode.Arguments(newSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mcodeJoined := strings.Join(mcodeArgs, " ")
+	for _, needle := range []string{
+		"--model model-codex", "--effort xhigh", "--file " + imageOne, "--file " + imageTwo,
+	} {
+		if !strings.Contains(mcodeJoined, needle) {
+			t.Fatalf("mcode args missing %q: %v", needle, mcodeArgs)
+		}
+	}
+
+	dshScript := writeExecutable(t, base, "fake-dsh-attachments", `#!/bin/sh
+printf '%s\n' "$@" > args.txt
+cat > stdin.txt
+printf '%s\n' '{"type":"final","sessionId":"session-images","reason":{"kind":"completed"},"text":"ok"}'
+`)
+	dsh := NewDSHRunner(dshScript)
+	dshSpec := newSpec
+	dshSpec.Model = "ignored-model"
+	dshSpec.ReasoningEffort = "ignored-effort"
+	dshSpec.Permission = PermissionWorkspace
+	dshArgs, err := dsh.Arguments(dshSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dshJoined := strings.Join(dshArgs, " ")
+	if strings.Contains(dshJoined, "ignored-model") || strings.Contains(dshJoined, "ignored-effort") {
+		t.Fatalf("dsh must ignore unsupported model/effort: %v", dshArgs)
+	}
+	if !strings.Contains(dshJoined, "--add-dir "+attDir) {
+		t.Fatalf("dsh workspace args missing attachment dir: %v", dshArgs)
+	}
+	dshSpec.Permission = PermissionElevatedOnce
+	elevatedArgs, err := dsh.Arguments(dshSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(elevatedArgs, " "), "--add-dir "+attDir) {
+		t.Fatalf("dsh elevated args missing attachment dir: %v", elevatedArgs)
+	}
+	dshSpec.Permission = PermissionReadOnly
+	readonlyArgs, err := dsh.Arguments(dshSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(strings.Join(readonlyArgs, " "), "--add-dir "+attDir) {
+		t.Fatalf("dsh readonly args unexpectedly passed attachment dir: %v", readonlyArgs)
+	}
+	dshSpec.Permission = PermissionWorkspace
+	sink := &recordingSink{}
+	if _, err := dsh.Run(context.Background(), dshSpec, sink); err != nil {
+		t.Fatalf("dsh attachment run: %v", err)
+	}
+	stdin := readTestFile(t, filepath.Join(workspace, "stdin.txt"))
+	if !strings.Contains(stdin, "用户附带了以下本地图片文件") ||
+		!strings.Contains(stdin, imageOne) || !strings.Contains(stdin, imageTwo) {
+		t.Fatalf("dsh stdin missing image instructions: %q", stdin)
+	}
+}
+
 func TestAgyArgumentsMapPermissionTierAndOptionalFlags(t *testing.T) {
 	runner := NewAgyRunner("agy")
 	runner.CLIStoreDir = t.TempDir()
@@ -1660,15 +1798,18 @@ type fakeHub struct {
 	doneErr    error
 	proposeErr error
 
-	acquireCalls int
-	releaseCalls int
-	progress     []protocol.RunProgressReport
-	done         []protocol.RunDoneReport
-	failed       []protocol.RunFailedReport
-	artifacts    []protocol.RunArtifactInput
-	nativeRefs   []string
-	finished     []protocol.ExecutionFinish
-	proposals    []protocol.HandoffDispatchProposal
+	acquireCalls    int
+	releaseCalls    int
+	progress        []protocol.RunProgressReport
+	done            []protocol.RunDoneReport
+	failed          []protocol.RunFailedReport
+	artifacts       []protocol.RunArtifactInput
+	nativeRefs      []string
+	finished        []protocol.ExecutionFinish
+	proposals       []protocol.HandoffDispatchProposal
+	attachments     []protocol.ImageAttachment
+	attachmentErr   error
+	attachmentCalls int
 
 	dispatchHook     func(protocol.DispatchJob)
 	stopHook         func()
@@ -1758,6 +1899,18 @@ func (h *fakeHub) ProposeHandoffDispatch(_ context.Context, proposal protocol.Ha
 		return "", err
 	}
 	return "gate_fake", nil
+}
+func (h *fakeHub) ResolveAttachmentArtifacts(_ context.Context, missionID string, ids []string) ([]protocol.ImageAttachment, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.attachmentCalls++
+	if missionID != "mis_test" || len(ids) != len(h.attachments) {
+		return nil, protocol.E(protocol.CodeInvalidArgument, "attachment request mismatch")
+	}
+	if h.attachmentErr != nil {
+		return nil, h.attachmentErr
+	}
+	return append([]protocol.ImageAttachment(nil), h.attachments...), nil
 }
 func (h *fakeHub) SetDispatchHook(fn func(protocol.DispatchJob)) { h.dispatchHook = fn }
 func (h *fakeHub) SetStopHook(fn func())                         { h.stopHook = fn }
@@ -1958,6 +2111,79 @@ func TestManagerReportsUnsupportedEngineIntoChat(t *testing.T) {
 	if hub.failed[0].Code != "ENGINE_NOT_READY" ||
 		!strings.Contains(hub.failed[0].Message, "该引擎将在 Wave 4b-2 接入执行器") {
 		t.Fatalf("failure report = %+v", hub.failed[0])
+	}
+}
+
+func TestManagerMaterializesReadOnlyImageDirectoryAndCleansUp(t *testing.T) {
+	hub := newFakeHub(baseBinding(t))
+	hub.attachments = []protocol.ImageAttachment{
+		{ID: "art_one", MediaType: "image/png", Data: []byte("png-bytes")},
+		{ID: "art_two", MediaType: "image/jpeg", Data: []byte("jpeg-bytes")},
+	}
+	manager := NewManager(hub, ManagerOptions{ProgressEvery: time.Hour})
+	type observed struct {
+		dir, model, effort, stdinPrompt string
+		paths                           []string
+		contents                        [][]byte
+		modes                           []os.FileMode
+		dirMode                         os.FileMode
+	}
+	seen := make(chan observed, 1)
+	manager.Register(&funcRunner{kind: "engine-a", run: func(_ context.Context, spec DispatchSpec, _ EventSink) (RunOutcome, error) {
+		got := observed{
+			dir: spec.AttachmentDir, model: spec.Model, effort: spec.ReasoningEffort,
+			stdinPrompt: spec.Prompt, paths: append([]string(nil), spec.AttachmentPaths...),
+		}
+		if info, err := os.Stat(spec.AttachmentDir); err == nil {
+			got.dirMode = info.Mode().Perm()
+		}
+		for _, path := range spec.AttachmentPaths {
+			data, _ := os.ReadFile(path)
+			got.contents = append(got.contents, data)
+			if info, err := os.Stat(path); err == nil {
+				got.modes = append(got.modes, info.Mode().Perm())
+			}
+		}
+		seen <- got
+		return RunOutcome{Summary: "done"}, nil
+	}})
+	job := baseJob("readonly")
+	job.Model = "model-a"
+	job.ReasoningEffort = "high"
+	job.AttachmentIDs = []string{"art_one", "art_two"}
+	manager.HandleDispatch(job)
+	var got observed
+	select {
+	case got = <-seen:
+	case <-time.After(2 * time.Second):
+		t.Fatal("runner did not receive materialized attachments")
+	}
+	if got.model != "model-a" || got.effort != "high" {
+		t.Fatalf("spec model/effort = %q/%q", got.model, got.effort)
+	}
+	if got.dirMode != 0o700 {
+		t.Fatalf("attachment dir mode = %o, want 0700", got.dirMode)
+	}
+	if len(got.paths) != 2 || !strings.HasSuffix(got.paths[0], ".png") || !strings.HasSuffix(got.paths[1], ".jpg") {
+		t.Fatalf("attachment paths = %v", got.paths)
+	}
+	if filepath.Dir(got.paths[0]) != got.dir || filepath.Dir(got.paths[1]) != got.dir {
+		t.Fatalf("attachment paths escaped temp dir: %v in %q", got.paths, got.dir)
+	}
+	for i := range got.paths {
+		if got.modes[i] != 0o400 {
+			t.Fatalf("attachment %d mode = %o, want 0400", i, got.modes[i])
+		}
+	}
+	if string(got.contents[0]) != "png-bytes" || string(got.contents[1]) != "jpeg-bytes" {
+		t.Fatalf("attachment content altered: %q / %q", got.contents[0], got.contents[1])
+	}
+	waitForAdapter(t, 2*time.Second, "attachment run cleanup", func() bool {
+		_, err := os.Stat(got.dir)
+		return !manager.HasActiveDispatch("mis_test", "executor") && os.IsNotExist(err)
+	})
+	if hub.attachmentCalls != 1 {
+		t.Fatalf("attachment resolver calls = %d, want 1", hub.attachmentCalls)
 	}
 }
 

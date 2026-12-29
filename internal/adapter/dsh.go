@@ -76,6 +76,10 @@ func (r *DSHRunner) Arguments(spec DispatchSpec) ([]string, error) {
 			}
 		}
 	}
+	if (permission == PermissionWorkspace || permission == PermissionElevatedOnce) &&
+		strings.TrimSpace(spec.AttachmentDir) != "" {
+		args = append(args, "--add-dir", strings.TrimSpace(spec.AttachmentDir))
+	}
 	args = append(args, "-")
 	return args, nil
 }
@@ -161,7 +165,10 @@ func (r *DSHRunner) Run(ctx context.Context, spec DispatchSpec, sink EventSink) 
 	cmd := exec.Command(r.binary(), args...)
 	cmd.Dir = spec.PrimaryPath
 	cmd.Env = childEnvironment(false, "")
-	cmd.Stdin = strings.NewReader(spec.Prompt)
+	cmd.Stdin = strings.NewReader(dispatchPromptWithImages(
+		spec.Prompt, spec.AttachmentPaths,
+		"用户附带了以下本地图片文件，请使用文件读取工具直接查看并结合回答：",
+	))
 	proc, err := startManagedCommand(ctx, cmd)
 	if err != nil {
 		sink.OnFailed("SPAWN_FAILED", "无法启动执行子进程")

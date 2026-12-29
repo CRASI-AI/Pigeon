@@ -10,6 +10,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"mime"
 	"net"
 	"net/http"
 	"strconv"
@@ -52,11 +53,18 @@ type SessionHistoryReader interface {
 	SessionHistory(ctx context.Context, missionID, slot string, limit int) (protocol.SessionHistoryList, error)
 }
 
+// EngineCatalogProvider is the read-only catalog surface consumed by the
+// authenticated /v0/engines/catalog route.
+type EngineCatalogProvider interface {
+	Catalog(ctx context.Context, refresh bool) protocol.EngineCatalog
+}
+
 // Options tunes the optional sync API. Zero values select safe defaults.
 type Options struct {
 	Quota        *quota.Aggregator
 	Telemetry    *telemetry.Aggregator
 	Discovery    *discovery.Scanner
+	Catalog      EngineCatalogProvider
 	Observer     ExternalSessionSyncer
 	ExternalSync ExternalSessionSyncer
 	History      SessionHistoryReader
@@ -120,6 +128,7 @@ type Server struct {
 	quota        *quota.Aggregator
 	telemetry    *telemetry.Aggregator
 	discovery    *discovery.Scanner
+	catalog      EngineCatalogProvider
 	externalSync ExternalSessionSyncer
 	history      SessionHistoryReader
 	logger       *log.Logger
@@ -174,6 +183,7 @@ func Listen(addr string, hub *core.Hub, opts Options) (*Server, error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
 		hub: hub, quota: opts.Quota, telemetry: opts.Telemetry, discovery: opts.Discovery,
+		catalog:      opts.Catalog,
 		externalSync: externalSync, history: history, logger: opts.Logger, ln: ln,
 		heartbeat: heartbeat, pollEvery: pollEvery, ctx: ctx, cancel: cancel,
 		conns: make(map[string]map[*wsConn]struct{}), wakeCh: make(chan struct{}),
@@ -321,7 +331,10 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("GET /v0/missions/{id}/sessions/{slot}/history", s.authed(s.handleMissionSessionHistory))
 	mux.HandleFunc("GET /v0/workspaces/{key}/sessions", s.authed(s.handleWorkspaceSessions))
 	mux.HandleFunc("GET /v0/discovery/projects", s.authed(s.handleDiscoveredProjects))
+	mux.HandleFunc("GET /v0/engines/catalog", s.authed(s.handleEngineCatalog))
 	mux.HandleFunc("GET /v0/artifacts/{id}", s.authed(s.handleArtifact))
+	mux.HandleFunc("GET /v0/artifacts/{id}/raw", s.authed(s.handleArtifactRaw))
+	mux.HandleFunc("POST /v0/missions/{id}/attachments", s.authed(s.handleMissionAttachmentUpload))
 	mux.HandleFunc("GET /v0/quotas", s.authed(s.handleQuotas))
 	mux.HandleFunc("GET /v0/telemetry", s.authed(s.handleTelemetry))
 	mux.HandleFunc("POST /v0/commands", s.authed(s.handleCommands))
@@ -663,6 +676,60 @@ func (s *Server) handleArtifact(w http.ResponseWriter, r *http.Request, _ protoc
 		return
 	}
 	writeJSON(w, http.StatusOK, preview)
+}
+
+func (s *Server) handleEngineCatalog(w http.ResponseWriter, r *http.Request, _ protocol.DeviceView) {
+	refresh := false
+	switch strings.ToLower(strings.TrimSpace(r.URL.Query().Get("refresh"))) {
+	case "1", "true", "yes":
+		refresh = true
+	}
+	if s.catalog == nil {
+		writeJSON(w, http.StatusOK, protocol.EngineCatalog{
+			V: protocol.Version, GeneratedAt: time.Now().UTC().Format(time.RFC3339),
+			Engines: []protocol.EngineCatalogEntry{},
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.catalog.Catalog(r.Context(), refresh))
+}
+
+func (s *Server) handleMissionAttachmentUpload(w http.ResponseWriter, r *http.Request, _ protocol.DeviceView) {
+	rawContentType := strings.TrimSpace(r.Header.Get("Content-Type"))
+	if rawContentType == "" {
+		writeProtocolError(w, protocol.E(protocol.CodeInvalidArgument, "Content-Type must be an allowed image media type"))
+		return
+	}
+	mediaType, _, err := mime.ParseMediaType(rawContentType)
+	if err != nil {
+		writeProtocolError(w, protocol.E(protocol.CodeInvalidArgument, "Content-Type is invalid"))
+		return
+	}
+	body := http.MaxBytesReader(w, r.Body, core.MaxMissionImageBytes+1)
+	data, err := io.ReadAll(body)
+	if err != nil {
+		writeProtocolError(w, protocol.E(protocol.CodeArtifactTooLarge, "image upload is unreadable or exceeds 10 MiB"))
+		return
+	}
+	uploaded, err := s.hub.UploadMissionImage(r.Context(), r.PathValue("id"), mediaType, data)
+	if err != nil {
+		writeProtocolError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, uploaded)
+}
+
+func (s *Server) handleArtifactRaw(w http.ResponseWriter, r *http.Request, _ protocol.DeviceView) {
+	mediaType, data, err := s.hub.ReadImageArtifact(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeProtocolError(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", mediaType)
+	w.Header().Set("Cache-Control", "private, max-age=3600")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
 }
 
 func (s *Server) handleQuotas(w http.ResponseWriter, _ *http.Request, _ protocol.DeviceView) {

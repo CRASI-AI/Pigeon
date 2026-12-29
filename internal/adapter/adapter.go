@@ -65,6 +65,10 @@ type DispatchSpec struct {
 	Prompt          string
 	NativeSessionID string
 	ProxyURL        string
+	Model           string
+	ReasoningEffort string
+	AttachmentPaths []string
+	AttachmentDir   string
 }
 
 // Capabilities lets the manager and clients reason about a registered runner

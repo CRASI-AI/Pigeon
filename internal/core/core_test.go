@@ -1761,3 +1761,258 @@ func TestExecutionReportingPersistsProgressIdleSessionAndReadOnlyArtifact(t *tes
 		t.Fatalf("message kinds = %v", kinds)
 	}
 }
+
+func coreTestPNG() []byte {
+	return []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 'I', 'H', 'D', 'R'}
+}
+
+func TestMissionImageUploadReadIdempotencyAndValidation(t *testing.T) {
+	e := newTestEnv(t, nil, nil)
+	ctx := context.Background()
+	png := coreTestPNG()
+	uploaded, err := e.h.UploadMissionImage(ctx, e.mission.ID, "image/png", png)
+	if err != nil {
+		t.Fatalf("upload image: %v", err)
+	}
+	if !strings.HasPrefix(uploaded.ID, "art_") || uploaded.MediaType != "image/png" ||
+		uploaded.Bytes != int64(len(png)) || uploaded.Digest != protocol.SHA256Hex(png) {
+		t.Fatalf("uploaded receipt = %+v", uploaded)
+	}
+	objectPath := filepath.Join(e.objects, uploaded.Digest)
+	info, err := os.Stat(objectPath)
+	if err != nil || info.Mode().Perm() != 0o400 {
+		t.Fatalf("immutable object mode = %v err=%v", info, err)
+	}
+	again, err := e.h.UploadMissionImage(ctx, e.mission.ID, "image/png", png)
+	if err != nil || again.ID != uploaded.ID || again.Digest != uploaded.Digest {
+		t.Fatalf("idempotent upload = %+v err=%v", again, err)
+	}
+	mediaType, data, err := e.h.ReadImageArtifact(ctx, uploaded.ID)
+	if err != nil || mediaType != "image/png" || !bytes.Equal(data, png) {
+		t.Fatalf("ReadImageArtifact = %q %x err=%v", mediaType, data, err)
+	}
+	resolved, err := e.h.ResolveAttachmentArtifacts(ctx, e.mission.ID, []string{uploaded.ID})
+	if err != nil || len(resolved) != 1 || !bytes.Equal(resolved[0].Data, png) ||
+		resolved[0].MediaType != "image/png" {
+		t.Fatalf("ResolveAttachmentArtifacts = %+v err=%v", resolved, err)
+	}
+
+	otherMission, err := e.h.CreateMission(ctx, CreateMissionInput{
+		Title: "Other image mission", WorkspaceKey: "repo:other", TemplateRef: "core/0.1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherUpload, err := e.h.UploadMissionImage(ctx, otherMission.ID, "image/png", png)
+	if err != nil || otherUpload.ID == uploaded.ID {
+		t.Fatalf("other mission upload = %+v err=%v", otherUpload, err)
+	}
+	if _, err := e.h.ResolveAttachmentArtifacts(ctx, e.mission.ID, []string{otherUpload.ID}); err == nil {
+		t.Fatal("cross-mission attachment was accepted")
+	} else {
+		requireProtocolCode(t, err, protocol.CodeDenied)
+	}
+
+	_, textArtifactID := e.reportArtifact("not-an-image.txt", []byte("plain text"))
+	if _, _, err := e.h.ReadImageArtifact(ctx, textArtifactID); err == nil {
+		t.Fatal("non-image artifact was readable through ReadImageArtifact")
+	} else {
+		requireProtocolCode(t, err, protocol.CodeInvalidArgument)
+	}
+	if _, _, err := e.h.ReadImageArtifact(ctx, "art_"+strings.Repeat("0", 32)); err == nil {
+		t.Fatal("missing image artifact was readable")
+	} else {
+		requireProtocolCode(t, err, protocol.CodeNotFound)
+	}
+
+	rejectCases := []struct {
+		name      string
+		mediaType string
+		data      []byte
+		code      string
+	}{
+		{"unsupported-mime", "image/gif", []byte("GIF89a"), protocol.CodeInvalidArgument},
+		{"empty", "image/png", nil, protocol.CodeInvalidArgument},
+		{"mime-mismatch", "image/jpeg", png, protocol.CodeInvalidArgument},
+		{"bad-magic", "image/webp", []byte("not-an-image"), protocol.CodeInvalidArgument},
+		{"too-large", "image/png", append(coreTestPNG(), make([]byte, MaxMissionImageBytes)...), protocol.CodeArtifactTooLarge},
+	}
+	for _, tc := range rejectCases {
+		if _, err := e.h.UploadMissionImage(ctx, e.mission.ID, tc.mediaType, tc.data); err == nil {
+			t.Fatalf("%s upload succeeded", tc.name)
+		} else {
+			requireProtocolCode(t, err, tc.code)
+		}
+	}
+	if _, err := e.h.UploadMissionImage(ctx, "mis_missing", "image/png", png); err == nil {
+		t.Fatal("upload to missing mission succeeded")
+	} else {
+		requireProtocolCode(t, err, protocol.CodeNotFound)
+	}
+
+	dev, _ := pairTestDevice(t, e, "mac-image", "macos")
+	if _, err := e.h.HandleDeviceCommand(ctx, dev.ID, protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "cmd_archive_image", Action: protocol.CommandArchiveMission,
+		ExpectedRev: otherMission.Rev, MissionID: otherMission.ID,
+	}); err != nil {
+		t.Fatalf("archive mission: %v", err)
+	}
+	if _, err := e.h.UploadMissionImage(ctx, otherMission.ID, "image/png", png); err == nil {
+		t.Fatal("upload to archived mission succeeded")
+	} else {
+		requireProtocolCode(t, err, protocol.CodeDenied)
+	}
+	if _, err := e.h.Stop(ctx, "image stop test"); err != nil {
+		t.Fatalf("stop hub: %v", err)
+	}
+	if _, err := e.h.UploadMissionImage(ctx, e.mission.ID, "image/png", png); err == nil {
+		t.Fatal("upload while stopped succeeded")
+	} else {
+		requireProtocolCode(t, err, protocol.CodeStopped)
+	}
+}
+
+func TestDispatchPassesModelEffortAndImagesAndElevatedGatePreservesThem(t *testing.T) {
+	e := newTestEnv(t, nil, nil)
+	ctx := context.Background()
+	dev, _ := pairTestDevice(t, e, "mac-dispatch-images", "macos")
+	primary := t.TempDir()
+	if _, err := e.h.HandleDeviceCommand(ctx, dev.ID, protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "cmd_bind_image_ws", Action: protocol.CommandUpsertWorkspace,
+		ExpectedRev: 0, WorkspaceKey: e.mission.WorkspaceKey, WorkspacePrimaryPath: primary,
+		WorkspaceDefaultPermission: protocol.WorkspacePermissionReadOnly,
+	}); err != nil {
+		t.Fatalf("bind workspace: %v", err)
+	}
+	uploaded, err := e.h.UploadMissionImage(ctx, e.mission.ID, "image/png", coreTestPNG())
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobs := make(chan protocol.DispatchJob, 4)
+	e.h.SetDispatchHook(func(job protocol.DispatchJob) { jobs <- job })
+	missionRev := func() int64 {
+		t.Helper()
+		snap, err := e.h.Snapshot(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, mission := range snap.Missions {
+			if mission.ID == e.mission.ID {
+				return mission.Rev
+			}
+		}
+		t.Fatal("mission missing from snapshot")
+		return 0
+	}
+
+	readonly := protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "cmd_image_dispatch_read", Action: protocol.CommandDispatch,
+		ExpectedRev: missionRev(), MissionID: e.mission.ID, Slot: "executor",
+		ProviderKind: "engine-a", PermissionTier: "readonly",
+		Model: "model-a", ReasoningEffort: "high", AttachmentIDs: []string{uploaded.ID},
+	}
+	resp, err := e.h.HandleDeviceCommand(ctx, dev.ID, readonly)
+	if err != nil {
+		t.Fatalf("attachment-only dispatch: %v", err)
+	}
+	var result map[string]any
+	if err := json.Unmarshal(resp.Result, &result); err != nil || result["state"] != "dispatched" {
+		t.Fatalf("dispatch result = %s err=%v", resp.Result, err)
+	}
+	select {
+	case job := <-jobs:
+		if job.Prompt != "请查看附图" || job.Model != "model-a" || job.ReasoningEffort != "high" ||
+			len(job.AttachmentIDs) != 1 || job.AttachmentIDs[0] != uploaded.ID {
+			t.Fatalf("image dispatch job = %+v", job)
+		}
+		foundBody := false
+		for _, message := range e.messages() {
+			if message.Kind != "command.dispatch" || message.RunID != job.RunID {
+				continue
+			}
+			var body map[string]any
+			if err := json.Unmarshal([]byte(message.BodyJSON), &body); err != nil {
+				t.Fatalf("dispatch body: %v", err)
+			}
+			ids, _ := body["attachment_ids"].([]any)
+			if body["model"] != "model-a" || body["reasoning_effort"] != "high" ||
+				body["prompt"] != "请查看附图" || len(ids) != 1 || ids[0] != uploaded.ID {
+				t.Fatalf("dispatch message body = %+v", body)
+			}
+			foundBody = true
+		}
+		if !foundBody {
+			t.Fatal("command.dispatch message body missing image options")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("image dispatch hook was not called")
+	}
+
+	elevated := protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "cmd_image_dispatch_elevated", Action: protocol.CommandDispatch,
+		ExpectedRev: missionRev(), MissionID: e.mission.ID, Slot: "executor",
+		ProviderKind: "engine-a", PermissionTier: "elevated_once",
+		Model: "model-a", ReasoningEffort: "high", AttachmentIDs: []string{uploaded.ID},
+	}
+	resp, err = e.h.HandleDeviceCommand(ctx, dev.ID, elevated)
+	if err != nil {
+		t.Fatalf("elevated image dispatch: %v", err)
+	}
+	result = nil
+	if err := json.Unmarshal(resp.Result, &result); err != nil || result["state"] != "pending_approval" {
+		t.Fatalf("elevated dispatch result = %s err=%v", resp.Result, err)
+	}
+	gateID, _ := result["gate_id"].(string)
+	gate := e.gate(gateID)
+	var payload elevatedDispatchPayload
+	if err := json.Unmarshal([]byte(gate.PayloadJSON), &payload); err != nil {
+		t.Fatalf("gate payload: %v", err)
+	}
+	if payload.Job.Model != "model-a" || payload.Job.ReasoningEffort != "high" ||
+		len(payload.Job.AttachmentIDs) != 1 || payload.Job.AttachmentIDs[0] != uploaded.ID ||
+		payload.Job.Prompt != "请查看附图" {
+		t.Fatalf("elevated gate job lost image options: %+v", payload.Job)
+	}
+	select {
+	case job := <-jobs:
+		t.Fatalf("elevated image job fired before approval: %+v", job)
+	case <-time.After(100 * time.Millisecond):
+	}
+	decide := protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "cmd_image_decide", Action: protocol.CommandDecide,
+		GateID: gate.ID, ExpectedRev: gate.Rev, Subject: gate.SubjectHash, Decision: "approve",
+	}
+	if _, err := e.h.HandleDeviceCommand(ctx, dev.ID, decide); err != nil {
+		t.Fatalf("approve image gate: %v", err)
+	}
+	select {
+	case job := <-jobs:
+		if job.Model != "model-a" || job.ReasoningEffort != "high" ||
+			len(job.AttachmentIDs) != 1 || job.AttachmentIDs[0] != uploaded.ID ||
+			job.Prompt != "请查看附图" || job.Permission != "elevated_once" {
+			t.Fatalf("approved image job = %+v", job)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("approved image dispatch hook did not fire")
+	}
+
+	// Validation is neutral and applies before any run is created.
+	invalid := elevated
+	invalid.MsgID = "cmd_image_invalid_many"
+	invalid.ExpectedRev = missionRev()
+	invalid.AttachmentIDs = []string{uploaded.ID, uploaded.ID, uploaded.ID, uploaded.ID, uploaded.ID}
+	if _, err := e.h.HandleDeviceCommand(ctx, dev.ID, invalid); err == nil {
+		t.Fatal("more than four attachments was accepted")
+	} else {
+		requireProtocolCode(t, err, protocol.CodeInvalidArgument)
+	}
+	invalid = elevated
+	invalid.MsgID = "cmd_image_invalid_duplicate"
+	invalid.ExpectedRev = missionRev()
+	invalid.AttachmentIDs = []string{uploaded.ID, uploaded.ID}
+	if _, err := e.h.HandleDeviceCommand(ctx, dev.ID, invalid); err == nil {
+		t.Fatal("duplicate attachment ids were accepted")
+	} else {
+		requireProtocolCode(t, err, protocol.CodeInvalidArgument)
+	}
+}

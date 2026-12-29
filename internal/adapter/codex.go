@@ -59,6 +59,18 @@ func (r *CodexRunner) Arguments(spec DispatchSpec) ([]string, error) {
 		if permission == PermissionElevatedOnce {
 			args = append(args, "--dangerously-bypass-approvals-and-sandbox")
 		}
+		if model := strings.TrimSpace(spec.Model); model != "" {
+			args = append(args, "-m", model)
+		}
+		if effort := strings.TrimSpace(spec.ReasoningEffort); effort != "" {
+			args = append(args, "--effort", effort)
+		}
+		if len(spec.AttachmentPaths) > 0 {
+			prompt = dispatchPromptWithImages(
+				prompt, spec.AttachmentPaths,
+				"用户附带了以下本地图片文件，请使用文件读取工具直接查看并结合回答：",
+			)
+		}
 		args = append(args, spec.NativeSessionID, prompt)
 		return args, nil
 	}
@@ -75,6 +87,17 @@ func (r *CodexRunner) Arguments(spec DispatchSpec) ([]string, error) {
 		args = append(args, "-s", "workspace-write")
 	case PermissionElevatedOnce:
 		args = append(args, "--dangerously-bypass-approvals-and-sandbox")
+	}
+	if model := strings.TrimSpace(spec.Model); model != "" {
+		args = append(args, "-m", model)
+	}
+	if effort := strings.TrimSpace(spec.ReasoningEffort); effort != "" {
+		args = append(args, "--effort", effort)
+	}
+	for _, path := range spec.AttachmentPaths {
+		if trimmed := strings.TrimSpace(path); trimmed != "" {
+			args = append(args, "-i", trimmed)
+		}
 	}
 	args = append(args, prompt)
 	return args, nil

@@ -1,6 +1,10 @@
 import SwiftUI
 #if os(iOS)
+import PhotosUI
 import UIKit
+#elseif os(macOS)
+import AppKit
+import UniformTypeIdentifiers
 #endif
 
 private struct MissionSessionTelemetryTarget: Identifiable, Equatable {
@@ -15,6 +19,17 @@ private struct MissionSessionHistoryTarget: Identifiable, Equatable {
 }
 
 private struct ReportDoneArtifactTarget: Identifiable, Equatable {
+    let id: String
+}
+
+private struct PendingChatImage: Identifiable {
+    let id = UUID()
+    let data: Data
+    let mediaType: String
+    let image: PigeonPlatformImage
+}
+
+private struct ImageAttachmentPreviewTarget: Identifiable, Equatable {
     let id: String
 }
 
@@ -42,6 +57,15 @@ struct MissionChatView: View {
     @State private var engineHint: String?
     @State private var didChooseTarget = false
     @State private var appliedPermissionContext = ""
+    @State private var pendingImages: [PendingChatImage] = []
+    @State private var modelSelections: [String: String] = [:]
+    @State private var effortSelections: [String: String] = [:]
+    #if os(iOS)
+    @State private var selectedPhotoItems: [PhotosPickerItem] = []
+    @State private var showingPhotoPicker = false
+    #elseif os(macOS)
+    @State private var showingImageFileImporter = false
+    #endif
 
     private var mission: MissionSnapshot? {
         store.missions.first(where: { candidate in candidate.id == missionID })
@@ -235,6 +259,9 @@ struct MissionChatView: View {
                 .task(id: mission.workspaceKey) {
                     guard store.workspaceBinding(for: mission.workspaceKey) != nil else { return }
                     await store.loadWorkspaceSessions(for: mission.workspaceKey)
+                }
+                .task {
+                    await store.loadEngineCatalog()
                 }
             } else {
                 if store.state.control == nil {
@@ -669,6 +696,77 @@ struct MissionChatView: View {
         return enabledRoles.first { role in role.slot == slot }
     }
 
+    private var remainingImageSlots: Int {
+        max(0, 4 - pendingImages.count)
+    }
+
+    private func catalogEntry(for role: RoleProfile) -> EngineCatalogEntry? {
+        store.engineCatalogEntry(for: role.providerKind)
+    }
+
+    private func modelOptions(for role: RoleProfile) -> [EngineModelOption] {
+        guard let entry = catalogEntry(for: role), entry.supportsModel, !entry.models.isEmpty else {
+            return []
+        }
+        return entry.models
+    }
+
+    private func selectedModelID(for slot: String, role: RoleProfile) -> String? {
+        guard let raw = modelSelections[slot]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              modelOptions(for: role).contains(where: { option in option.id == raw }) else { return nil }
+        return raw
+    }
+
+    private func effortOptions(for role: RoleProfile, modelID: String?) -> [String] {
+        guard let entry = catalogEntry(for: role), entry.supportsEffort else { return [] }
+        if let modelID,
+           let model = entry.models.first(where: { option in option.id == modelID }),
+           let efforts = model.efforts, !efforts.isEmpty {
+            return efforts
+        }
+        return entry.defaultEfforts ?? []
+    }
+
+    private func selectedEffort(for slot: String, role: RoleProfile) -> String? {
+        let modelID = selectedModelID(for: slot, role: role)
+        guard let raw = effortSelections[slot]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              effortOptions(for: role, modelID: modelID).contains(raw) else { return nil }
+        return raw
+    }
+
+    private func chooseModel(_ modelID: String?, for slot: String) {
+        if let modelID, !modelID.isEmpty {
+            modelSelections[slot] = modelID
+        } else {
+            modelSelections.removeValue(forKey: slot)
+        }
+        effortSelections.removeValue(forKey: slot)
+    }
+
+    private func chooseEffort(_ effort: String?, for slot: String) {
+        if let effort, !effort.isEmpty {
+            effortSelections[slot] = effort
+        } else {
+            effortSelections.removeValue(forKey: slot)
+        }
+    }
+
+    private var canPasteImage: Bool {
+        #if os(iOS)
+        return UIPasteboard.general.hasImages
+        #elseif os(macOS)
+        let pasteboard = NSPasteboard.general
+        return pasteboard.availableType(from: [.png, .tiff]) != nil ||
+            pasteboard.canReadObject(forClasses: [NSImage.self], options: nil)
+        #endif
+    }
+
+    private var canAddImages: Bool {
+        !isArchived && store.canWrite && !isComposerBusy && remainingImageSlots > 0
+    }
+
     private var trimmedDraft: String {
         draft.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -744,16 +842,15 @@ struct MissionChatView: View {
 
     private var canSubmitComposer: Bool {
         guard !isArchived, store.canWrite, !composerSubmitting,
-              !store.isPostingMessage, !store.isDispatchingTask,
-              !trimmedDraft.isEmpty else { return false }
+              !store.isPostingMessage, !store.isDispatchingTask else { return false }
         switch selectedTarget {
         case .noteOnly:
-            return true
+            return !trimmedDraft.isEmpty
         case .role(let slot):
             guard let role = enabledRoles.first(where: { role in role.slot == slot }),
                   ComposerRouting.isExecutionEngineReady(role.providerKind),
                   workspaceBinding != nil else { return false }
-            return true
+            return !trimmedDraft.isEmpty || !pendingImages.isEmpty
         }
     }
 
@@ -785,6 +882,12 @@ struct MissionChatView: View {
                         if selectedTarget == .role(slot: role.slot), selectedRole != nil {
                             permissionCapsule
                             sessionModeCapsule
+                            if showsModelMenu(for: role) {
+                                modelMenu(for: role)
+                            }
+                            if showsEffortMenu(for: role) {
+                                effortMenu(for: role)
+                            }
                         }
                     }
                 }
@@ -808,7 +911,11 @@ struct MissionChatView: View {
             if let error = store.lastCommandErrorMessage, !error.isEmpty {
                 ErrorLine(text: error)
             }
+            if !pendingImages.isEmpty {
+                pendingImageStrip
+            }
             HStack(alignment: .bottom, spacing: 8) {
+                imageInputControl
                 TextField("", text: $draft, prompt: Text(composerPrompt), axis: .vertical)
                     .textFieldStyle(.roundedBorder)
                     .lineLimit(1...4)
@@ -832,7 +939,353 @@ struct MissionChatView: View {
         .onChange(of: draft) { _, _ in
             composerError = nil
         }
+        #if os(iOS)
+        .photosPicker(
+            isPresented: $showingPhotoPicker,
+            selection: $selectedPhotoItems,
+            maxSelectionCount: max(1, remainingImageSlots),
+            matching: .images
+        )
+        .onChange(of: selectedPhotoItems) { _, items in
+            loadPickedPhotoItems(items)
+        }
+        #elseif os(macOS)
+        .fileImporter(
+            isPresented: $showingImageFileImporter,
+            allowedContentTypes: [.image],
+            allowsMultipleSelection: true
+        ) { result in
+            loadImportedImageFiles(result)
+        }
+        .onDrop(of: [UTType.image], isTargeted: nil) { providers in
+            handleDroppedImageProviders(providers)
+        }
+        #endif
     }
+
+    private func showsModelMenu(for role: RoleProfile) -> Bool {
+        !modelOptions(for: role).isEmpty
+    }
+
+    private func showsEffortMenu(for role: RoleProfile) -> Bool {
+        let modelID = selectedModelID(for: role.slot, role: role)
+        return !effortOptions(for: role, modelID: modelID).isEmpty
+    }
+
+    private func modelMenu(for role: RoleProfile) -> some View {
+        let options = modelOptions(for: role)
+        let selectedID = selectedModelID(for: role.slot, role: role)
+        let selectedName = options.first(where: { option in option.id == selectedID })?.displayName ?? "默认模型"
+        return Menu {
+            Button {
+                chooseModel(nil, for: role.slot)
+            } label: {
+                HStack(spacing: 6) {
+                    Text("默认模型")
+                    if selectedID == nil { Image(systemName: "checkmark") }
+                }
+            }
+            Divider()
+            ForEach(options) { option in
+                Button {
+                    chooseModel(option.id, for: role.slot)
+                } label: {
+                    HStack(spacing: 6) {
+                        Text(option.displayName)
+                        if selectedID == option.id { Image(systemName: "checkmark") }
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "cpu")
+                Text("模型 · \(selectedName)")
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                Image(systemName: "chevron.down")
+                    .font(.caption2.weight(.bold))
+            }
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(Color.accentColor)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(Color.accentColor.opacity(0.10), in: Capsule())
+            .overlay(
+                Capsule().stroke(Color.accentColor.opacity(0.24), lineWidth: 1)
+            )
+            .fixedSize(horizontal: true, vertical: false)
+        }
+        .accessibilityLabel("模型选择")
+    }
+
+    private func effortMenu(for role: RoleProfile) -> some View {
+        let modelID = selectedModelID(for: role.slot, role: role)
+        let options = effortOptions(for: role, modelID: modelID)
+        let selected = selectedEffort(for: role.slot, role: role)
+        let selectedLabel = selected.map { effort in
+            HumanPresentation.reasoningEffortDisplayName(effort)
+        } ?? "默认推理"
+        return Menu {
+            Button {
+                chooseEffort(nil, for: role.slot)
+            } label: {
+                HStack(spacing: 6) {
+                    Text("默认推理")
+                    if selected == nil { Image(systemName: "checkmark") }
+                }
+            }
+            Divider()
+            ForEach(options, id: \.self) { option in
+                Button {
+                    chooseEffort(option, for: role.slot)
+                } label: {
+                    HStack(spacing: 6) {
+                        Text(HumanPresentation.reasoningEffortDisplayName(option))
+                        if selected == option { Image(systemName: "checkmark") }
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "slider.horizontal.3")
+                Text("推理 · \(selectedLabel)")
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                Image(systemName: "chevron.down")
+                    .font(.caption2.weight(.bold))
+            }
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(Color.indigo)
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5)
+            .background(Color.indigo.opacity(0.10), in: Capsule())
+            .overlay(
+                Capsule().stroke(Color.indigo.opacity(0.24), lineWidth: 1)
+            )
+            .fixedSize(horizontal: true, vertical: false)
+        }
+        .accessibilityLabel("推理强度选择")
+    }
+
+    private var imageInputLabel: some View {
+        HStack(spacing: 4) {
+            Image(systemName: "photo.badge.plus")
+            Text("图片")
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+        }
+        .font(.caption.weight(.semibold))
+        .foregroundStyle(canAddImages ? Color.accentColor : Color.secondary)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(
+            (canAddImages ? Color.accentColor : Color.secondary).opacity(0.10),
+            in: Capsule()
+        )
+        .overlay(
+            Capsule().stroke(
+                (canAddImages ? Color.accentColor : Color.secondary).opacity(0.24),
+                lineWidth: 1
+            )
+        )
+        .fixedSize(horizontal: true, vertical: false)
+    }
+
+    private var imageInputControl: some View {
+        Menu {
+            Button {
+                beginImageSelection()
+            } label: {
+                #if os(iOS)
+                Label("从照片选择", systemImage: "photo.on.rectangle")
+                #else
+                Label("选择图片文件", systemImage: "photo.on.rectangle")
+                #endif
+            }
+            if canPasteImage {
+                Button {
+                    pasteImageFromClipboard()
+                } label: {
+                    Label("粘贴图片", systemImage: "doc.on.clipboard")
+                }
+            }
+        } label: {
+            imageInputLabel
+        }
+        .disabled(!canAddImages)
+        .accessibilityLabel("添加图片")
+    }
+
+    private var pendingImageStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(alignment: .center, spacing: 8) {
+                ForEach(pendingImages) { item in
+                    ZStack(alignment: .topTrailing) {
+                        Image(pigeonImage: item.image)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 62, height: 62)
+                            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                    .stroke(Color.secondary.opacity(0.25), lineWidth: 1)
+                            )
+                        Button {
+                            removePendingImage(item.id)
+                        } label: {
+                            HStack(spacing: 0) {
+                                Image(systemName: "xmark")
+                                    .font(.caption2.weight(.bold))
+                                    .foregroundStyle(.white)
+                            }
+                            .frame(width: 18, height: 18)
+                            .background(Color.red, in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isComposerBusy)
+                        .offset(x: 4, y: -4)
+                        .accessibilityLabel("移除图片")
+                    }
+                    .padding(.top, 4)
+                    .padding(.trailing, 4)
+                }
+                Text("\(pendingImages.count)/4")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func beginImageSelection() {
+        #if os(iOS)
+        showingPhotoPicker = true
+        #elseif os(macOS)
+        showingImageFileImporter = true
+        #endif
+    }
+
+    private func appendPendingImage(_ raw: Data) {
+        guard pendingImages.count < 4 else {
+            composerError = "单条消息最多附带 4 张图片"
+            return
+        }
+        guard let prepared = preparePigeonImageForUpload(raw) else {
+            composerError = "无法读取或压缩这张图片"
+            return
+        }
+        pendingImages.append(
+            PendingChatImage(data: prepared.data, mediaType: "image/jpeg", image: prepared.image)
+        )
+        composerError = nil
+    }
+
+    private func removePendingImage(_ id: UUID) {
+        pendingImages.removeAll { item in item.id == id }
+    }
+
+    private func clearPendingImages() {
+        pendingImages = []
+        #if os(iOS)
+        selectedPhotoItems = []
+        showingPhotoPicker = false
+        #elseif os(macOS)
+        showingImageFileImporter = false
+        #endif
+    }
+
+    private func pasteImageFromClipboard() {
+        #if os(iOS)
+        guard let image = UIPasteboard.general.image,
+              let data = image.jpegData(compressionQuality: 0.95) else {
+            composerError = "剪贴板中没有可粘贴的图片"
+            return
+        }
+        appendPendingImage(data)
+        #elseif os(macOS)
+        let pasteboard = NSPasteboard.general
+        if let data = pasteboard.data(forType: .png) ?? pasteboard.data(forType: .tiff) {
+            appendPendingImage(data)
+            return
+        }
+        if let types = pasteboard.types {
+            for type in types {
+                if let data = pasteboard.data(forType: type),
+                   let image = NSImage(data: data),
+                   let tiff = image.tiffRepresentation {
+                    appendPendingImage(tiff)
+                    return
+                }
+            }
+        }
+        composerError = "剪贴板中没有可粘贴的图片"
+        #endif
+    }
+
+    #if os(iOS)
+    private func loadPickedPhotoItems(_ items: [PhotosPickerItem]) {
+        guard !items.isEmpty else { return }
+        let batch = Array(items.prefix(remainingImageSlots))
+        selectedPhotoItems = []
+        Task { @MainActor in
+            for item in batch {
+                do {
+                    if let data = try await item.loadTransferable(type: Data.self) {
+                        appendPendingImage(data)
+                    } else {
+                        composerError = "无法读取所选图片"
+                    }
+                } catch {
+                    composerError = "无法读取所选图片"
+                }
+            }
+        }
+    }
+    #elseif os(macOS)
+    private func loadImportedImageFiles(_ result: Result<[URL], Error>) {
+        switch result {
+        case .success(let urls):
+            for url in urls.prefix(remainingImageSlots) {
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer {
+                    if scoped { url.stopAccessingSecurityScopedResource() }
+                }
+                do {
+                    appendPendingImage(try Data(contentsOf: url))
+                } catch {
+                    composerError = "无法读取所选图片"
+                }
+            }
+        case .failure(let error):
+            composerError = "无法读取所选图片：\(error.localizedDescription)"
+        }
+    }
+
+    private func handleDroppedImageProviders(_ providers: [NSItemProvider]) -> Bool {
+        let batch = Array(providers.prefix(remainingImageSlots))
+        guard !batch.isEmpty else { return false }
+        for provider in batch {
+            if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+                _ = provider.loadDataRepresentation(
+                    forTypeIdentifier: UTType.image.identifier
+                ) { data, _ in
+                    guard let data else { return }
+                    Task { @MainActor in appendPendingImage(data) }
+                }
+            } else if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                _ = provider.loadDataRepresentation(
+                    forTypeIdentifier: UTType.fileURL.identifier
+                ) { data, _ in
+                    guard let data,
+                          let url = URL(dataRepresentation: data, relativeTo: nil),
+                          let imageData = try? Data(contentsOf: url) else { return }
+                    Task { @MainActor in appendPendingImage(imageData) }
+                }
+            }
+        }
+        return true
+    }
+    #endif
 
     private func targetCapsule(
         title: String,
@@ -1116,6 +1569,7 @@ struct MissionChatView: View {
     private func synchronizeComposerContext(reset: Bool = false) {
         if reset {
             draft = ""
+            clearPendingImages()
             composerError = nil
             engineHint = nil
             composerSubmitting = false
@@ -1170,18 +1624,26 @@ struct MissionChatView: View {
         composerError = nil
         engineHint = nil
         let submission: ComposerSubmission
-        do {
-            submission = try ComposerRouting.resolveSubmission(
-                rawText: draft,
-                selectedTarget: selectedTarget,
-                roles: store.roles
-            )
-        } catch let error as ComposerRoutingError {
-            composerError = error.message
-            return
-        } catch {
-            composerError = error.localizedDescription
-            return
+        if trimmedDraft.isEmpty {
+            guard !pendingImages.isEmpty, case .role = selectedTarget else {
+                composerError = ComposerRoutingError.emptyText.message
+                return
+            }
+            submission = ComposerSubmission(target: selectedTarget, text: "")
+        } else {
+            do {
+                submission = try ComposerRouting.resolveSubmission(
+                    rawText: draft,
+                    selectedTarget: selectedTarget,
+                    roles: store.roles
+                )
+            } catch let error as ComposerRoutingError {
+                composerError = error.message
+                return
+            } catch {
+                composerError = error.localizedDescription
+                return
+            }
         }
         if submission.target != selectedTarget {
             selectedTarget = submission.target
@@ -1212,18 +1674,40 @@ struct MissionChatView: View {
                 ? boundNativeRef(for: slot)
                 : nil
             let prompt = submission.text
+            let modelID = selectedModelID(for: slot, role: role)
+            let effort = selectedEffort(for: slot, role: role)
+            let images = pendingImages
             composerSubmitting = true
             Task {
+                var attachmentIDs: [String] = []
+                for image in images {
+                    guard let uploaded = await store.uploadAttachment(
+                        missionID: missionID,
+                        mediaType: image.mediaType,
+                        data: image.data
+                    ) else {
+                        composerSubmitting = false
+                        composerError = store.lastCommandErrorMessage ?? "图片上传失败"
+                        return
+                    }
+                    attachmentIDs.append(uploaded.id)
+                }
                 let ok = await store.dispatchTask(
                     missionID: missionID,
                     slot: role.slot,
                     providerKind: role.providerKind ?? "",
                     permission: selectedPermission,
                     prompt: prompt,
-                    nativeSessionID: nativeSessionID
+                    nativeSessionID: nativeSessionID,
+                    model: modelID,
+                    reasoningEffort: effort,
+                    attachmentIDs: attachmentIDs
                 )
                 composerSubmitting = false
-                if ok { draft = "" }
+                if ok {
+                    draft = ""
+                    clearPendingImages()
+                }
             }
         }
     }
@@ -1341,6 +1825,7 @@ private struct MessageRow: View {
     let containerWidth: CGFloat
     let onForward: (RoleProfile, String) -> Void
     @State private var selectedReportDoneArtifact: ReportDoneArtifactTarget?
+    @State private var selectedImageAttachment: ImageAttachmentPreviewTarget?
 
     private let avatarSize: CGFloat = 26
     private let avatarGap: CGFloat = 8
@@ -1397,6 +1882,39 @@ private struct MessageRow: View {
 
     private var roleColor: Color {
         HumanPresentation.roleTone(slot: avatarLookup, roles: store.roles).color
+    }
+
+    private var dispatchModelTag: String? {
+        guard let raw = message.dispatchBody?.model?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        if let provider = message.dispatchDisplayDetails?.providerKind,
+           let option = store.engineCatalogEntry(for: provider)?
+            .models.first(where: { candidate in candidate.id == raw }) {
+            return option.displayName
+        }
+        return raw
+    }
+
+    private var dispatchEffortTag: String? {
+        guard let raw = message.dispatchBody?.reasoningEffort?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        return HumanPresentation.reasoningEffortDisplayName(raw)
+    }
+
+    @ViewBuilder
+    private var dispatchMetaTags: some View {
+        if let dispatchModelTag {
+            Text("· \(dispatchModelTag)")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        if let dispatchEffortTag {
+            Text("· \(dispatchEffortTag)")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
     }
 
     var body: some View {
@@ -1462,6 +1980,12 @@ private struct MessageRow: View {
                     onForward(role, codeBody)
                 }
             )
+        }
+        .sheet(item: $selectedImageAttachment) { target in
+            PigeonImagePreviewSheet(store: store, artifactID: target.id)
+                #if os(iOS)
+                .presentationDetents([.large])
+                #endif
         }
     }
 
@@ -1544,6 +2068,7 @@ private struct MessageRow: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                dispatchMetaTags
             } else {
                 Text(author.name)
                     .font(.caption.weight(.semibold))
@@ -1561,6 +2086,7 @@ private struct MessageRow: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                dispatchMetaTags
             }
         }
         .frame(maxWidth: .infinity, alignment: author.isHuman ? .trailing : .leading)
@@ -1716,9 +2242,14 @@ private struct MessageRow: View {
     @ViewBuilder
     private var messageBody: some View {
         if message.kind == PigeonMessageKind.commandDispatch {
-            Text(plainText)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 8) {
+                Text(plainText)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                if !message.dispatchAttachmentIDs.isEmpty {
+                    dispatchAttachmentGrid
+                }
+            }
         } else if author.isHuman {
             Text(renderedBody.text)
                 .textSelection(.enabled)
@@ -1737,6 +2268,34 @@ private struct MessageRow: View {
             )
             .textSelection(.enabled)
         }
+    }
+
+    private var dispatchAttachmentGrid: some View {
+        let ids = message.dispatchAttachmentIDs
+        return LazyVGrid(
+            columns: [
+                GridItem(.adaptive(minimum: 82, maximum: 82), spacing: 6, alignment: .leading)
+            ],
+            alignment: .leading,
+            spacing: 6
+        ) {
+            ForEach(Array(ids.enumerated()), id: \.offset) { _, artifactID in
+                Button {
+                    selectedImageAttachment = ImageAttachmentPreviewTarget(id: artifactID)
+                } label: {
+                    PigeonArtifactImage(store: store, artifactID: artifactID)
+                        .frame(width: 82, height: 82)
+                        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .stroke(Color.secondary.opacity(0.25), lineWidth: 1)
+                        )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("查看附图")
+            }
+        }
+        .frame(maxWidth: 260, alignment: .leading)
     }
 
     private var plainText: String {

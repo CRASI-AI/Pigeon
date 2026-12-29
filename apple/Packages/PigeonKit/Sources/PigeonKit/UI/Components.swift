@@ -5,6 +5,187 @@ import AppKit
 import UIKit
 #endif
 
+#if os(macOS)
+typealias PigeonPlatformImage = NSImage
+#else
+typealias PigeonPlatformImage = UIImage
+#endif
+
+extension Image {
+    init(pigeonImage image: PigeonPlatformImage) {
+        #if os(macOS)
+        self.init(nsImage: image)
+        #else
+        self.init(uiImage: image)
+        #endif
+    }
+}
+
+func pigeonPlatformImage(from data: Data) -> PigeonPlatformImage? {
+    #if os(macOS)
+    return NSImage(data: data)
+    #else
+    return UIImage(data: data)
+    #endif
+}
+
+private func resizedPigeonImage(
+    _ image: PigeonPlatformImage, maxDimension: CGFloat, quality: CGFloat
+) -> (Data, PigeonPlatformImage)? {
+    #if os(macOS)
+    let representedWidth = CGFloat(image.representations.map(\.pixelsWide).max() ?? 0)
+    let representedHeight = CGFloat(image.representations.map(\.pixelsHigh).max() ?? 0)
+    let sourceWidth = max(image.size.width, representedWidth)
+    let sourceHeight = max(image.size.height, representedHeight)
+    guard sourceWidth > 0, sourceHeight > 0 else { return nil }
+    let scale = min(1, maxDimension / max(sourceWidth, sourceHeight))
+    let width = max(1, Int((sourceWidth * scale).rounded()))
+    let height = max(1, Int((sourceHeight * scale).rounded()))
+    guard let bitmap = NSBitmapImageRep(
+        bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
+        bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+        colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+    ) else { return nil }
+    bitmap.size = NSSize(width: width, height: height)
+    NSGraphicsContext.saveGraphicsState()
+    guard let context = NSGraphicsContext(bitmapImageRep: bitmap) else {
+        NSGraphicsContext.restoreGraphicsState()
+        return nil
+    }
+    NSGraphicsContext.current = context
+    NSColor.white.setFill()
+    NSRect(x: 0, y: 0, width: width, height: height).fill()
+    image.draw(
+        in: NSRect(x: 0, y: 0, width: width, height: height),
+        from: NSRect(origin: .zero, size: image.size),
+        operation: .sourceOver, fraction: 1
+    )
+    NSGraphicsContext.restoreGraphicsState()
+    guard let data = bitmap.representation(
+        using: .jpeg, properties: [.compressionFactor: quality]
+    ), let output = NSImage(data: data) else { return nil }
+    return (data, output)
+    #else
+    let sourceWidth = image.size.width * image.scale
+    let sourceHeight = image.size.height * image.scale
+    guard sourceWidth > 0, sourceHeight > 0 else { return nil }
+    let scale = min(1, maxDimension / max(sourceWidth, sourceHeight))
+    let target = CGSize(
+        width: max(1, (sourceWidth * scale).rounded()),
+        height: max(1, (sourceHeight * scale).rounded())
+    )
+    let format = UIGraphicsImageRendererFormat()
+    format.scale = 1
+    format.opaque = true
+    let renderer = UIGraphicsImageRenderer(size: target, format: format)
+    let resized = renderer.image { context in
+        UIColor.white.setFill()
+        context.fill(CGRect(origin: .zero, size: target))
+        image.draw(in: CGRect(origin: .zero, size: target))
+    }
+    guard let data = resized.jpegData(compressionQuality: quality),
+          let output = UIImage(data: data) else { return nil }
+    return (data, output)
+    #endif
+}
+
+/// Normalize any user-selected image to a bounded JPEG so the wire contract
+/// only sees the allowed MIME set and never receives an oversized file.
+func preparePigeonImageForUpload(
+    _ data: Data, maxDimension: CGFloat = 2048, maxBytes: Int = 10 << 20
+) -> (data: Data, image: PigeonPlatformImage)? {
+    guard !data.isEmpty, let image = pigeonPlatformImage(from: data) else { return nil }
+    let dimensions: [CGFloat] = [maxDimension, 1536, 1024, 768, 512]
+    let qualities: [CGFloat] = [0.85, 0.65, 0.45, 0.3]
+    for dimension in dimensions where dimension <= maxDimension {
+        for quality in qualities {
+            guard let candidate = resizedPigeonImage(
+                image, maxDimension: dimension, quality: quality
+            ) else { continue }
+            if candidate.0.count <= maxBytes { return candidate }
+        }
+    }
+    return nil
+}
+
+/// Loads one immutable image artifact through PigeonStore's memory cache and
+/// renders a placeholder while unavailable.
+struct PigeonArtifactImage: View {
+    @ObservedObject var store: PigeonStore
+    let artifactID: String
+    var contentMode: ContentMode = .fill
+    @State private var data: Data?
+
+    var body: some View {
+        Group {
+            if let data, let image = pigeonPlatformImage(from: data) {
+                Image(pigeonImage: image)
+                    .resizable()
+                    .aspectRatio(contentMode: contentMode)
+            } else {
+                ZStack {
+                    Color.secondary.opacity(0.12)
+                    Image(systemName: "photo")
+                        .font(.title3)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .task(id: artifactID) {
+            data = await store.loadImageData(artifactID: artifactID)
+        }
+    }
+}
+
+struct PigeonImagePreviewSheet: View {
+    @ObservedObject var store: PigeonStore
+    let artifactID: String
+    @Environment(\.dismiss) private var dismiss
+    @State private var data: Data?
+    @State private var isLoading = true
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Text("图片预览")
+                    .font(.headline)
+                Spacer(minLength: 8)
+                Button("关闭") { dismiss() }
+                    .buttonStyle(.bordered)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            Divider()
+            ZStack {
+                Color.black.opacity(0.92)
+                if let data, let image = pigeonPlatformImage(from: data) {
+                    Image(pigeonImage: image)
+                        .resizable()
+                        .scaledToFit()
+                        .padding(10)
+                } else if isLoading {
+                    ProgressView()
+                        .tint(.white)
+                } else {
+                    VStack(spacing: 8) {
+                        Image(systemName: "photo.badge.exclamationmark")
+                            .font(.largeTitle)
+                        Text("图片暂不可用")
+                            .font(.callout)
+                    }
+                    .foregroundStyle(.white.opacity(0.8))
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .frame(minWidth: 320, minHeight: 380)
+        .task(id: artifactID) {
+            data = await store.loadImageData(artifactID: artifactID)
+            isLoading = false
+        }
+    }
+}
+
 /// Cross-platform one-shot plain-text clipboard helper. Message and code
 /// copying never parses or evaluates the copied content.
 @MainActor

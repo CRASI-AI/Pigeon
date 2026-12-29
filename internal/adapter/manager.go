@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -36,6 +37,59 @@ type Hub interface {
 	ReportExecutionFailed(ctx context.Context, report protocol.RunFailedReport) error
 	StoreExecutionArtifact(ctx context.Context, in protocol.RunArtifactInput) (string, error)
 	ProposeHandoffDispatch(ctx context.Context, proposal protocol.HandoffDispatchProposal) (string, error)
+}
+
+type attachmentResolver interface {
+	ResolveAttachmentArtifacts(ctx context.Context, missionID string, ids []string) ([]protocol.ImageAttachment, error)
+}
+
+func imageExtension(mediaType string) string {
+	switch strings.ToLower(strings.TrimSpace(mediaType)) {
+	case "image/png":
+		return ".png"
+	case "image/jpeg":
+		return ".jpg"
+	case "image/webp":
+		return ".webp"
+	case "image/heic":
+		return ".heic"
+	default:
+		return ""
+	}
+}
+
+func materializeAttachmentDir(items []protocol.ImageAttachment) (string, []string, error) {
+	dir, err := os.MkdirTemp("", "pigeon-attachments-*")
+	if err != nil {
+		return "", nil, err
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		_ = os.RemoveAll(dir)
+		return "", nil, err
+	}
+	keep := false
+	defer func() {
+		if !keep {
+			_ = os.RemoveAll(dir)
+		}
+	}()
+	paths := make([]string, 0, len(items))
+	for index, item := range items {
+		ext := imageExtension(item.MediaType)
+		if ext == "" || len(item.Data) == 0 {
+			return "", nil, errors.New("invalid image attachment")
+		}
+		path := filepath.Join(dir, fmt.Sprintf("attachment-%d%s", index+1, ext))
+		if err := os.WriteFile(path, item.Data, 0o400); err != nil {
+			return "", nil, err
+		}
+		if err := os.Chmod(path, 0o400); err != nil {
+			return "", nil, err
+		}
+		paths = append(paths, path)
+	}
+	keep = true
+	return dir, paths, nil
 }
 
 // HookRegistrar is implemented by core.Hub. Attach is a no-op returning false
@@ -309,6 +363,28 @@ func (m *Manager) execute(ctx context.Context, handle *runHandle, job protocol.D
 		m.reportFailure(job, "", "WORKSPACE_UNAVAILABLE", "工作区主目录当前不可访问，请重新核对绑定")
 		return
 	}
+	var attachmentDir string
+	var attachmentPaths []string
+	if len(job.AttachmentIDs) > 0 {
+		resolver, ok := m.hub.(attachmentResolver)
+		if !ok {
+			m.reportFailure(job, "", "ATTACHMENT_UNSUPPORTED", "当前执行环境无法读取附图")
+			return
+		}
+		images, resolveErr := resolver.ResolveAttachmentArtifacts(ctx, job.MissionID, job.AttachmentIDs)
+		if resolveErr != nil {
+			code, detail := protocolFailure(resolveErr, "ATTACHMENT_INVALID", "附图不可用或不属于当前群")
+			m.reportFailure(job, "", code, detail)
+			return
+		}
+		var materializeErr error
+		attachmentDir, attachmentPaths, materializeErr = materializeAttachmentDir(images)
+		if materializeErr != nil {
+			m.reportFailure(job, "", "ATTACHMENT_UNAVAILABLE", "无法准备附图文件")
+			return
+		}
+		defer func() { _ = os.RemoveAll(attachmentDir) }()
+	}
 	execSession, err := m.hub.BeginExecution(ctx, job)
 	if err != nil {
 		code, detail := protocolFailure(err, "RUN_START_FAILED", "无法创建执行会话")
@@ -364,6 +440,8 @@ func (m *Manager) execute(ctx context.Context, handle *runHandle, job protocol.D
 		ProviderHints: cloneHints(binding.ProviderHints), Permission: permission,
 		Prompt: job.Prompt, NativeSessionID: job.NativeSessionID,
 		ProxyURL: strings.TrimSpace(m.options.AgyProxyURL),
+		Model:    strings.TrimSpace(job.Model), ReasoningEffort: strings.TrimSpace(job.ReasoningEffort),
+		AttachmentPaths: append([]string(nil), attachmentPaths...), AttachmentDir: attachmentDir,
 	}
 	outcome, runErr := runSafely(ctx, runner, spec, sink)
 	if outcome.SessionID != "" {

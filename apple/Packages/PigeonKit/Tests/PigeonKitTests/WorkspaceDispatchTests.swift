@@ -2096,6 +2096,193 @@ final class WorkspaceDispatchTests: XCTestCase {
         continuation.finish()
         store.unpairLocal()
     }
+
+    func testWave5dProtocolCatalogImageAndReasoningModels() throws {
+        let catalogJSON = """
+        {
+          "v": "0.1",
+          "generated_at": "2026-12-29T08:00:00Z",
+          "engines": [
+            {
+              "provider": "engine-a",
+              "supports_model": true,
+              "supports_effort": true,
+              "supports_images": true,
+              "default_efforts": ["low", "medium", "high"],
+              "models": [
+                {"id":"model-a","display_name":"Model A","default_effort":"medium",
+                 "efforts":["low","medium","high"]}
+              ],
+              "note": "fixture"
+            },
+            {
+              "provider": "engine-b",
+              "supports_model": false,
+              "supports_effort": false,
+              "supports_images": true,
+              "models": [],
+              "note": "default config"
+            }
+          ]
+        }
+        """
+        let catalog = Fixtures.decode(EngineCatalog.self, catalogJSON)
+        XCTAssertEqual(catalog.v, "0.1")
+        XCTAssertEqual(catalog.generatedAt, "2026-12-29T08:00:00Z")
+        XCTAssertEqual(catalog.engines.count, 2)
+        XCTAssertEqual(catalog.engines[0].provider, "engine-a")
+        XCTAssertTrue(catalog.engines[0].supportsModel)
+        XCTAssertTrue(catalog.engines[0].supportsEffort)
+        XCTAssertTrue(catalog.engines[0].supportsImages)
+        XCTAssertEqual(catalog.engines[0].defaultEfforts, ["low", "medium", "high"])
+        XCTAssertEqual(catalog.engines[0].models.first?.id, "model-a")
+        XCTAssertEqual(catalog.engines[0].models.first?.displayName, "Model A")
+        XCTAssertEqual(catalog.engines[0].models.first?.defaultEffort, "medium")
+        XCTAssertEqual(catalog.engines[0].models.first?.efforts, ["low", "medium", "high"])
+        XCTAssertEqual(catalog.engines[0].note, "fixture")
+        XCTAssertFalse(catalog.engines[1].supportsModel)
+        XCTAssertTrue(catalog.engines[1].models.isEmpty)
+
+        let attachmentID = "art_" + String(repeating: "a", count: 32)
+        let upload = Fixtures.decode(UploadedAttachment.self, """
+        {"id":"\(attachmentID)","media_type":"image/png","bytes":12,
+         "digest":"\(Fixtures.digestA)"}
+        """)
+        XCTAssertEqual(upload.id, attachmentID)
+        XCTAssertEqual(upload.mediaType, "image/png")
+        XCTAssertEqual(upload.bytes, 12)
+        XCTAssertEqual(upload.digest, Fixtures.digestA)
+
+        let command = DeviceCommand(
+            msgID: "cmd_wave5d", action: CommandAction.dispatch, expectedRev: 5,
+            missionID: "mis_alpha", text: "检查图片", slot: "executor",
+            providerKind: "engine-a", permissionTier: "readonly",
+            model: "model-a", reasoningEffort: "high",
+            attachmentIDs: [attachmentID]
+        )
+        let commandObject = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(command)) as? [String: Any]
+        )
+        XCTAssertEqual(commandObject["model"] as? String, "model-a")
+        XCTAssertEqual(commandObject["reasoning_effort"] as? String, "high")
+        XCTAssertEqual(commandObject["attachment_ids"] as? [String], [attachmentID])
+
+        let legacyCommand = Fixtures.decode(DeviceCommand.self, """
+        {"v":"0.1","msg_id":"legacy","action":"dispatch","expected_rev":1,
+         "mission_id":"mis_alpha"}
+        """)
+        XCTAssertNil(legacyCommand.model)
+        XCTAssertNil(legacyCommand.reasoningEffort)
+        XCTAssertNil(legacyCommand.attachmentIDs)
+
+        let body = try JSONDecoder().decode(CommandDispatchBody.self, from: Data("""
+        {"run_id":"run_1","operation_id":"op_1","slot":"executor",
+         "objective_ref":"objective:dispatch","model":"model-a",
+         "reasoning_effort":"high","attachment_ids":["\(attachmentID)"]}
+        """.utf8))
+        XCTAssertEqual(body.model, "model-a")
+        XCTAssertEqual(body.reasoningEffort, "high")
+        XCTAssertEqual(body.attachmentIDs, [attachmentID])
+        let legacyBody = try JSONDecoder().decode(DispatchMessageBody.self, from: Data("""
+        {"run_id":"run_1","operation_id":"op_1","slot":"executor",
+         "objective_ref":"objective:dispatch"}
+        """.utf8))
+        XCTAssertNil(legacyBody.model)
+        XCTAssertNil(legacyBody.reasoningEffort)
+        XCTAssertNil(legacyBody.attachmentIDs)
+
+        let mappings: [(String, String)] = [
+            ("none", "不思考"),
+            ("low", "低推理"),
+            ("medium", "中推理"),
+            ("high", "高推理"),
+            ("xhigh", "超高推理"),
+            ("max", "极致推理"),
+            ("ultra", "极深推理"),
+            ("HIGH", "高推理"),
+        ]
+        for (raw, expected) in mappings {
+            XCTAssertEqual(HumanPresentation.reasoningEffortDisplayName(raw), expected)
+            XCTAssertEqual(HumanPresentation.reasoningEffortLabel(raw), expected)
+        }
+        XCTAssertEqual(HumanPresentation.reasoningEffortDisplayName(""), "默认推理")
+        XCTAssertEqual(HumanPresentation.reasoningEffortDisplayName("custom"), "custom")
+    }
+
+    func testDispatchTaskPassesModelEffortAndAttachmentIDs() async throws {
+        let http = FakeHTTPTransport()
+        let existing = binding(rev: 1)
+        http.snapshotHandler = { Fixtures.snapshot() }
+        http.messagesHandler = { _, _ in Fixtures.emptyMessageList() }
+        http.eventsHandler = { after, _ in Fixtures.emptyEvents(after: after) }
+        http.quotasHandler = { Fixtures.emptyQuotaList() }
+        var commands: [DeviceCommand] = []
+        http.commandHandler = { command in
+            commands.append(command)
+            switch command.action {
+            case CommandAction.upsertWorkspace:
+                return CommandResponse(
+                    v: "0.1", msgID: command.msgID, status: "ok",
+                    result: Fixtures.jsonValue(existing), error: nil,
+                    eventSeq: 100, replay: false
+                )
+            case CommandAction.dispatch:
+                return CommandResponse(
+                    v: "0.1", msgID: command.msgID, status: "ok",
+                    result: Fixtures.jsonValue(DispatchReceipt(
+                        runID: "run_1", state: "queued", slot: "executor",
+                        objectiveRef: "objective:dispatch", permissionTier: "readonly",
+                        providerKind: "engine-a", workspaceKey: "repo:alpha", gateID: ""
+                    )),
+                    error: nil, eventSeq: 101, replay: false
+                )
+            default:
+                throw PigeonClientError.commandFailed(
+                    code: "UNEXPECTED", message: command.action, retryable: false
+                )
+            }
+        }
+        let ws = FakeWSStreaming()
+        let (stream, continuation) = AsyncThrowingStream<PigeonWSFrame, Error>.makeStream()
+        continuation.yield(helloFrame())
+        ws.queued = [stream]
+        let store = PigeonStore(
+            http: http, ws: ws,
+            tokenStore: InMemoryTokenStore(initial: "token-wave5d"),
+            profileStore: InMemoryProfileStore(baseURL: baseURL, device: device())
+        )
+        await store.restore()
+        let online = await waitFor { store.connectionState == .online }
+        XCTAssertTrue(online)
+        let saved = await store.upsertWorkspace(
+            workspaceKey: "repo:alpha", primaryPath: "fixtures/project-alpha"
+        )
+        XCTAssertTrue(saved, store.lastCommandErrorMessage ?? "")
+
+        let first = "art_" + String(repeating: "a", count: 32)
+        let second = "art_" + String(repeating: "b", count: 32)
+        let sent = await store.dispatchTask(
+            missionID: "mis_alpha",
+            slot: "executor",
+            providerKind: "engine-a",
+            permission: .readonly,
+            prompt: "   ",
+            model: "  model-a  ",
+            reasoningEffort: " high ",
+            attachmentIDs: [first, " ", second]
+        )
+        XCTAssertTrue(sent, store.lastCommandErrorMessage ?? "")
+        let dispatch = try XCTUnwrap(commands.last)
+        XCTAssertEqual(dispatch.action, CommandAction.dispatch)
+        XCTAssertEqual(dispatch.model, "model-a")
+        XCTAssertEqual(dispatch.reasoningEffort, "high")
+        XCTAssertEqual(dispatch.attachmentIDs, [first, second])
+        XCTAssertNil(dispatch.text)
+        XCTAssertEqual(store.messages(for: "mis_alpha").count, 0)
+
+        continuation.finish()
+        store.unpairLocal()
+    }
 }
 
 private final class DiscoveredHTTPTransport: PigeonHTTPTransport {

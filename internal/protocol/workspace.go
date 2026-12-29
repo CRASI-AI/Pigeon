@@ -1,5 +1,55 @@
 package protocol
 
+// EngineModelOption is one read-only model choice reported by an execution
+// engine catalog. IDs are opaque neutral strings; core never interprets them.
+type EngineModelOption struct {
+	ID            string   `json:"id"`
+	DisplayName   string   `json:"display_name"`
+	DefaultEffort string   `json:"default_effort,omitempty"`
+	Efforts       []string `json:"efforts,omitempty"`
+}
+
+// EngineCatalogEntry describes one engine's read-only model and reasoning
+// capabilities. Providers scan their own local catalogs; the control plane
+// relays the result without adding any provider-specific names.
+type EngineCatalogEntry struct {
+	Provider       string              `json:"provider"`
+	SupportsModel  bool                `json:"supports_model"`
+	SupportsEffort bool                `json:"supports_effort"`
+	SupportsImages bool                `json:"supports_images"`
+	DefaultEfforts []string            `json:"default_efforts,omitempty"`
+	Models         []EngineModelOption `json:"models"`
+	Note           string              `json:"note,omitempty"`
+}
+
+// EngineCatalog is the authenticated read response for
+// GET /v0/engines/catalog.
+type EngineCatalog struct {
+	V           string               `json:"v"`
+	GeneratedAt string               `json:"generated_at"`
+	Engines     []EngineCatalogEntry `json:"engines"`
+}
+
+// UploadedAttachment is the receipt returned by the authenticated image
+// upload endpoint. It is deliberately metadata-only and never contains bytes
+// or host paths.
+type UploadedAttachment struct {
+	ID        string `json:"id"`
+	MediaType string `json:"media_type"`
+	Bytes     int64  `json:"bytes"`
+	Digest    string `json:"digest"`
+}
+
+// ImageAttachment is the in-memory image passed from the Hub to the adapter
+// manager. Data is never serialized or logged.
+type ImageAttachment struct {
+	ID        string `json:"-"`
+	MediaType string `json:"-"`
+	Digest    string `json:"-"`
+	Bytes     int64  `json:"-"`
+	Data      []byte `json:"-"`
+}
+
 // WorkspaceBinding is the authenticated control-plane view of one local
 // project binding. Paths and provider hints are persisted only in the local
 // Hub SQLite database and are never part of a push notification payload.
@@ -146,18 +196,21 @@ type ScopedTelemetryList struct {
 // external execution manager. It deliberately carries no host paths; the
 // manager resolves the current workspace binding through the Hub.
 type DispatchJob struct {
-	MissionID       string `json:"mission_id"`
-	RunID           string `json:"run_id"`
-	OperationID     string `json:"operation_id"`
-	SessionID       string `json:"session_id,omitempty"`
-	Slot            string `json:"slot"`
-	ProviderKind    string `json:"provider_kind"`
-	WorkspaceKey    string `json:"workspace_key"`
-	Permission      string `json:"permission_tier"`
-	Prompt          string `json:"prompt"`
-	NativeSessionID string `json:"native_ref,omitempty"`
-	GateID          string `json:"gate_id,omitempty"`
-	ObjectiveRef    string `json:"objective_ref,omitempty"`
+	MissionID       string   `json:"mission_id"`
+	RunID           string   `json:"run_id"`
+	OperationID     string   `json:"operation_id"`
+	SessionID       string   `json:"session_id,omitempty"`
+	Slot            string   `json:"slot"`
+	ProviderKind    string   `json:"provider_kind"`
+	WorkspaceKey    string   `json:"workspace_key"`
+	Permission      string   `json:"permission_tier"`
+	Prompt          string   `json:"prompt"`
+	NativeSessionID string   `json:"native_ref,omitempty"`
+	GateID          string   `json:"gate_id,omitempty"`
+	ObjectiveRef    string   `json:"objective_ref,omitempty"`
+	Model           string   `json:"model,omitempty"`
+	ReasoningEffort string   `json:"reasoning_effort,omitempty"`
+	AttachmentIDs   []string `json:"attachment_ids,omitempty"`
 }
 
 // ExecutionSession is the Hub-owned session generation prepared for one

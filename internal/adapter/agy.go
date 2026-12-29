@@ -96,6 +96,12 @@ func (r *AgyRunner) arguments(spec DispatchSpec, resumeID string) ([]string, err
 	if strings.TrimSpace(spec.PrimaryPath) == "" {
 		return nil, errors.New("primary workspace path is required")
 	}
+	if len(spec.AttachmentPaths) > 0 {
+		prompt = dispatchPromptWithImages(
+			prompt, spec.AttachmentPaths,
+			"用户附带了以下本地图片文件，请使用文件读取工具直接查看并结合回答：",
+		)
+	}
 	args := []string{"--output-format", "stream-json", "--no-server"}
 	switch permission {
 	case PermissionReadOnly:
@@ -105,6 +111,12 @@ func (r *AgyRunner) arguments(spec DispatchSpec, resumeID string) ([]string, err
 		args = append(args, "--mode", "auto", "--sandbox")
 	case PermissionElevatedOnce:
 		args = append(args, "--mode", "auto")
+	}
+	if model := strings.TrimSpace(spec.Model); model != "" {
+		args = append(args, "--model", model)
+	}
+	if effort := strings.TrimSpace(spec.ReasoningEffort); effort != "" {
+		args = append(args, "--effort", effort)
 	}
 	if resumeID != "" {
 		args = append(args, "--conversation", resumeID)
@@ -116,11 +128,31 @@ func (r *AgyRunner) arguments(spec DispatchSpec, resumeID string) ([]string, err
 			args = append(args, "--add-dir", extra)
 		}
 	}
+	if dir := strings.TrimSpace(spec.AttachmentDir); dir != "" {
+		args = append(args, "--add-dir", dir)
+	}
 	// --print takes a string value. Attaching it with "=" keeps prompts that
 	// begin with "-" from being parsed as flags and prevents a bare --print
 	// from swallowing an option that follows it.
 	args = append(args, "--print="+prompt)
 	return args, nil
+}
+
+func dispatchPromptWithImages(prompt string, paths []string, intro string) string {
+	filtered := make([]string, 0, len(paths))
+	for _, path := range paths {
+		if trimmed := strings.TrimSpace(path); trimmed != "" {
+			filtered = append(filtered, trimmed)
+		}
+	}
+	if len(filtered) == 0 {
+		return prompt
+	}
+	base := strings.TrimSpace(prompt)
+	if base == "" {
+		base = "请查看附图"
+	}
+	return base + "\n\n" + intro + "\n" + strings.Join(filtered, "\n")
 }
 
 func (r *AgyRunner) Run(ctx context.Context, spec DispatchSpec, sink EventSink) (RunOutcome, error) {

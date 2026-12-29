@@ -1,0 +1,548 @@
+package adapter
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"pigeon/internal/protocol"
+)
+
+const (
+	defaultCatalogTTL        = 5 * time.Minute
+	defaultCatalogCmdTimeout = 3 * time.Second
+	maxCatalogOutputBytes    = 2 << 20
+	maxCatalogConfigBytes    = 4 << 20
+)
+
+// CatalogOptions configures the read-only model catalog. Paths are injectable
+// so tests never touch a real user configuration.
+type CatalogOptions struct {
+	AgyBin            string
+	AgyProxyURL       string
+	CodexCachePath    string
+	MiniMaxConfigPath string
+	TTL               time.Duration
+	CommandTimeout    time.Duration
+	Now               func() time.Time
+}
+
+// CatalogProvider scans the four local engine catalogs without modifying any
+// configuration file. Results are cached in memory for a short TTL; scans are
+// serialized separately from the Hub/control plane and bounded by a timeout.
+type CatalogProvider struct {
+	options CatalogOptions
+	now     func() time.Time
+
+	mu         sync.RWMutex
+	cached     protocol.EngineCatalog
+	expiresAt  time.Time
+	refreshSeq uint64
+	refreshMu  sync.Mutex
+
+	// runAgyModels is replaceable by focused tests; production invokes the
+	// read-only `agy models` command with an isolated child environment.
+	runAgyModels func(ctx context.Context, bin, proxyURL string) ([]byte, error)
+}
+
+func NewCatalogProvider(opts CatalogOptions) *CatalogProvider {
+	if opts.TTL <= 0 {
+		opts.TTL = defaultCatalogTTL
+	}
+	if opts.CommandTimeout <= 0 {
+		opts.CommandTimeout = defaultCatalogCmdTimeout
+	}
+	now := opts.Now
+	if now == nil {
+		now = time.Now
+	}
+	p := &CatalogProvider{options: opts, now: now}
+	p.runAgyModels = p.defaultAgyModels
+	return p
+}
+
+func (p *CatalogProvider) catalogOptions() CatalogOptions {
+	if p == nil {
+		return CatalogOptions{TTL: defaultCatalogTTL, CommandTimeout: defaultCatalogCmdTimeout}
+	}
+	opts := p.options
+	if opts.TTL <= 0 {
+		opts.TTL = defaultCatalogTTL
+	}
+	if opts.CommandTimeout <= 0 {
+		opts.CommandTimeout = defaultCatalogCmdTimeout
+	}
+	if strings.TrimSpace(opts.AgyBin) == "" {
+		opts.AgyBin = "agy"
+	}
+	if strings.TrimSpace(opts.CodexCachePath) == "" {
+		opts.CodexCachePath = defaultCodexModelsCachePath()
+	}
+	if strings.TrimSpace(opts.MiniMaxConfigPath) == "" {
+		opts.MiniMaxConfigPath = defaultMiniMaxConfigPath()
+	}
+	return opts
+}
+
+func (p *CatalogProvider) currentTime() time.Time {
+	if p != nil && p.now != nil {
+		return p.now()
+	}
+	return time.Now()
+}
+
+func defaultCodexModelsCachePath() string {
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return ""
+	}
+	return filepath.Join(home, ".codex", "models_cache.json")
+}
+
+func defaultMiniMaxConfigPath() string {
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return ""
+	}
+	return filepath.Join(home, ".minimax", "config.yaml")
+}
+
+// Catalog returns the current four-engine catalog. A warm cache is returned
+// immediately unless refresh is requested. Refreshes are single-flight and
+// bounded by CommandTimeout so a slow CLI can never stall control-plane work.
+func (p *CatalogProvider) Catalog(ctx context.Context, refresh bool) protocol.EngineCatalog {
+	if p == nil {
+		return protocol.EngineCatalog{V: protocol.Version, GeneratedAt: time.Now().UTC().Format(time.RFC3339), Engines: []protocol.EngineCatalogEntry{}}
+	}
+	now := p.currentTime()
+	p.mu.RLock()
+	cached, hasCached, expiresAt, seq := p.cached, !p.expiresAt.IsZero(), p.expiresAt, p.refreshSeq
+	p.mu.RUnlock()
+	if hasCached && !refresh && now.Before(expiresAt) {
+		return cloneCatalog(cached)
+	}
+
+	p.refreshMu.Lock()
+	defer p.refreshMu.Unlock()
+	p.mu.RLock()
+	cached, hasCached, expiresAt, currentSeq := p.cached, !p.expiresAt.IsZero(), p.expiresAt, p.refreshSeq
+	p.mu.RUnlock()
+	// If another caller refreshed while this caller waited for the lock, reuse
+	// that result instead of immediately launching a duplicate CLI scan.
+	if hasCached && ((!refresh && p.currentTime().Before(expiresAt)) || (refresh && currentSeq != seq)) {
+		return cloneCatalog(cached)
+	}
+	next := p.scan(ctx)
+	p.mu.Lock()
+	p.cached = next
+	p.expiresAt = p.currentTime().Add(p.catalogOptions().TTL)
+	p.refreshSeq++
+	p.mu.Unlock()
+	return cloneCatalog(next)
+}
+
+func cloneCatalog(in protocol.EngineCatalog) protocol.EngineCatalog {
+	out := in
+	out.Engines = make([]protocol.EngineCatalogEntry, len(in.Engines))
+	for i, engine := range in.Engines {
+		out.Engines[i] = engine
+		out.Engines[i].DefaultEfforts = append([]string(nil), engine.DefaultEfforts...)
+		out.Engines[i].Models = make([]protocol.EngineModelOption, len(engine.Models))
+		for j, model := range engine.Models {
+			out.Engines[i].Models[j] = model
+			out.Engines[i].Models[j].Efforts = append([]string(nil), model.Efforts...)
+		}
+	}
+	return out
+}
+
+func (p *CatalogProvider) scan(ctx context.Context) protocol.EngineCatalog {
+	opts := p.catalogOptions()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	engines := []protocol.EngineCatalogEntry{
+		p.scanAgy(ctx, opts),
+		scanCodex(opts.CodexCachePath),
+		scanMCode(opts.MiniMaxConfigPath),
+		{
+			Provider:       "dsh",
+			SupportsModel:  false,
+			SupportsEffort: false,
+			SupportsImages: true,
+			Models:         []protocol.EngineModelOption{},
+			Note:           "沿用 DSF headless 默认配置",
+		},
+	}
+	return protocol.EngineCatalog{
+		V:           protocol.Version,
+		GeneratedAt: p.currentTime().UTC().Format(time.RFC3339),
+		Engines:     engines,
+	}
+}
+
+func (p *CatalogProvider) scanAgy(ctx context.Context, opts CatalogOptions) protocol.EngineCatalogEntry {
+	entry := protocol.EngineCatalogEntry{
+		Provider:       "agy",
+		SupportsModel:  true,
+		SupportsEffort: true,
+		SupportsImages: true,
+		DefaultEfforts: []string{"none", "low", "medium", "high", "xhigh", "max"},
+		Models:         []protocol.EngineModelOption{},
+	}
+	run := p.runAgyModels
+	if run == nil {
+		run = p.defaultAgyModels
+	}
+	timeoutCtx, cancel := context.WithTimeout(ctx, opts.CommandTimeout)
+	defer cancel()
+	raw, err := run(timeoutCtx, opts.AgyBin, opts.AgyProxyURL)
+	if err != nil {
+		entry.Note = "无法读取 Antigravity 模型列表，将沿用 CLI 默认模型"
+		return entry
+	}
+	entry.Models = parseAgyModels(raw)
+	if len(entry.Models) == 0 {
+		entry.Note = "Antigravity 模型列表为空，将沿用 CLI 默认模型"
+	}
+	return entry
+}
+
+func (p *CatalogProvider) defaultAgyModels(ctx context.Context, bin, proxyURL string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, bin, "models")
+	cmd.Env = childEnvironment(true, proxyURL)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if errors.Is(err, syscall.ESRCH) {
+			return nil
+		}
+		return err
+	}
+	cmd.WaitDelay = time.Second
+	var stdout limitedWriter
+	stdout.buf.Grow(16 << 10)
+	stdout.max = maxCatalogOutputBytes
+	cmd.Stdout = &stdout
+	cmd.Stderr = &limitedWriter{max: 16 << 10}
+	if err := cmd.Run(); err != nil {
+		return nil, err
+	}
+	return append([]byte(nil), stdout.buf.Bytes()...), nil
+}
+
+func parseAgyModels(raw []byte) []protocol.EngineModelOption {
+	models := make([]protocol.EngineModelOption, 0)
+	seen := make(map[string]struct{})
+	for _, line := range strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		id, display, ok := strings.Cut(line, "\t")
+		if !ok {
+			continue
+		}
+		id = strings.TrimSpace(id)
+		display = strings.TrimSpace(display)
+		if id == "" || strings.ContainsAny(id, "\x00\r\n") {
+			continue
+		}
+		if _, exists := seen[id]; exists {
+			continue
+		}
+		seen[id] = struct{}{}
+		if display == "" {
+			display = id
+		}
+		models = append(models, protocol.EngineModelOption{ID: id, DisplayName: display})
+	}
+	return models
+}
+
+func readBoundedFile(path string, maxBytes int64) ([]byte, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, os.ErrNotExist
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, errors.New("catalog file is too large")
+	}
+	return data, nil
+}
+
+func scanCodex(path string) protocol.EngineCatalogEntry {
+	entry := protocol.EngineCatalogEntry{
+		Provider:       "codex",
+		SupportsModel:  true,
+		SupportsEffort: true,
+		SupportsImages: true,
+		Models:         []protocol.EngineModelOption{},
+	}
+	data, err := readBoundedFile(path, maxCatalogConfigBytes)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			entry.Note = "未找到 Codex 本地模型缓存，将沿用 CLI 默认模型"
+		} else {
+			entry.Note = "无法读取 Codex 本地模型缓存，将沿用 CLI 默认模型"
+		}
+		return entry
+	}
+	var cache struct {
+		Models []struct {
+			Slug                     string `json:"slug"`
+			DisplayName              string `json:"display_name"`
+			Visibility               string `json:"visibility"`
+			DefaultReasoningLevel    string `json:"default_reasoning_level"`
+			SupportedReasoningLevels []struct {
+				Effort string `json:"effort"`
+			} `json:"supported_reasoning_levels"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(data, &cache); err != nil {
+		entry.Note = "Codex 本地模型缓存无法解析，将沿用 CLI 默认模型"
+		return entry
+	}
+	seen := make(map[string]struct{})
+	for _, raw := range cache.Models {
+		slug := strings.TrimSpace(raw.Slug)
+		if slug == "" {
+			continue
+		}
+		if _, exists := seen[slug]; exists {
+			continue
+		}
+		visibility := strings.ToLower(strings.TrimSpace(raw.Visibility))
+		if visibility == "hide" || visibility == "hidden" {
+			continue
+		}
+		seen[slug] = struct{}{}
+		display := strings.TrimSpace(raw.DisplayName)
+		if display == "" {
+			display = slug
+		}
+		efforts := make([]string, 0, len(raw.SupportedReasoningLevels))
+		effortSeen := make(map[string]struct{})
+		for _, level := range raw.SupportedReasoningLevels {
+			effort := strings.TrimSpace(level.Effort)
+			if effort == "" {
+				continue
+			}
+			if _, exists := effortSeen[effort]; exists {
+				continue
+			}
+			effortSeen[effort] = struct{}{}
+			efforts = append(efforts, effort)
+		}
+		entry.Models = append(entry.Models, protocol.EngineModelOption{
+			ID: slug, DisplayName: display,
+			DefaultEffort: strings.TrimSpace(raw.DefaultReasoningLevel), Efforts: efforts,
+		})
+	}
+	if len(entry.Models) == 0 {
+		entry.Note = "Codex 本地模型缓存为空，将沿用 CLI 默认模型"
+	}
+	return entry
+}
+
+func scanMCode(path string) protocol.EngineCatalogEntry {
+	entry := protocol.EngineCatalogEntry{
+		Provider:       "mcode",
+		SupportsModel:  true,
+		SupportsEffort: true,
+		SupportsImages: true,
+		DefaultEfforts: []string{"low", "medium", "high", "max"},
+		Models:         []protocol.EngineModelOption{},
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			entry.Note = "未找到 MiniMax 本地模型配置，将沿用 CLI 默认模型"
+		} else {
+			entry.Note = "无法读取 MiniMax 本地模型配置，将沿用 CLI 默认模型"
+		}
+		return entry
+	}
+	entry.Models, err = parseMiniMaxModels(f)
+	_ = f.Close()
+	if err != nil {
+		entry.Models = []protocol.EngineModelOption{}
+		entry.Note = "MiniMax 本地模型配置无法解析，将沿用 CLI 默认模型"
+		return entry
+	}
+	if len(entry.Models) == 0 {
+		entry.Note = "MiniMax 本地模型配置为空，将沿用 CLI 默认模型"
+	}
+	return entry
+}
+
+type catalogYAMLFrame struct {
+	indent int
+	key    string
+}
+
+func stripYAMLComment(line string) string {
+	var quote rune
+	escaped := false
+	for i, r := range line {
+		if escaped {
+			escaped = false
+			continue
+		}
+		if quote == '"' && r == '\\' {
+			escaped = true
+			continue
+		}
+		if r == '\'' || r == '"' {
+			if quote == 0 {
+				quote = r
+			} else if quote == r {
+				quote = 0
+			}
+			continue
+		}
+		if r == '#' && quote == 0 && (i == 0 || line[i-1] == ' ' || line[i-1] == '\t') {
+			return strings.TrimRight(line[:i], " \t")
+		}
+	}
+	return strings.TrimRight(line, " \t")
+}
+
+func unquoteYAMLKey(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if len(raw) >= 2 {
+		if raw[0] == '"' && raw[len(raw)-1] == '"' {
+			if value, err := strconvUnquote(raw); err == nil {
+				return value
+			}
+		}
+		if raw[0] == '\'' && raw[len(raw)-1] == '\'' {
+			return strings.ReplaceAll(raw[1:len(raw)-1], "''", "'")
+		}
+	}
+	return raw
+}
+
+func strconvUnquote(raw string) (string, error) {
+	var value string
+	if err := json.Unmarshal([]byte(raw), &value); err != nil {
+		return "", err
+	}
+	return value, nil
+}
+
+func splitYAMLMapping(line string) (string, string, bool) {
+	var quote rune
+	escaped := false
+	for i, r := range line {
+		if escaped {
+			escaped = false
+			continue
+		}
+		if quote == '"' && r == '\\' {
+			escaped = true
+			continue
+		}
+		if r == '\'' || r == '"' {
+			if quote == 0 {
+				quote = r
+			} else if quote == r {
+				quote = 0
+			}
+			continue
+		}
+		if r == ':' && quote == 0 {
+			key := unquoteYAMLKey(line[:i])
+			if key == "" {
+				return "", "", false
+			}
+			value := strings.TrimSpace(line[i+1:])
+			value = unquoteYAMLKey(value)
+			return key, value, true
+		}
+	}
+	return "", "", false
+}
+
+func parseMiniMaxModels(r io.Reader) ([]protocol.EngineModelOption, error) {
+	models := make([]protocol.EngineModelOption, 0)
+	indexByID := make(map[string]int)
+	stack := make([]catalogYAMLFrame, 0, 8)
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 64*1024), 256*1024)
+	for scanner.Scan() {
+		rawLine := strings.TrimSuffix(scanner.Text(), "\r")
+		if strings.ContainsRune(rawLine, '\t') {
+			rawLine = strings.ReplaceAll(rawLine, "\t", "  ")
+		}
+		trimmedLeading := strings.TrimLeft(rawLine, " ")
+		if strings.TrimSpace(trimmedLeading) == "" || strings.HasPrefix(strings.TrimSpace(trimmedLeading), "#") {
+			continue
+		}
+		indent := len(rawLine) - len(trimmedLeading)
+		line := strings.TrimSpace(stripYAMLComment(trimmedLeading))
+		if line == "" || line == "---" || line == "..." {
+			continue
+		}
+		if strings.HasPrefix(line, "- ") || line == "-" {
+			continue
+		}
+		key, value, ok := splitYAMLMapping(line)
+		if !ok {
+			continue
+		}
+		for len(stack) > 0 && stack[len(stack)-1].indent >= indent {
+			stack = stack[:len(stack)-1]
+		}
+		inProvider := len(stack) >= 1 && stack[0].key == "provider"
+		providerName := ""
+		if inProvider && len(stack) >= 2 {
+			providerName = stack[1].key
+		}
+		inModels := inProvider && providerName != "" && len(stack) >= 3 &&
+			stack[2].key == "models"
+		if inModels && len(stack) == 3 && value == "" {
+			id := providerName + "/" + key
+			if strings.TrimSpace(id) != "/" {
+				if _, exists := indexByID[id]; !exists {
+					indexByID[id] = len(models)
+					models = append(models, protocol.EngineModelOption{ID: id, DisplayName: key})
+				}
+			}
+		}
+		if inModels && len(stack) >= 4 && stack[len(stack)-1].key == stack[3].key &&
+			key == "name" && value != "" {
+			id := providerName + "/" + stack[3].key
+			if idx, exists := indexByID[id]; exists {
+				models[idx].DisplayName = value
+			}
+		}
+		if value == "" {
+			stack = append(stack, catalogYAMLFrame{indent: indent, key: key})
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	return models, nil
+}

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"pigeon/internal/protocol"
@@ -1014,6 +1015,63 @@ func normalizeDispatchPermission(raw string) (string, *protocol.Error) {
 	}
 }
 
+func normalizeDispatchOption(raw, field string, maxBytes int) (string, *protocol.Error) {
+	value := strings.TrimSpace(raw)
+	if len(value) > maxBytes {
+		return "", protocol.E(protocol.CodeInvalidArgument, field+" is too long")
+	}
+	for _, r := range value {
+		if unicode.IsControl(r) {
+			return "", protocol.E(protocol.CodeInvalidArgument, field+" is invalid")
+		}
+	}
+	return value, nil
+}
+
+func normalizeDispatchAttachmentIDs(raw []string) ([]string, *protocol.Error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	if len(raw) > 4 {
+		return nil, protocol.E(protocol.CodeInvalidArgument, "a message may carry at most 4 images")
+	}
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, value := range raw {
+		id := strings.TrimSpace(value)
+		if !artifactIDRE.MatchString(id) {
+			return nil, protocol.E(protocol.CodeInvalidArgument, "attachment id is invalid")
+		}
+		if _, ok := seen[id]; ok {
+			return nil, protocol.E(protocol.CodeInvalidArgument, "attachment ids must be unique")
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out, nil
+}
+
+func validateDispatchAttachmentsTx(
+	ctx context.Context, q *store.Queries, missionID string, ids []string,
+) *protocol.Error {
+	for _, id := range ids {
+		a, err := q.GetArtifact(ctx, id)
+		if errors.Is(err, store.ErrNotFound) {
+			return protocol.E(protocol.CodeNotFound, "attachment not found")
+		}
+		if err != nil {
+			return protocol.E(protocol.CodeUnavailable, "attachment metadata unavailable")
+		}
+		if a.MissionID != missionID {
+			return protocol.E(protocol.CodeDenied, "attachment does not belong to this mission")
+		}
+		if !allowedImageMediaType(a.MediaType) {
+			return protocol.E(protocol.CodeInvalidArgument, "attachment is not an allowed image")
+		}
+	}
+	return nil
+}
+
 func summarizeText(raw string, max int) string {
 	value := strings.TrimSpace(strings.Join(strings.Fields(raw), " "))
 	if max <= 0 || utf8.RuneCountInString(value) <= max {
@@ -1100,6 +1158,21 @@ func (h *Hub) dispatchCommand(ctx context.Context, deviceID string, cmd protocol
 	if len(prompt) > maxDispatchPromptBytes {
 		return protocol.CommandResponse{}, protocol.E(protocol.CodeInvalidArgument, "text is too long")
 	}
+	model, pe := normalizeDispatchOption(cmd.Model, "model", 256)
+	if pe != nil {
+		return protocol.CommandResponse{}, pe
+	}
+	effort, pe := normalizeDispatchOption(cmd.ReasoningEffort, "reasoning_effort", 64)
+	if pe != nil {
+		return protocol.CommandResponse{}, pe
+	}
+	attachmentIDs, pe := normalizeDispatchAttachmentIDs(cmd.AttachmentIDs)
+	if pe != nil {
+		return protocol.CommandResponse{}, pe
+	}
+	if strings.TrimSpace(prompt) == "" && len(attachmentIDs) > 0 {
+		prompt = "请查看附图"
+	}
 	if cmd.NativeRef != "" && !protocol.IsSafeRef(cmd.NativeRef, 256) {
 		return protocol.CommandResponse{}, protocol.E(protocol.CodeInvalidArgument, "native_ref is invalid")
 	}
@@ -1155,6 +1228,9 @@ func (h *Hub) dispatchCommand(ctx context.Context, deviceID string, cmd protocol
 		if m.Rev != cmd.ExpectedRev {
 			return protocol.E(protocol.CodeStaleRev, "mission revision is stale")
 		}
+		if pe := validateDispatchAttachmentsTx(ctx, q, m.ID, attachmentIDs); pe != nil {
+			return pe
+		}
 		now := h.nowMS()
 		binding, bindingFound, bindingErr := h.dispatchWorkspaceBindingTx(ctx, q, m, suppliedBinding, now)
 		if bindingErr != nil {
@@ -1206,6 +1282,7 @@ func (h *Hub) dispatchCommand(ctx context.Context, deviceID string, cmd protocol
 			MissionID: m.ID, RunID: runID, OperationID: intentOpID, Slot: slot,
 			ProviderKind: provider, WorkspaceKey: m.WorkspaceKey, Permission: permission,
 			Prompt: prompt, NativeSessionID: cmd.NativeRef, ObjectiveRef: objective,
+			Model: model, ReasoningEffort: effort, AttachmentIDs: append([]string(nil), attachmentIDs...),
 		}
 		gateID := ""
 		var gate store.Gate
@@ -1221,6 +1298,7 @@ func (h *Hub) dispatchCommand(ctx context.Context, deviceID string, cmd protocol
 				"mission_id": m.ID, "run_id": runID, "slot": slot,
 				"permission_tier": permission, "prompt_digest": protocol.SHA256Hex([]byte(prompt)),
 				"native_ref": cmd.NativeRef, "epoch": ctrl.Epoch, "expires_at": expiresAt,
+				"model": model, "reasoning_effort": effort, "attachment_ids": attachmentIDs,
 			})
 			if se != nil {
 				return se
@@ -1262,6 +1340,7 @@ func (h *Hub) dispatchCommand(ctx context.Context, deviceID string, cmd protocol
 				"slot": slot, "objective_ref": objective, "permission_tier": permission,
 				"provider_kind": provider, "workspace_key": m.WorkspaceKey,
 				"native_ref": cmd.NativeRef, "prompt": prompt,
+				"model": model, "reasoning_effort": effort, "attachment_ids": attachmentIDs,
 			})),
 			ResultJSON: string(marshalRaw(intentResult)), State: opState, Rev: 1,
 			CreatedAt: now, UpdatedAt: now,
@@ -1272,6 +1351,15 @@ func (h *Hub) dispatchCommand(ctx context.Context, deviceID string, cmd protocol
 			"run_id": runID, "operation_id": intentOpID, "slot": slot, "objective_ref": objective,
 			"permission_tier": permission, "provider_kind": provider, "workspace_key": m.WorkspaceKey,
 			"prompt": prompt, "native_session_id": cmd.NativeRef, "state": state,
+		}
+		if model != "" {
+			dispatchBody["model"] = model
+		}
+		if effort != "" {
+			dispatchBody["reasoning_effort"] = effort
+		}
+		if len(attachmentIDs) > 0 {
+			dispatchBody["attachment_ids"] = attachmentIDs
 		}
 		if gateID != "" {
 			dispatchBody["gate_id"] = gateID

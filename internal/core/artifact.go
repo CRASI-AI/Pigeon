@@ -3,6 +3,7 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -17,6 +18,8 @@ import (
 	"pigeon/internal/protocol"
 	"pigeon/internal/store"
 )
+
+const MaxMissionImageBytes = 10 << 20
 
 type artifactCopy struct {
 	digest    string
@@ -200,6 +203,311 @@ func (h *Hub) securedArtifactCopy(stagedPath, expectedDigest string) (artifactCo
 	}
 	_ = rel
 	return artifactCopy{digest: got, bytes: n, objectKey: got, relPath: filepath.ToSlash(rel)}, nil
+}
+
+func allowedImageMediaType(mediaType string) bool {
+	switch mediaType {
+	case "image/png", "image/jpeg", "image/webp", "image/heic":
+		return true
+	default:
+		return false
+	}
+}
+
+func imageBytesMatchMediaType(mediaType string, data []byte) bool {
+	switch mediaType {
+	case "image/png":
+		return len(data) >= 8 && bytes.Equal(data[:8], []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a})
+	case "image/jpeg":
+		return len(data) >= 3 && data[0] == 0xff && data[1] == 0xd8 && data[2] == 0xff
+	case "image/webp":
+		return len(data) >= 12 && string(data[:4]) == "RIFF" && string(data[8:12]) == "WEBP"
+	case "image/heic":
+		if len(data) < 12 || string(data[4:8]) != "ftyp" {
+			return false
+		}
+		switch string(data[8:12]) {
+		case "heic", "heix", "hevc", "hevx", "heim", "heis", "hevm", "hevs", "mif1", "msf1":
+			return true
+		default:
+			return false
+		}
+	default:
+		return false
+	}
+}
+
+func (h *Hub) checkMissionImageUploadTx(ctx context.Context, q *store.Queries, missionID string) *protocol.Error {
+	ctrl, err := q.GetControl(ctx)
+	if err != nil {
+		return protocol.E(protocol.CodeUnavailable, "control state unavailable")
+	}
+	if ctrl.Stopped {
+		return protocol.E(protocol.CodeStopped, "hub is stopped")
+	}
+	m, err := q.GetMission(ctx, missionID)
+	if errors.Is(err, store.ErrNotFound) {
+		return protocol.E(protocol.CodeNotFound, "mission not found")
+	}
+	if err != nil {
+		return protocol.E(protocol.CodeUnavailable, "mission unavailable")
+	}
+	if m.State == "archived" {
+		return protocol.E(protocol.CodeDenied, "mission is archived")
+	}
+	return nil
+}
+
+func (h *Hub) publishImageObject(data []byte, digest string) *protocol.Error {
+	dest := filepath.Join(h.opts.ObjectsDir, digest)
+	if info, err := os.Lstat(dest); err == nil {
+		if !info.Mode().IsRegular() || info.Size() != int64(len(data)) {
+			return protocol.E(protocol.CodeArtifactUnavailable, "image object conflicts with immutable storage")
+		}
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return protocol.E(protocol.CodeArtifactUnavailable, "image object is unavailable")
+	}
+	tmp, err := os.CreateTemp(h.opts.ObjectsDir, ".tmp-*")
+	if err != nil {
+		return protocol.E(protocol.CodeArtifactUnavailable, "cannot create image staging object")
+	}
+	tmpPath := tmp.Name()
+	keep := false
+	defer func() {
+		if !keep {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return protocol.E(protocol.CodeArtifactUnavailable, "image object could not be written")
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return protocol.E(protocol.CodeArtifactUnavailable, "image object could not be persisted")
+	}
+	if err := tmp.Chmod(0o400); err != nil {
+		_ = tmp.Close()
+		return protocol.E(protocol.CodeArtifactUnavailable, "image object permissions could not be secured")
+	}
+	if err := tmp.Close(); err != nil {
+		return protocol.E(protocol.CodeArtifactUnavailable, "image object could not be persisted")
+	}
+	if err := os.Rename(tmpPath, dest); err != nil {
+		return protocol.E(protocol.CodeArtifactUnavailable, "image object could not be published")
+	}
+	keep = true
+	if d, err := os.Open(h.opts.ObjectsDir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
+}
+
+// UploadMissionImage validates and stores one immutable mission image. The
+// bytes are content-addressed through the existing objects/<sha256> store and
+// artifacts table; an identical digest in the same mission is idempotent.
+func (h *Hub) UploadMissionImage(
+	ctx context.Context, missionID, mediaType string, data []byte,
+) (protocol.UploadedAttachment, error) {
+	if !protocol.IsSafeRef(missionID, 128) {
+		return protocol.UploadedAttachment{}, protocol.E(protocol.CodeInvalidArgument, "mission_id is invalid")
+	}
+	mediaType = strings.ToLower(strings.TrimSpace(mediaType))
+	if !allowedImageMediaType(mediaType) {
+		return protocol.UploadedAttachment{}, protocol.E(protocol.CodeInvalidArgument, "unsupported image media type")
+	}
+	if len(data) == 0 {
+		return protocol.UploadedAttachment{}, protocol.E(protocol.CodeInvalidArgument, "image body is empty")
+	}
+	if len(data) > MaxMissionImageBytes {
+		return protocol.UploadedAttachment{}, protocol.E(protocol.CodeArtifactTooLarge, "image exceeds 10 MiB")
+	}
+	if !imageBytesMatchMediaType(mediaType, data) {
+		return protocol.UploadedAttachment{}, protocol.E(protocol.CodeInvalidArgument, "image bytes do not match the declared media type")
+	}
+	sum := sha256.Sum256(data)
+	digest := hex.EncodeToString(sum[:])
+	var preflight *protocol.Error
+	if err := h.st.Read(ctx, func(q *store.Queries) error {
+		preflight = h.checkMissionImageUploadTx(ctx, q, missionID)
+		if preflight != nil {
+			return preflight
+		}
+		return nil
+	}); err != nil {
+		if preflight != nil {
+			return protocol.UploadedAttachment{}, preflight
+		}
+		return protocol.UploadedAttachment{}, protocol.E(protocol.CodeUnavailable, "mission unavailable")
+	}
+	if pe := h.publishImageObject(data, digest); pe != nil {
+		return protocol.UploadedAttachment{}, pe
+	}
+	var out protocol.UploadedAttachment
+	err := h.st.Write(ctx, func(q *store.Queries) error {
+		if pe := h.checkMissionImageUploadTx(ctx, q, missionID); pe != nil {
+			return pe
+		}
+		existing, err := q.FindArtifactByDigest(ctx, missionID, digest)
+		switch {
+		case err == nil:
+			if !allowedImageMediaType(existing.MediaType) {
+				return protocol.E(protocol.CodeInvalidArgument, "existing artifact with this digest is not an image")
+			}
+			if existing.Bytes != int64(len(data)) {
+				return protocol.E(protocol.CodeArtifactSizeMismatch, "existing image size disagrees")
+			}
+			out = protocol.UploadedAttachment{
+				ID: existing.ID, MediaType: existing.MediaType,
+				Bytes: existing.Bytes, Digest: existing.Digest,
+			}
+			return nil
+		case errors.Is(err, store.ErrNotFound):
+		default:
+			return err
+		}
+		artifactID, err := idOrError("art")
+		if err != nil {
+			return err
+		}
+		if err := q.InsertArtifact(ctx, store.Artifact{
+			ID: artifactID, MissionID: missionID, Digest: digest, Bytes: int64(len(data)),
+			MediaType: mediaType, ObjectKey: digest, SourcePath: "mission-image",
+			CreatedAt: h.nowMS(),
+		}); err != nil {
+			return err
+		}
+		out = protocol.UploadedAttachment{
+			ID: artifactID, MediaType: mediaType,
+			Bytes: int64(len(data)), Digest: digest,
+		}
+		return nil
+	})
+	if err != nil {
+		return protocol.UploadedAttachment{}, err
+	}
+	return out, nil
+}
+
+func (h *Hub) readImageArtifactObject(a store.Artifact) (string, []byte, error) {
+	if !allowedImageMediaType(a.MediaType) {
+		return "", nil, protocol.E(protocol.CodeInvalidArgument, "artifact media type is not an allowed image type")
+	}
+	if a.Bytes <= 0 || a.Bytes > MaxMissionImageBytes {
+		return "", nil, protocol.E(protocol.CodeArtifactUnavailable, "image artifact size is invalid")
+	}
+	if !isHexDigest(a.ObjectKey) || a.ObjectKey != a.Digest {
+		return "", nil, protocol.E(protocol.CodeArtifactUnavailable, "image artifact object is unavailable")
+	}
+	objectPath := filepath.Join(h.opts.ObjectsDir, a.ObjectKey)
+	info, statErr := os.Lstat(objectPath)
+	if statErr != nil || !info.Mode().IsRegular() || info.Size() != a.Bytes {
+		return "", nil, protocol.E(protocol.CodeArtifactUnavailable, "image artifact object is unavailable")
+	}
+	f, openErr := os.Open(objectPath)
+	if openErr != nil {
+		return "", nil, protocol.E(protocol.CodeArtifactUnavailable, "image artifact object is unavailable")
+	}
+	defer f.Close()
+	data, readErr := io.ReadAll(io.LimitReader(f, MaxMissionImageBytes+1))
+	if readErr != nil || len(data) == 0 || len(data) > MaxMissionImageBytes || int64(len(data)) != a.Bytes {
+		return "", nil, protocol.E(protocol.CodeArtifactUnavailable, "image artifact object is unavailable")
+	}
+	sum := sha256.Sum256(data)
+	if hex.EncodeToString(sum[:]) != a.Digest || !imageBytesMatchMediaType(a.MediaType, data) {
+		return "", nil, protocol.E(protocol.CodeArtifactUnavailable, "image artifact integrity check failed")
+	}
+	return a.MediaType, data, nil
+}
+
+func (h *Hub) imageArtifactMetadata(ctx context.Context, id string) (store.Artifact, *protocol.Error) {
+	if !artifactIDRE.MatchString(id) {
+		return store.Artifact{}, protocol.E(protocol.CodeInvalidArgument, "artifact id is invalid")
+	}
+	var a store.Artifact
+	err := h.st.Read(ctx, func(q *store.Queries) error {
+		var e error
+		a, e = q.GetArtifact(ctx, id)
+		return e
+	})
+	if errors.Is(err, store.ErrNotFound) {
+		return store.Artifact{}, protocol.E(protocol.CodeNotFound, "artifact not found")
+	}
+	if err != nil {
+		return store.Artifact{}, protocol.E(protocol.CodeUnavailable, "artifact metadata unavailable")
+	}
+	if !allowedImageMediaType(a.MediaType) {
+		return store.Artifact{}, protocol.E(protocol.CodeInvalidArgument, "artifact media type is not an allowed image type")
+	}
+	return a, nil
+}
+
+// ReadImageArtifact returns only immutable image artifacts from the allowed
+// MIME whitelist. Non-image objects are rejected before any bytes are read.
+func (h *Hub) ReadImageArtifact(ctx context.Context, artifactID string) (string, []byte, error) {
+	a, pe := h.imageArtifactMetadata(ctx, artifactID)
+	if pe != nil {
+		return "", nil, pe
+	}
+	return h.readImageArtifactObject(a)
+}
+
+// ResolveAttachmentArtifacts verifies every attachment belongs to missionID
+// and is a valid immutable image, returning its bytes for one execution only.
+func (h *Hub) ResolveAttachmentArtifacts(ctx context.Context, missionID string, ids []string) ([]protocol.ImageAttachment, error) {
+	if !protocol.IsSafeRef(missionID, 128) {
+		return nil, protocol.E(protocol.CodeInvalidArgument, "mission_id is invalid")
+	}
+	if len(ids) == 0 {
+		return []protocol.ImageAttachment{}, nil
+	}
+	if len(ids) > 4 {
+		return nil, protocol.E(protocol.CodeInvalidArgument, "a message may carry at most 4 images")
+	}
+	seen := make(map[string]struct{}, len(ids))
+	artifacts := make([]store.Artifact, 0, len(ids))
+	for _, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if !artifactIDRE.MatchString(id) {
+			return nil, protocol.E(protocol.CodeInvalidArgument, "attachment id is invalid")
+		}
+		if _, ok := seen[id]; ok {
+			return nil, protocol.E(protocol.CodeInvalidArgument, "attachment ids must be unique")
+		}
+		seen[id] = struct{}{}
+		var a store.Artifact
+		err := h.st.Read(ctx, func(q *store.Queries) error {
+			var e error
+			a, e = q.GetArtifact(ctx, id)
+			return e
+		})
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, protocol.E(protocol.CodeNotFound, "attachment not found")
+		}
+		if err != nil {
+			return nil, protocol.E(protocol.CodeUnavailable, "attachment metadata unavailable")
+		}
+		if a.MissionID != missionID {
+			return nil, protocol.E(protocol.CodeDenied, "attachment does not belong to this mission")
+		}
+		if !allowedImageMediaType(a.MediaType) {
+			return nil, protocol.E(protocol.CodeInvalidArgument, "attachment is not an allowed image")
+		}
+		artifacts = append(artifacts, a)
+	}
+	out := make([]protocol.ImageAttachment, 0, len(artifacts))
+	for _, a := range artifacts {
+		mediaType, data, err := h.readImageArtifactObject(a)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, protocol.ImageAttachment{
+			ID: a.ID, MediaType: mediaType, Digest: a.Digest, Bytes: a.Bytes, Data: data,
+		})
+	}
+	return out, nil
 }
 
 func (h *Hub) handleReportArtifact(ctx context.Context, claims tokenClaims, req *protocol.Request) (protocol.Receipt, error) {

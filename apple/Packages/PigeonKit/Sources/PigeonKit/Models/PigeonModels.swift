@@ -163,6 +163,114 @@ public struct WorkspaceBinding: Codable, Equatable, Sendable, Identifiable {
     }
 }
 
+/// One read-only model option reported by an engine catalog.
+public struct EngineModelOption: Codable, Equatable, Sendable, Identifiable {
+    public let id: String
+    public let displayName: String
+    public let defaultEffort: String?
+    public let efforts: [String]?
+
+    public init(
+        id: String, displayName: String,
+        defaultEffort: String? = nil, efforts: [String]? = nil
+    ) {
+        self.id = id
+        self.displayName = displayName
+        self.defaultEffort = defaultEffort
+        self.efforts = efforts
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case displayName = "display_name"
+        case defaultEffort = "default_effort"
+        case efforts
+    }
+}
+
+/// One engine's read-only model/reasoning capability entry.
+public struct EngineCatalogEntry: Codable, Equatable, Sendable, Identifiable {
+    public let provider: String
+    public let supportsModel: Bool
+    public let supportsEffort: Bool
+    public let supportsImages: Bool
+    public let defaultEfforts: [String]?
+    public let models: [EngineModelOption]
+    public let note: String?
+
+    public var id: String { provider }
+
+    public init(
+        provider: String,
+        supportsModel: Bool,
+        supportsEffort: Bool,
+        supportsImages: Bool,
+        defaultEfforts: [String]? = nil,
+        models: [EngineModelOption] = [],
+        note: String? = nil
+    ) {
+        self.provider = provider
+        self.supportsModel = supportsModel
+        self.supportsEffort = supportsEffort
+        self.supportsImages = supportsImages
+        self.defaultEfforts = defaultEfforts
+        self.models = models
+        self.note = note
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case provider
+        case supportsModel = "supports_model"
+        case supportsEffort = "supports_effort"
+        case supportsImages = "supports_images"
+        case defaultEfforts = "default_efforts"
+        case models
+        case note
+    }
+}
+
+/// Authenticated read response for `GET /v0/engines/catalog`.
+public struct EngineCatalog: Codable, Equatable, Sendable {
+    public let v: String
+    public let generatedAt: String
+    public let engines: [EngineCatalogEntry]
+
+    public init(v: String = "0.1", generatedAt: String = "", engines: [EngineCatalogEntry] = []) {
+        self.v = v
+        self.generatedAt = generatedAt
+        self.engines = engines
+    }
+
+    public static let empty = EngineCatalog()
+
+    enum CodingKeys: String, CodingKey {
+        case v
+        case generatedAt = "generated_at"
+        case engines
+    }
+}
+
+/// Metadata receipt for one authenticated mission image upload.
+public struct UploadedAttachment: Codable, Equatable, Sendable, Identifiable {
+    public let id: String
+    public let mediaType: String
+    public let bytes: Int64
+    public let digest: String
+
+    public init(id: String, mediaType: String, bytes: Int64, digest: String) {
+        self.id = id
+        self.mediaType = mediaType
+        self.bytes = bytes
+        self.digest = digest
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case mediaType = "media_type"
+        case bytes, digest
+    }
+}
+
 public enum WorkspacePermissionTier: String, Codable, CaseIterable, Sendable {
     case readonly
     case workspace
@@ -861,6 +969,9 @@ public struct DeviceCommand: Codable, Equatable, Sendable {
     public var enabled: Bool?
     public var permissionTier: String?
     public var nativeRef: String?
+    public var model: String?
+    public var reasoningEffort: String?
+    public var attachmentIDs: [String]?
     public var workspacePrimaryPath: String?
     public var workspaceExtraPaths: [String]?
     public var workspaceProviderHints: [String: String]?
@@ -877,6 +988,8 @@ public struct DeviceCommand: Codable, Equatable, Sendable {
         colorToken: String? = nil, providerKind: String? = nil,
         sortOrder: Int? = nil, enabled: Bool? = nil,
         permissionTier: String? = nil, nativeRef: String? = nil,
+        model: String? = nil, reasoningEffort: String? = nil,
+        attachmentIDs: [String]? = nil,
         workspacePrimaryPath: String? = nil,
         workspaceExtraPaths: [String]? = nil,
         workspaceProviderHints: [String: String]? = nil,
@@ -907,6 +1020,9 @@ public struct DeviceCommand: Codable, Equatable, Sendable {
         self.enabled = enabled
         self.permissionTier = permissionTier
         self.nativeRef = nativeRef
+        self.model = model
+        self.reasoningEffort = reasoningEffort
+        self.attachmentIDs = attachmentIDs
         self.workspacePrimaryPath = workspacePrimaryPath
         self.workspaceExtraPaths = workspaceExtraPaths
         self.workspaceProviderHints = workspaceProviderHints
@@ -936,6 +1052,9 @@ public struct DeviceCommand: Codable, Equatable, Sendable {
         case enabled
         case permissionTier = "permission_tier"
         case nativeRef = "native_ref"
+        case model
+        case reasoningEffort = "reasoning_effort"
+        case attachmentIDs = "attachment_ids"
         case workspacePrimaryPath = "workspace_primary_path"
         case workspaceExtraPaths = "workspace_extra_paths"
         case workspaceProviderHints = "workspace_provider_hints"

@@ -52,6 +52,9 @@ public protocol PigeonHTTPTransport: AnyObject {
     func workspaceSessions(workspaceKey: String) async throws -> WorkspaceSessionList
     func fetchSessionHistory(missionID: String, slot: String, limit: Int) async throws -> SessionHistoryList
     func fetchDiscoveredProjects() async throws -> DiscoveredProjectList
+    func fetchEngineCatalog(refresh: Bool) async throws -> EngineCatalog
+    func uploadMissionAttachment(missionID: String, mediaType: String, data: Data) async throws -> UploadedAttachment
+    func fetchRawArtifactData(artifactID: String) async throws -> Data
     func command(_ command: DeviceCommand) async throws -> CommandResponse
     func stop(reason: String, msgID: String) async throws -> StopResponse
     func pairComplete(code: String, name: String, platform: String) async throws -> PairCompleteResponse
@@ -106,6 +109,22 @@ public extension PigeonHTTPTransport {
     /// list instead of failing unrelated UI flows.
     func fetchDiscoveredProjects() async throws -> DiscoveredProjectList {
         DiscoveredProjectList()
+    }
+
+    /// Older test transports that do not model the catalog inherit an empty
+    /// read-only catalog instead of breaking unrelated UI flows.
+    func fetchEngineCatalog(refresh: Bool) async throws -> EngineCatalog {
+        EngineCatalog.empty
+    }
+
+    func uploadMissionAttachment(
+        missionID: String, mediaType: String, data: Data
+    ) async throws -> UploadedAttachment {
+        throw PigeonClientError.invalidConfiguration("image upload is not supported by this transport")
+    }
+
+    func fetchRawArtifactData(artifactID: String) async throws -> Data {
+        throw PigeonClientError.invalidConfiguration("raw artifact read is not supported by this transport")
     }
 
     /// Test transports that do not model APNs uploads inherit this default.
@@ -219,6 +238,33 @@ public final class PigeonHTTPClient: PigeonHTTPTransport {
         try await get("/v0/discovery/projects")
     }
 
+    public func fetchEngineCatalog(refresh: Bool = false) async throws -> EngineCatalog {
+        try await get(
+            "/v0/engines/catalog",
+            query: refresh ? [URLQueryItem(name: "refresh", value: "1")] : []
+        )
+    }
+
+    public func uploadMissionAttachment(
+        missionID: String, mediaType: String, data: Data
+    ) async throws -> UploadedAttachment {
+        let id = missionID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty else {
+            throw PigeonClientError.invalidConfiguration("群聊标识不能为空")
+        }
+        return try await send(
+            method: "POST", path: "/v0/missions/\(escape(id))/attachments",
+            bodyData: data, contentType: mediaType, authenticated: true
+        )
+    }
+
+    public func fetchRawArtifactData(artifactID: String) async throws -> Data {
+        try await perform(
+            method: "GET", path: "/v0/artifacts/\(escape(artifactID))/raw",
+            query: [], bodyData: nil, contentType: nil, authenticated: true
+        )
+    }
+
     public func command(_ command: DeviceCommand) async throws -> CommandResponse {
         let body = try JSONEncoder().encode(command)
         let response: CommandResponse = try await send(
@@ -314,8 +360,23 @@ public final class PigeonHTTPClient: PigeonHTTPTransport {
 
     private func send<T: Decodable>(
         method: String, path: String, query: [URLQueryItem] = [],
-        bodyData: Data?, authenticated: Bool
+        bodyData: Data?, contentType: String? = nil, authenticated: Bool
     ) async throws -> T {
+        let data = try await perform(
+            method: method, path: path, query: query, bodyData: bodyData,
+            contentType: contentType, authenticated: authenticated
+        )
+        do {
+            return try JSONDecoder().decode(T.self, from: data)
+        } catch {
+            throw PigeonClientError.decoding(String(describing: error))
+        }
+    }
+
+    private func perform(
+        method: String, path: String, query: [URLQueryItem] = [],
+        bodyData: Data?, contentType: String?, authenticated: Bool
+    ) async throws -> Data {
         guard let baseURL else {
             throw PigeonClientError.invalidConfiguration("服务端地址尚未设置")
         }
@@ -333,7 +394,9 @@ public final class PigeonHTTPClient: PigeonHTTPTransport {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         if let bodyData {
             request.httpBody = bodyData
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.setValue(
+                contentType ?? "application/json", forHTTPHeaderField: "Content-Type"
+            )
         }
         if authenticated {
             guard let token = bearerToken, !token.isEmpty else {
@@ -366,11 +429,7 @@ public final class PigeonHTTPClient: PigeonHTTPTransport {
                 status: http.statusCode, code: envelope?.error?.code, message: envelope?.error?.message
             )
         }
-        do {
-            return try JSONDecoder().decode(T.self, from: data)
-        } catch {
-            throw PigeonClientError.decoding(String(describing: error))
-        }
+        return data
     }
 }
 
