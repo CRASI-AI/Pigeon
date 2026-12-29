@@ -282,6 +282,7 @@ External execution binary overrides: --codex-bin, --agy-bin, --dsh-bin and
 		AgyProxyURL:       strings.TrimSpace(*agyProxy),
 		MiniMaxConfigPath: *mcodeConfigFile,
 	})
+	catalogProvider.Warm(ctx)
 	if !runnerManager.Attach() {
 		_ = st.Close()
 		_ = lock.Close()

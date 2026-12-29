@@ -19,7 +19,7 @@ import (
 
 const (
 	defaultCatalogTTL        = 5 * time.Minute
-	defaultCatalogCmdTimeout = 3 * time.Second
+	defaultCatalogCmdTimeout = 15 * time.Second
 	maxCatalogOutputBytes    = 2 << 20
 	maxCatalogConfigBytes    = 4 << 20
 )
@@ -68,6 +68,16 @@ func NewCatalogProvider(opts CatalogOptions) *CatalogProvider {
 	p := &CatalogProvider{options: opts, now: now}
 	p.runAgyModels = p.defaultAgyModels
 	return p
+}
+
+// Warm starts one bounded background scan so the first authenticated catalog
+// request normally hits a ready in-memory cache. It never delays Hub startup
+// or holds any control-plane lock.
+func (p *CatalogProvider) Warm(ctx context.Context) {
+	if p == nil {
+		return
+	}
+	go func() { _ = p.Catalog(ctx, false) }()
 }
 
 func (p *CatalogProvider) catalogOptions() CatalogOptions {
