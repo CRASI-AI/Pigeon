@@ -1525,6 +1525,50 @@ final class WorkspaceDispatchTests: XCTestCase {
         XCTAssertTrue(store.discoveredProjects.isEmpty)
         XCTAssertNil(store.discoveredProjectsError)
     }
+
+    func testNotificationNavigationTargetSurvivesSnapshotLoadUntilConsumed() async {
+        let http = FakeHTTPTransport()
+        http.snapshotHandler = {
+            try? await Task.sleep(nanoseconds: 200_000_000)
+            return Fixtures.snapshot()
+        }
+        http.messagesHandler = { _, _ in Fixtures.emptyMessageList() }
+        http.eventsHandler = { after, _ in Fixtures.emptyEvents(after: after) }
+        http.quotasHandler = { Fixtures.emptyQuotaList() }
+        let ws = FakeWSStreaming()
+        ws.queued = [FakeWSStreaming.stream(frames: [helloFrame()])]
+        let store = PigeonStore(
+            http: http, ws: ws,
+            tokenStore: InMemoryTokenStore(initial: "token-notification-route"),
+            profileStore: InMemoryProfileStore(baseURL: baseURL, device: device())
+        )
+
+        // A cold-start tap arrives before any snapshot or mission list exists.
+        store.openMissionFromNotification(missionID: "  mis_alpha\n")
+        XCTAssertEqual(store.pendingNavigationMissionID, "mis_alpha")
+
+        await store.restore()
+        XCTAssertNil(store.state.control)
+        XCTAssertEqual(store.pendingNavigationMissionID, "mis_alpha")
+
+        // Foreground catch-up while the snapshot is still loading must not
+        // consume the target or clear it.
+        await store.resumeFromForeground()
+        XCTAssertEqual(store.pendingNavigationMissionID, "mis_alpha")
+        XCTAssertNil(store.state.control)
+
+        let snapshotLoaded = await waitFor { store.state.control != nil }
+        XCTAssertTrue(snapshotLoaded)
+        XCTAssertEqual(store.pendingNavigationMissionID, "mis_alpha")
+        XCTAssertTrue(store.missions.contains { mission in mission.id == "mis_alpha" })
+
+        // The route is consumed only after the snapshot contains the target.
+        store.consumePendingNavigationMissionID()
+        XCTAssertNil(store.pendingNavigationMissionID)
+
+        store.openMissionFromNotification(missionID: "   ")
+        XCTAssertNil(store.pendingNavigationMissionID)
+    }
 }
 
 private final class DiscoveredHTTPTransport: PigeonHTTPTransport {

@@ -1,4 +1,88 @@
 import SwiftUI
+#if os(macOS)
+import AppKit
+#elseif os(iOS)
+import UIKit
+#endif
+
+/// Cross-platform one-shot plain-text clipboard helper. Message and code
+/// copying never parses or evaluates the copied content.
+@MainActor
+enum PigeonClipboard {
+    static func copy(_ text: String) {
+        #if os(macOS)
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+        #elseif os(iOS)
+        UIPasteboard.general.string = text
+        #endif
+    }
+}
+
+/// Compact copy button that briefly confirms the copy without shifting the
+/// surrounding action row. Both icon and title live in one explicit HStack.
+struct PigeonCopyButton: View {
+    let text: String
+    var title: String = "复制"
+    var copiedTitle: String = "已复制 ✓"
+    var tint: Color = .secondary
+
+    @State private var copied = false
+    @State private var resetTask: Task<Void, Never>?
+
+    init(
+        text: String,
+        title: String = "复制",
+        copiedTitle: String = "已复制 ✓",
+        tint: Color = .secondary
+    ) {
+        self.text = text
+        self.title = title
+        self.copiedTitle = copiedTitle
+        self.tint = tint
+    }
+
+    var body: some View {
+        Button {
+            PigeonClipboard.copy(text)
+            copied = true
+            resetTask?.cancel()
+            resetTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                guard !Task.isCancelled else { return }
+                copied = false
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                    .font(.caption2.weight(.semibold))
+                Text(copied ? copiedTitle : title)
+                    .font(.caption2.weight(.semibold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .foregroundStyle(copied ? Color.green : tint)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(
+                (copied ? Color.green : tint).opacity(copied ? 0.14 : 0.10),
+                in: Capsule()
+            )
+            .overlay(
+                Capsule().stroke(
+                    (copied ? Color.green : tint).opacity(0.20),
+                    lineWidth: 1
+                )
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
+        .accessibilityLabel(copied ? "已复制" : title)
+        .onDisappear { resetTask?.cancel() }
+    }
+}
 
 struct StatusPill: View {
     let text: String

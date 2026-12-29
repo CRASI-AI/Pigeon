@@ -211,6 +211,9 @@ private struct PhoneShellView: View {
     @ObservedObject var store: PigeonStore
     @State private var selectedTab = 0
     @State private var chatPath: [String] = []
+    @State private var pendingSnapshotResumeMissionID: String?
+    @State private var pendingCatchUpMissionID: String?
+    @State private var navigationTaskMissionID: String?
 
     var body: some View {
         TabView(selection: $selectedTab) {
@@ -247,24 +250,114 @@ private struct PhoneShellView: View {
         }
         .onChange(of: store.missions.map(\.id)) { _, ids in
             pruneDeletedChatPath(ids)
+            applyPendingMissionNavigation()
+        }
+        .onChange(of: store.connectionState) { _, _ in
+            applyPendingMissionNavigation()
+        }
+        .onChange(of: store.lastSyncedAt) { _, _ in
+            applyPendingMissionNavigation()
         }
     }
 
     private func pruneDeletedChatPath(_ ids: [String]) {
+        // A cold-start snapshot is still empty until bootstrap completes.
+        // Pruning the freshly routed path during that window would immediately
+        // drop the notification target.
+        guard store.state.control != nil else { return }
         let alive = Set(ids)
         guard chatPath.contains(where: { missionID in !alive.contains(missionID) }) else { return }
         chatPath.removeAll { missionID in !alive.contains(missionID) }
     }
 
-    /// Always switch to the chat tab, replace the navigation path with the
-    /// notification's mission, consume the pending target, and force a
-    /// foreground catch-up read.
+    /// Route a notification target without dropping it while the first
+    /// snapshot is still in flight. Only consume after the target is present
+    /// in the snapshot and has been installed as the chat navigation path.
     private func applyPendingMissionNavigation() {
-        guard let missionID = store.pendingNavigationMissionID else { return }
+        guard let missionID = store.pendingNavigationMissionID else {
+            pendingSnapshotResumeMissionID = nil
+            pendingCatchUpMissionID = nil
+            navigationTaskMissionID = nil
+            return
+        }
+        synchronizeNavigationTracking(with: missionID)
+
+        guard store.state.control != nil else {
+            if pendingSnapshotResumeMissionID != missionID {
+                pendingSnapshotResumeMissionID = missionID
+                Task { await store.resumeFromForeground() }
+            }
+            return
+        }
+
+        guard navigationTaskMissionID != missionID else { return }
+
+        guard store.missions.contains(where: { mission in mission.id == missionID }) else {
+            if pendingCatchUpMissionID == missionID {
+                // One foreground catch-up already ran and the target is still
+                // absent (for example a deleted mission). Consume safely so
+                // a stale notification id can never cause a navigation loop.
+                pendingCatchUpMissionID = nil
+                pendingSnapshotResumeMissionID = nil
+                store.consumePendingNavigationMissionID()
+                return
+            }
+            pendingCatchUpMissionID = missionID
+            navigationTaskMissionID = missionID
+            Task { @MainActor in
+                await store.resumeFromForeground()
+                // resumeFromForeground starts the catch-up loop. Give it a
+                // bounded window to publish the snapshot while preserving the
+                // pending target, then re-enter navigation.
+                for _ in 0..<30 {
+                    if Task.isCancelled { break }
+                    if store.pendingNavigationMissionID != missionID { break }
+                    if store.missions.contains(where: { mission in mission.id == missionID }) {
+                        break
+                    }
+                    try? await Task.sleep(nanoseconds: 100_000_000)
+                }
+                if navigationTaskMissionID == missionID { navigationTaskMissionID = nil }
+                applyPendingMissionNavigation()
+            }
+            return
+        }
+
+        pendingCatchUpMissionID = nil
+        pendingSnapshotResumeMissionID = nil
+        navigationTaskMissionID = missionID
         selectedTab = 0
-        chatPath = [missionID]
-        store.consumePendingNavigationMissionID()
-        Task { await store.resumeFromForeground() }
+        Task { @MainActor in
+            await Task.yield()
+            guard store.pendingNavigationMissionID == missionID else {
+                if navigationTaskMissionID == missionID { navigationTaskMissionID = nil }
+                return
+            }
+            selectedTab = 0
+            chatPath = [missionID]
+            await Task.yield()
+            guard selectedTab == 0,
+                  chatPath == [missionID],
+                  store.pendingNavigationMissionID == missionID else {
+                if navigationTaskMissionID == missionID { navigationTaskMissionID = nil }
+                return
+            }
+            store.consumePendingNavigationMissionID()
+            if navigationTaskMissionID == missionID { navigationTaskMissionID = nil }
+            await store.resumeFromForeground()
+        }
+    }
+
+    private func synchronizeNavigationTracking(with missionID: String) {
+        if pendingSnapshotResumeMissionID != missionID {
+            pendingSnapshotResumeMissionID = nil
+        }
+        if pendingCatchUpMissionID != missionID {
+            pendingCatchUpMissionID = nil
+        }
+        if let navigationTaskMissionID, navigationTaskMissionID != missionID {
+            self.navigationTaskMissionID = nil
+        }
     }
 }
 #endif

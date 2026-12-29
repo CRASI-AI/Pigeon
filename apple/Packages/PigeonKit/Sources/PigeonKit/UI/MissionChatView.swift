@@ -204,11 +204,19 @@ struct MissionChatView: View {
                     await store.loadWorkspaceSessions(for: mission.workspaceKey)
                 }
             } else {
-                ContentUnavailableView("群不存在", systemImage: "bubble.left.and.exclamationmark.bubble.left")
+                if store.state.control == nil {
+                    ProgressView("正在加载群聊…")
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ContentUnavailableView(
+                        "群不存在",
+                        systemImage: "bubble.left.and.exclamationmark.bubble.left"
+                    )
+                }
             }
         }
         .onChange(of: missionExists) { _, exists in
-            if !exists { dismissIfDeleted() }
+            if store.state.control != nil && !exists { dismissIfDeleted() }
         }
         .onChange(of: missionID) { _, _ in
             synchronizeComposerContext(reset: true)
@@ -226,7 +234,7 @@ struct MissionChatView: View {
             if target != nil { dismissKeyboard() }
         }
         .onAppear {
-            if !missionExists { dismissIfDeleted() }
+            if store.state.control != nil && !missionExists { dismissIfDeleted() }
             synchronizeComposerContext()
         }
     }
@@ -1204,6 +1212,14 @@ private struct MessageRow: View {
         )
     }
 
+    private var renderedBody: PigeonRenderedMessageBody {
+        MessagePresentation.renderedBody(for: message)
+    }
+
+    private var isExternalSync: Bool {
+        renderedBody.isExternalSync
+    }
+
     private var isWideCard: Bool {
         message.kind == PigeonMessageKind.gateCard
             || message.kind == PigeonMessageKind.reportArtifact
@@ -1254,6 +1270,9 @@ private struct MessageRow: View {
             if author.isHuman {
                 Text(author.name)
                     .font(.caption.weight(.semibold))
+                if isExternalSync {
+                    externalSyncBadge
+                }
                 Text(HumanPresentation.shortTimestamp(message.createdAt))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
@@ -1268,6 +1287,9 @@ private struct MessageRow: View {
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .background(messageBadgeColor.opacity(0.12), in: Capsule())
+                if isExternalSync {
+                    externalSyncBadge
+                }
                 Text(HumanPresentation.shortTimestamp(message.createdAt))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
@@ -1275,6 +1297,16 @@ private struct MessageRow: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: author.isHuman ? .trailing : .leading)
+    }
+
+    private var externalSyncBadge: some View {
+        Text("外部同步")
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(Color.blue)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Color.blue.opacity(0.12), in: Capsule())
+            .fixedSize(horizontal: true, vertical: false)
     }
 
     private var messageBadgeColor: Color {
@@ -1289,8 +1321,8 @@ private struct MessageRow: View {
         } else {
             VStack(alignment: .leading, spacing: 6) {
                 messageContent
-                if canQuickForward {
-                    quickForwardControl
+                if canQuickForward || canCopyMessage {
+                    messageActionRow
                 }
             }
             .padding(.horizontal, 12)
@@ -1324,41 +1356,61 @@ private struct MessageRow: View {
         quickForwardBody != nil && !quickForwardRoles.isEmpty
     }
 
+    private var copyText: String {
+        if message.kind == PigeonMessageKind.commandDispatch {
+            return plainText
+        }
+        return MessagePresentation.rawBodyText(for: message)
+    }
+
+    private var canCopyMessage: Bool {
+        !copyText.isEmpty
+    }
+
     private var isArchivedMission: Bool {
         store.missions.first(where: { mission in mission.id == message.missionID })?.state == "archived"
     }
 
-    private var quickForwardControl: some View {
-        HStack(spacing: 0) {
+    private var messageActionRow: some View {
+        HStack(spacing: 8) {
             Spacer(minLength: 0)
-            Menu {
-                ForEach(quickForwardRoles) { role in
-                    Button {
-                        if let body = quickForwardBody {
-                            onForward(role, body)
-                        }
-                    } label: {
-                        Label(
-                            "@\(HumanPresentation.roleDisplayName(slot: role.slot, roles: store.roles))",
-                            systemImage: "person.crop.circle"
-                        )
-                    }
-                }
-            } label: {
-                Label("转派给…", systemImage: "arrowshape.turn.up.right")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Color.secondary.opacity(0.10), in: Capsule())
-                    .overlay(Capsule().stroke(Color.secondary.opacity(0.18), lineWidth: 1))
+            if canCopyMessage {
+                PigeonCopyButton(text: copyText)
             }
-            .menuIndicator(.hidden)
-            .fixedSize(horizontal: true, vertical: false)
-            .disabled(!store.canWrite || isArchivedMission)
-            .help("把这条回复填入底部输入栏并选择转派角色，不会直接发送")
-            .accessibilityLabel("转派给其他角色")
+            if canQuickForward {
+                quickForwardControl
+            }
         }
+    }
+
+    private var quickForwardControl: some View {
+        Menu {
+            ForEach(quickForwardRoles) { role in
+                Button {
+                    if let body = quickForwardBody {
+                        onForward(role, body)
+                    }
+                } label: {
+                    Label(
+                        "@\(HumanPresentation.roleDisplayName(slot: role.slot, roles: store.roles))",
+                        systemImage: "person.crop.circle"
+                    )
+                }
+            }
+        } label: {
+            Label("转派给…", systemImage: "arrowshape.turn.up.right")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Color.secondary.opacity(0.10), in: Capsule())
+                .overlay(Capsule().stroke(Color.secondary.opacity(0.18), lineWidth: 1))
+        }
+        .menuIndicator(.hidden)
+        .fixedSize(horizontal: true, vertical: false)
+        .disabled(!store.canWrite || isArchivedMission)
+        .help("把这条回复填入底部输入栏并选择转派角色，不会直接发送")
+        .accessibilityLabel("转派给其他角色")
     }
 
     @ViewBuilder
@@ -1375,9 +1427,23 @@ private struct MessageRow: View {
         case PigeonMessageKind.reportArtifact:
             ArtifactCardView(store: store, message: message)
         default:
-            Text(plainText)
+            if message.kind == PigeonMessageKind.commandDispatch {
+                Text(plainText)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if author.isHuman {
+                Text(renderedBody.text)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                MarkdownMessageView(
+                    renderedBody.text,
+                    roleDisplayName: { slot in
+                        HumanPresentation.roleDisplayName(slot: slot, roles: store.roles)
+                    }
+                )
                 .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 

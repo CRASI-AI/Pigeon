@@ -17,7 +17,18 @@ public final class PigeonAPNsBridge: NSObject, UNUserNotificationCenterDelegate 
     public static let shared = PigeonAPNsBridge()
 
     public var onDeviceToken: ((String) -> Void)?
-    public var onNotificationTap: ((String) -> Void)?
+    /// A cold-start notification tap can arrive before SwiftUI has installed
+    /// the store callback. Keep the opaque mission id in memory and replay it
+    /// as soon as the callback is bound.
+    public var onNotificationTap: ((String) -> Void)? {
+        didSet {
+            guard let onNotificationTap, let pendingTapMissionID else { return }
+            self.pendingTapMissionID = nil
+            onNotificationTap(pendingTapMissionID)
+        }
+    }
+
+    private var pendingTapMissionID: String?
 
     private override init() { super.init() }
 
@@ -108,6 +119,10 @@ public final class PigeonAPNsBridge: NSObject, UNUserNotificationCenterDelegate 
         guard let raw = userInfo["mission_id"] as? String else { return }
         let missionID = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !missionID.isEmpty else { return }
-        onNotificationTap?(missionID)
+        if let onNotificationTap {
+            onNotificationTap(missionID)
+        } else {
+            pendingTapMissionID = missionID
+        }
     }
 }
