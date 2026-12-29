@@ -1,4 +1,7 @@
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 
 private struct MissionSessionTelemetryTarget: Identifiable, Equatable {
     let id: String
@@ -85,6 +88,7 @@ struct MissionChatView: View {
                 .toolbar {
                     ToolbarItemGroup(placement: .primaryAction) {
                         Button {
+                            dismissKeyboard()
                             showingBindSession = true
                         } label: {
                             Image(systemName: "link.badge.plus")
@@ -194,6 +198,15 @@ struct MissionChatView: View {
         .onChange(of: composerContextKey) { _, _ in
             synchronizeComposerContext()
         }
+        .onChange(of: showingBindSession) { _, presented in
+            if presented { dismissKeyboard() }
+        }
+        .onChange(of: showingWorkspaceBinding) { _, presented in
+            if presented { dismissKeyboard() }
+        }
+        .onChange(of: telemetryPopoverTarget) { _, target in
+            if target != nil { dismissKeyboard() }
+        }
         .onAppear {
             if !missionExists { dismissIfDeleted() }
             synchronizeComposerContext()
@@ -203,6 +216,17 @@ struct MissionChatView: View {
     private func dismissIfDeleted() {
         #if os(iOS)
         dismiss()
+        #endif
+    }
+
+    /// Lower the composer as first responder before any sheet or menu opens,
+    /// so the iOS keyboard cannot linger above the presented UI.
+    private func dismissKeyboard() {
+        composerFocused = false
+        #if os(iOS)
+        UIApplication.shared.sendAction(
+            #selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil
+        )
         #endif
     }
 
@@ -225,6 +249,7 @@ struct MissionChatView: View {
     private func missionManagementMenu(_ mission: MissionSnapshot) -> some View {
         Menu {
             Button {
+                dismissKeyboard()
                 showingBindSession = true
             } label: {
                 Label("关联或新建会话", systemImage: "link.badge.plus")
@@ -232,6 +257,7 @@ struct MissionChatView: View {
             .disabled(mission.state == "archived" || store.connectionState != .online)
 
             Button {
+                dismissKeyboard()
                 Task { await store.refreshMissionTelemetry(missionID: mission.id) }
             } label: {
                 Label("刷新会话健康度", systemImage: "arrow.clockwise")
@@ -240,6 +266,7 @@ struct MissionChatView: View {
             Divider()
 
             Button {
+                dismissKeyboard()
                 confirmingArchive = true
             } label: {
                 Label("归档群聊", systemImage: "archivebox")
@@ -247,6 +274,7 @@ struct MissionChatView: View {
             .disabled(mission.state == "archived" || !store.canWrite || store.isMutatingMission)
 
             Button(role: .destructive) {
+                dismissKeyboard()
                 confirmingDelete = true
             } label: {
                 Label("解散并删除群聊", systemImage: "trash")
@@ -271,6 +299,7 @@ struct MissionChatView: View {
                 HStack(spacing: 6) {
                     if sessions.isEmpty {
                         Button {
+                            dismissKeyboard()
                             showingBindSession = true
                         } label: {
                             Text("+ 关联会话")
@@ -350,6 +379,7 @@ struct MissionChatView: View {
         let roleName = HumanPresentation.roleDisplayName(slot: session.slot, roles: store.roles)
         let telemetry = store.missionTelemetry(missionID: missionID, slot: session.slot)
         Button {
+            dismissKeyboard()
             telemetryPopoverTarget = MissionSessionTelemetryTarget(id: session.id)
         } label: {
             HStack(spacing: 4) {
@@ -844,6 +874,7 @@ struct MissionChatView: View {
                 composerSessionPreference = .resumeBound
                 composerError = nil
                 engineHint = nil
+                dismissKeyboard()
                 showingBindSession = true
             } label: {
                 Label("切换 / 关联其他会话…", systemImage: "link.badge.plus")
@@ -879,6 +910,7 @@ struct MissionChatView: View {
                 .lineLimit(1)
             Spacer(minLength: 4)
             Button("去绑定") {
+                dismissKeyboard()
                 showingWorkspaceBinding = true
             }
             .buttonStyle(.bordered)

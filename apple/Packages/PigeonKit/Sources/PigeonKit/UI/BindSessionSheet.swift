@@ -306,8 +306,13 @@ struct BindSessionSheet: View {
                             Button {
                                 showingWorkspaceBinding = true
                             } label: {
-                                Label("修改工作区目录", systemImage: "folder.badge.gearshape")
-                                    .font(.caption.weight(.semibold))
+                                HStack(spacing: 4) {
+                                    Image(systemName: "folder.badge.gearshape")
+                                    Text("修改工作区目录")
+                                }
+                                .font(.caption.weight(.semibold))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
@@ -444,10 +449,14 @@ struct BindSessionSheet: View {
                     } label: {
                         HStack(spacing: 6) {
                             if pendingNewSession {
-                                ProgressView().controlSize(.small)
+                                ProgressView().controlSize(.small).tint(.white)
+                            } else {
+                                Image(systemName: "plus.bubble")
                             }
-                            Label("开启新会话", systemImage: "plus.bubble")
+                            Text("开启新会话")
                         }
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(.white)
                         .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
@@ -488,10 +497,13 @@ struct BindSessionSheet: View {
                     Button {
                         loadSessions()
                     } label: {
-                        Label("刷新", systemImage: "arrow.clockwise")
-                            .font(.caption.weight(.semibold))
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.clockwise")
+                            Text("刷新")
+                        }
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)

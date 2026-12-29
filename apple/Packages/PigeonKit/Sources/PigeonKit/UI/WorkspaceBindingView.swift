@@ -220,6 +220,13 @@ struct WorkspaceBindingView: View {
 }
 
 private struct WorkspaceEditorSheet: View {
+    private enum Field: Hashable {
+        case workspaceKey
+        case primaryPath
+        case extraPaths
+        case antigravityProject
+    }
+
     @ObservedObject var store: PigeonStore
     let existing: WorkspaceBinding?
     @Environment(\.dismiss) private var dismiss
@@ -230,6 +237,7 @@ private struct WorkspaceEditorSheet: View {
     @State private var antigravityProject: String
     @State private var defaultPermission: WorkspacePermissionTier
     @State private var submitting = false
+    @FocusState private var focusedField: Field?
 
     init(store: PigeonStore, existing: WorkspaceBinding?, initialWorkspaceKey: String?) {
         self.store = store
@@ -254,36 +262,74 @@ private struct WorkspaceEditorSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("项目标签") {
-                    TextField("标签", text: $workspaceKey, prompt: Text("例如 repo:my-project"))
+                Section {
+                    VStack(alignment: .leading, spacing: 6) {
+                        fieldCaption("项目标签")
+                        TextField("", text: $workspaceKey, prompt: Text("例如 repo:my-project"))
+                            .focused($focusedField, equals: .workspaceKey)
+                            .autocorrectionDisabled()
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            .keyboardType(.asciiCapable)
+                            .submitLabel(.next)
+                            .onSubmit { focusedField = .primaryPath }
+                            #endif
+                            .disabled(existing != nil)
+                        Text("群聊通过这个标签找到项目目录；已有绑定不能改名。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                Section {
+                    VStack(alignment: .leading, spacing: 6) {
+                        fieldCaption("主目录（必填）")
+                        TextField("", text: $primaryPath, prompt: Text("例如 /Projects/MyProject"))
+                            .font(.callout.monospaced())
+                            .focused($focusedField, equals: .primaryPath)
+                            .autocorrectionDisabled()
+                            #if os(iOS)
+                            .textInputAutocapitalization(.never)
+                            .keyboardType(.asciiCapable)
+                            .submitLabel(.next)
+                            .onSubmit { focusedField = .extraPaths }
+                            #endif
+                    }
+                    VStack(alignment: .leading, spacing: 6) {
+                        fieldCaption("附加目录（可选，留空即可）")
+                        TextField(
+                            "", text: $extraPathsText,
+                            prompt: Text("可选，多个目录用逗号或换行分隔"), axis: .vertical
+                        )
+                        .font(.callout.monospaced())
+                        .lineLimit(2...5)
+                        .focused($focusedField, equals: .extraPaths)
                         .autocorrectionDisabled()
                         #if os(iOS)
                         .textInputAutocapitalization(.never)
+                        .keyboardType(.asciiCapable)
                         #endif
-                        .disabled(existing != nil)
-                    Text("群聊通过这个标签找到项目目录；已有绑定不能改名。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    }
+                } header: {
+                    Text("目录")
+                } footer: {
+                    Text("需要同时访问多个目录时填写，每行一个或用逗号分隔；单目录项目留空即可")
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                Section("目录") {
-                    TextField("主目录", text: $primaryPath, prompt: Text("项目主目录的绝对路径"))
-                        .font(.callout.monospaced())
-                        .autocorrectionDisabled()
-                    TextField(
-                        "附加目录", text: $extraPathsText,
-                        prompt: Text("可选，多个目录用逗号或换行分隔"), axis: .vertical
-                    )
-                    .font(.callout.monospaced())
-                    .lineLimit(2...5)
-                    .autocorrectionDisabled()
-                }
                 Section("高级（可选，通常留空）") {
-                    TextField(
-                        "Antigravity 项目名", text: $antigravityProject,
-                        prompt: Text("仅在明确知道原生 Project ID 时填写")
-                    )
-                    .autocorrectionDisabled()
+                    VStack(alignment: .leading, spacing: 6) {
+                        fieldCaption("Antigravity 项目名")
+                        TextField(
+                            "", text: $antigravityProject,
+                            prompt: Text("仅在明确知道原生 Project ID 时填写")
+                        )
+                        .focused($focusedField, equals: .antigravityProject)
+                        .autocorrectionDisabled()
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        .keyboardType(.asciiCapable)
+                        #endif
+                    }
                     Text("通常只需填写主目录路径，系统会自动匹配四家会话；仅当明确知道原生 Project ID 时再填写。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -324,10 +370,26 @@ private struct WorkspaceEditorSheet: View {
                 }
             }
             .formStyle(.grouped)
+            #if os(iOS)
+            .scrollDismissesKeyboard(.interactively)
+            .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button {
+                        focusedField = nil
+                    } label: {
+                        Label("收起键盘", systemImage: "keyboard.chevron.compact.down")
+                    }
+                }
+            }
+            #endif
             .navigationTitle(existing == nil ? "新建工作区绑定" : "编辑工作区绑定")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
+                    Button("取消") {
+                        focusedField = nil
+                        dismiss()
+                    }
                 }
             }
             #if os(macOS)
@@ -336,8 +398,15 @@ private struct WorkspaceEditorSheet: View {
         }
     }
 
+    private func fieldCaption(_ text: String) -> some View {
+        Text(text)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.secondary)
+    }
+
     private func save() {
         guard canSubmit else { return }
+        focusedField = nil
         let parts = extraPathsText.components(separatedBy: CharacterSet(charactersIn: ",\n"))
             .map { part in part.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { part in !part.isEmpty }
@@ -358,7 +427,10 @@ private struct WorkspaceEditorSheet: View {
                 defaultPermission: defaultPermission
             )
             submitting = false
-            if ok { dismiss() }
+            if ok {
+                focusedField = nil
+                dismiss()
+            }
         }
     }
 }
