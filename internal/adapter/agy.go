@@ -33,6 +33,7 @@ const (
 	agyDesktopContextHeader       = "【已关联桌面会话的近期上下文摘要（只读衔接）】\n"
 	agyDesktopCurrentPromptHeader = "\n【当前新指令】\n"
 	agyDesktopMaxContextBytes     = 3000
+	agyDesktopMaxRoundBytes       = 700
 	agyDesktopMaxRounds           = 4
 	agyProgressMinInterval        = 1500 * time.Millisecond
 )
@@ -259,25 +260,25 @@ func (r *AgyRunner) Run(ctx context.Context, spec DispatchSpec, sink EventSink) 
 		sink.OnFailed("CANCELLED", "执行已取消")
 		return outcome, ctx.Err()
 	}
-	if permissionDenied {
-		detail := strings.TrimSpace(permissionMessage)
-		if detail == "" {
-			detail = strings.TrimSpace(stepErrorMessage)
-		}
-		if detail == "" {
-			detail = strings.TrimSpace(failureMessage)
-		}
-		if detail == "" {
-			detail = "Antigravity 权限检查未通过，已拒绝执行"
-		}
-		sink.OnFailed("PERMISSION_DENIED", detail)
-		return outcome, errors.New(detail)
-	}
-	if stepErrorMessage != "" {
-		sink.OnFailed("RUN_FAILED", stepErrorMessage)
-		return outcome, errors.New(stepErrorMessage)
-	}
 	if summary == "" {
+		if permissionDenied {
+			detail := strings.TrimSpace(permissionMessage)
+			if detail == "" {
+				detail = strings.TrimSpace(stepErrorMessage)
+			}
+			if detail == "" {
+				detail = strings.TrimSpace(failureMessage)
+			}
+			if detail == "" {
+				detail = "Antigravity 权限检查未通过，已拒绝执行"
+			}
+			sink.OnFailed("PERMISSION_DENIED", detail)
+			return outcome, errors.New(detail)
+		}
+		if stepErrorMessage != "" {
+			sink.OnFailed("RUN_FAILED", stepErrorMessage)
+			return outcome, errors.New(stepErrorMessage)
+		}
 		if failureMessage != "" {
 			sink.OnFailed("RUN_FAILED", failureMessage)
 			return outcome, errors.New(failureMessage)
@@ -442,7 +443,7 @@ func (r *AgyRunner) desktopContextSummary(rawID string) string {
 	blocks := make([]string, 0, len(rounds))
 	used := 0
 	for i := len(rounds) - 1; i >= 0 && len(blocks) < agyDesktopMaxRounds; i-- {
-		block := "用户：" + rounds[i].user + "\n助手：" + rounds[i].assistant
+		block := formatAgyDesktopRound(rounds[i])
 		separator := 0
 		if len(blocks) > 0 {
 			separator = 2
@@ -465,6 +466,21 @@ func (r *AgyRunner) desktopContextSummary(rawID string) string {
 	return strings.Join(blocks, "\n\n")
 }
 
+func formatAgyDesktopRound(round agyDesktopRound) string {
+	const userLabel = "用户："
+	const assistantLabel = "\n助手："
+	budget := agyDesktopMaxRoundBytes - len(userLabel) - len(assistantLabel)
+	if budget < 2 {
+		return ""
+	}
+	user := truncateUTF8Bytes(strings.TrimSpace(round.user), budget/3)
+	assistant := truncateUTF8Bytes(
+		strings.TrimSpace(round.assistant), budget-len(user),
+	)
+	block := userLabel + user + assistantLabel + assistant
+	return truncateUTF8Bytes(block, agyDesktopMaxRoundBytes)
+}
+
 func cleanAgyDesktopText(raw string) string {
 	value := stripAgyDesktopBlock(raw, "ADDITIONAL_METADATA")
 	value = stripAgyDesktopBlock(value, "USER_SETTINGS_CHANGE")
@@ -473,7 +489,25 @@ func cleanAgyDesktopText(raw string) string {
 		"<ADDITIONAL_METADATA>", "", "</ADDITIONAL_METADATA>", "",
 		"<USER_SETTINGS_CHANGE>", "", "</USER_SETTINGS_CHANGE>", "",
 	)
-	return strings.TrimSpace(replacer.Replace(value))
+	value = stripAgyTruncatedMarkers(replacer.Replace(value))
+	return strings.TrimSpace(value)
+}
+
+func stripAgyTruncatedMarkers(value string) string {
+	for {
+		start := strings.Index(value, "<truncated")
+		if start < 0 {
+			break
+		}
+		rest := value[start:]
+		end := strings.Index(rest, ">")
+		if end < 0 {
+			value = value[:start]
+			break
+		}
+		value = value[:start] + rest[end+1:]
+	}
+	return strings.ReplaceAll(value, "</truncated>", "")
 }
 
 func stripAgyDesktopBlock(value, tag string) string {
@@ -533,19 +567,41 @@ func agyStepUpdateProblem(object map[string]json.RawMessage, eventType string) *
 	default:
 		return nil
 	}
-	detail := ""
+	details := make([]string, 0, 8)
+	appendDetail := func(raw json.RawMessage) {
+		if text := agyStepDetailText(raw); text != "" {
+			details = append(details, text)
+		}
+	}
 	for _, key := range []string{
 		"error_message", "errorMessage", "message", "error", "reason",
 		"detail", "details", "description",
 	} {
 		if raw, ok := update[key]; ok {
-			if text := agyStepDetailText(raw); text != "" {
-				detail = text
-				break
-			}
+			appendDetail(raw)
 		}
 	}
-	permission := agyIsPermissionDenied(detail)
+	if toolInfo := objectMap(update, "tool_info"); toolInfo != nil {
+		for _, key := range []string{"output", "error", "message"} {
+			if raw, ok := toolInfo[key]; ok {
+				appendDetail(raw)
+			}
+		}
+	} else if raw, ok := update["tool_info"]; ok {
+		appendDetail(raw)
+	}
+	detail := ""
+	permission := false
+	for _, candidate := range details {
+		if agyIsPermissionDenied(candidate) {
+			detail = candidate
+			permission = true
+			break
+		}
+	}
+	if detail == "" && len(details) > 0 {
+		detail = details[0]
+	}
 	if detail == "" {
 		if permission {
 			detail = "Antigravity 权限检查未通过，已拒绝执行"

@@ -578,6 +578,14 @@ printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"conv-ste
 			wantDetail: "user denied permission",
 		},
 		{
+			name: "tool_info output permission check failed",
+			scriptBody: `printf '%s\n' '{"event":"init","conversation_id":"conv-tool-info"}'
+printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"conv-tool-info","step_index":1,"state":"ERROR","step_type":"tool","tool_info":{"output":"permission check failed: sandbox blocked the command"}}}'
+`,
+			wantCode:   "PERMISSION_DENIED",
+			wantDetail: "permission check failed",
+		},
+		{
 			name: "permission detail survives a later generic step error",
 			scriptBody: `printf '%s\n' '{"event":"init","conversation_id":"conv-step-permission-first"}'
 printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"conv-step-permission-first","step_index":1,"state":"ERROR","step_type":"tool","error":{"message":"permission check failed"}}}'
@@ -639,6 +647,42 @@ printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"conv-emp
 				t.Fatalf("failure = %q, want code %s detail %q", failure, tc.wantCode, tc.wantDetail)
 			}
 		})
+	}
+}
+
+func TestAgyRecoverableStepErrorsStillDeliverCompleteReply(t *testing.T) {
+	base := t.TempDir()
+	workspace := filepath.Join(base, "workspace")
+	if err := os.MkdirAll(workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	script := writeExecutable(t, base, "fake-agy-self-heal", `#!/bin/sh
+printf '%s\n' '{"event":"init","conversation_id":"conv-self-heal"}'
+printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"conv-self-heal","step_index":1,"state":"ERROR","step_type":"tool","error":{"message":"permission check failed"}}}'
+printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"conv-self-heal","step_index":2,"state":"CANCELED","step_type":"tool","tool_info":{"output":"user denied permission"}}}'
+printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-self-heal","status":"SUCCESS","response":"自愈后的完整回复"}}'
+`)
+	runner := NewAgyRunner(script)
+	runner.CLIStoreDir = filepath.Join(base, "agy-cli")
+	runner.DesktopBrainDir = filepath.Join(base, "no-desktop-brain")
+	sink := &recordingSink{}
+	outcome, err := runner.Run(context.Background(), DispatchSpec{
+		PrimaryPath: workspace, Permission: PermissionReadOnly, Prompt: "检查",
+	}, sink)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if outcome.Summary != "自愈后的完整回复" {
+		t.Fatalf("outcome summary = %q", outcome.Summary)
+	}
+	_, _, done, failures := sink.counts()
+	if done != 1 || failures != 0 {
+		t.Fatalf("sink counts done=%d failures=%d, want done=1 failures=0", done, failures)
+	}
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	if len(sink.done) != 1 || sink.done[0] != "自愈后的完整回复" {
+		t.Fatalf("OnDone = %v, want complete self-healed reply", sink.done)
 	}
 }
 
@@ -795,6 +839,69 @@ printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-new-context",
 	summary := promptArg[start+len(agyDesktopContextHeader) : end]
 	if len([]byte(summary)) > agyDesktopMaxContextBytes || len([]byte(summary)) == 0 {
 		t.Fatalf("desktop context summary bytes = %d, want 1..%d", len([]byte(summary)), agyDesktopMaxContextBytes)
+	}
+
+	// Four long rounds each keep their own share instead of letting the most
+	// recent round consume the entire 3000-byte context budget.
+	fourRef := "desktop-context-four-long"
+	fourTranscript := filepath.Join(brainRoot, fourRef, ".system_generated", "logs", "transcript.jsonl")
+	if err := os.MkdirAll(filepath.Dir(fourTranscript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	fourLines := make([]string, 0, 8)
+	for i := 1; i <= 4; i++ {
+		user := "第" + strconv.Itoa(i) + "轮用户提问" + strings.Repeat("问", 1500)
+		assistant := "第" + strconv.Itoa(i) + "轮助手回复" + strings.Repeat("答", 1500)
+		if i == 2 {
+			assistant += "<truncated 999 bytes>"
+		}
+		fourLines = append(fourLines,
+			`{"type":"USER_INPUT","content":`+strconv.Quote(user)+`}`,
+			`{"type":"PLANNER_RESPONSE","status":"DONE","content":`+strconv.Quote(assistant)+`}`,
+		)
+	}
+	if err := os.WriteFile(fourTranscript, []byte(strings.Join(fourLines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fourArgs, err := runner.Arguments(DispatchSpec{
+		PrimaryPath: workspace, Permission: PermissionReadOnly, Prompt: "当前新指令",
+		NativeSessionID: fourRef,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fourPrompt := fourArgs[len(fourArgs)-1]
+	start = strings.Index(fourPrompt, agyDesktopContextHeader)
+	end = strings.Index(fourPrompt, agyDesktopCurrentPromptHeader)
+	if start < 0 || end < 0 || end <= start {
+		t.Fatalf("four-round context markers missing: %q", fourPrompt)
+	}
+	fourSummary := fourPrompt[start+len(agyDesktopContextHeader) : end]
+	if len([]byte(fourSummary)) > agyDesktopMaxContextBytes {
+		t.Fatalf("four-round context bytes = %d, want <=%d", len([]byte(fourSummary)), agyDesktopMaxContextBytes)
+	}
+	fourBlocks := strings.Split(fourSummary, "\n\n")
+	if len(fourBlocks) != 4 {
+		t.Fatalf("four-round context blocks = %d, want 4: %q", len(fourBlocks), fourSummary)
+	}
+	for index, block := range fourBlocks {
+		round := index + 1
+		if len([]byte(block)) > agyDesktopMaxRoundBytes {
+			t.Fatalf("round %d block bytes = %d, want <=%d", round, len([]byte(block)), agyDesktopMaxRoundBytes)
+		}
+		for _, marker := range []string{
+			"第" + strconv.Itoa(round) + "轮用户提问",
+			"第" + strconv.Itoa(round) + "轮助手回复",
+		} {
+			if !strings.Contains(block, marker) {
+				t.Fatalf("round %d missing %q: %q", round, marker, block)
+			}
+		}
+	}
+	for _, absent := range []string{"<truncated", "</truncated>"} {
+		if strings.Contains(fourSummary, absent) {
+			t.Fatalf("four-round context leaked %q: %q", absent, fourSummary)
+		}
 	}
 
 	// Missing transcript degrades gracefully to the original prompt.
