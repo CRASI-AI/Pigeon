@@ -976,27 +976,23 @@ struct MissionChatView: View {
         let options = modelOptions(for: role)
         let selectedID = selectedModelID(for: role.slot, role: role)
         let selectedName = options.first(where: { option in option.id == selectedID })?.displayName ?? "默认模型"
-        return Menu {
-            Button {
+        var choices: [PigeonMenuChoice] = [
+            PigeonMenuChoice(title: "默认模型", isSelected: selectedID == nil) {
                 chooseModel(nil, for: role.slot)
-            } label: {
-                HStack(spacing: 6) {
-                    Text("默认模型")
-                    if selectedID == nil { Image(systemName: "checkmark") }
-                }
             }
-            Divider()
-            ForEach(options) { option in
-                Button {
+        ]
+        for (index, option) in options.enumerated() {
+            choices.append(
+                PigeonMenuChoice(
+                    title: option.displayName,
+                    isSelected: selectedID == option.id,
+                    showsSeparatorBefore: index == 0
+                ) {
                     chooseModel(option.id, for: role.slot)
-                } label: {
-                    HStack(spacing: 6) {
-                        Text(option.displayName)
-                        if selectedID == option.id { Image(systemName: "checkmark") }
-                    }
                 }
-            }
-        } label: {
+            )
+        }
+        return PigeonCapsuleMenu(choices: choices, menuAccessibilityLabel: "模型选择") {
             HStack(spacing: 4) {
                 Image(systemName: "cpu")
                 Text("模型 · \(selectedName)")
@@ -1015,9 +1011,6 @@ struct MissionChatView: View {
             )
             .fixedSize(horizontal: true, vertical: false)
         }
-        .menuIndicator(.hidden)
-        .fixedSize(horizontal: true, vertical: false)
-        .accessibilityLabel("模型选择")
     }
 
     private func effortMenu(for role: RoleProfile) -> some View {
@@ -1027,27 +1020,23 @@ struct MissionChatView: View {
         let selectedLabel = selected.map { effort in
             HumanPresentation.reasoningEffortDisplayName(effort)
         } ?? "默认推理"
-        return Menu {
-            Button {
+        var choices: [PigeonMenuChoice] = [
+            PigeonMenuChoice(title: "默认推理", isSelected: selected == nil) {
                 chooseEffort(nil, for: role.slot)
-            } label: {
-                HStack(spacing: 6) {
-                    Text("默认推理")
-                    if selected == nil { Image(systemName: "checkmark") }
-                }
             }
-            Divider()
-            ForEach(options, id: \.self) { option in
-                Button {
+        ]
+        for (index, option) in options.enumerated() {
+            choices.append(
+                PigeonMenuChoice(
+                    title: HumanPresentation.reasoningEffortDisplayName(option),
+                    isSelected: selected == option,
+                    showsSeparatorBefore: index == 0
+                ) {
                     chooseEffort(option, for: role.slot)
-                } label: {
-                    HStack(spacing: 6) {
-                        Text(HumanPresentation.reasoningEffortDisplayName(option))
-                        if selected == option { Image(systemName: "checkmark") }
-                    }
                 }
-            }
-        } label: {
+            )
+        }
+        return PigeonCapsuleMenu(choices: choices, menuAccessibilityLabel: "推理强度选择") {
             HStack(spacing: 4) {
                 Image(systemName: "slider.horizontal.3")
                 Text("推理 · \(selectedLabel)")
@@ -1066,9 +1055,6 @@ struct MissionChatView: View {
             )
             .fixedSize(horizontal: true, vertical: false)
         }
-        .menuIndicator(.hidden)
-        .fixedSize(horizontal: true, vertical: false)
-        .accessibilityLabel("推理强度选择")
     }
 
     private var imageInputLabel: some View {
@@ -1096,30 +1082,27 @@ struct MissionChatView: View {
     }
 
     private var imageInputControl: some View {
-        Menu {
-            Button {
+        #if os(iOS)
+        let pickerTitle = "从照片选择"
+        #else
+        let pickerTitle = "选择图片文件"
+        #endif
+        var choices: [PigeonMenuChoice] = [
+            PigeonMenuChoice(title: pickerTitle, systemImage: "photo.on.rectangle") {
                 beginImageSelection()
-            } label: {
-                #if os(iOS)
-                Label("从照片选择", systemImage: "photo.on.rectangle")
-                #else
-                Label("选择图片文件", systemImage: "photo.on.rectangle")
-                #endif
             }
-            if canPasteImage {
-                Button {
+        ]
+        if canPasteImage {
+            choices.append(
+                PigeonMenuChoice(title: "粘贴图片", systemImage: "doc.on.clipboard") {
                     pasteImageFromClipboard()
-                } label: {
-                    Label("粘贴图片", systemImage: "doc.on.clipboard")
                 }
-            }
-        } label: {
+            )
+        }
+        return PigeonCapsuleMenu(choices: choices, menuAccessibilityLabel: "添加图片") {
             imageInputLabel
         }
-        .menuIndicator(.hidden)
-        .fixedSize(horizontal: true, vertical: false)
         .disabled(!canAddImages)
-        .accessibilityLabel("添加图片")
     }
 
     private var pendingImageStrip: some View {
@@ -1355,20 +1338,20 @@ struct MissionChatView: View {
     private var permissionCapsule: some View {
         let title = shortPermissionLabel(selectedPermission)
         let elevated = selectedPermission == .elevatedOnce
-        return Menu {
-            ForEach(WorkspacePermissionTier.allCases, id: \.self) { tier in
-                Button {
-                    selectedPermission = tier
-                    composerError = nil
-                } label: {
-                    if selectedPermission == tier {
-                        Label(tier.displayName, systemImage: "checkmark")
-                    } else {
-                        Text(tier.displayName)
-                    }
-                }
+        let choices = WorkspacePermissionTier.allCases.map { tier in
+            PigeonMenuChoice(
+                title: tier.displayName,
+                isSelected: selectedPermission == tier
+            ) {
+                selectedPermission = tier
+                composerError = nil
             }
-        } label: {
+        }
+        return PigeonCapsuleMenu(
+            choices: choices,
+            menuAccessibilityLabel: "权限档位 \(selectedPermission.displayName)",
+            helpText: selectedPermission.explanation
+        ) {
             HStack(spacing: 3) {
                 Text(title)
                 Image(systemName: "chevron.down")
@@ -1389,11 +1372,7 @@ struct MissionChatView: View {
                 )
             )
         }
-        .menuIndicator(.hidden)
-        .fixedSize(horizontal: true, vertical: false)
         .disabled(isArchived || !store.canWrite)
-        .help(selectedPermission.explanation)
-        .accessibilityLabel("权限档位 \(selectedPermission.displayName)")
     }
 
     private var sessionModeCapsule: some View {
@@ -1408,51 +1387,64 @@ struct MissionChatView: View {
             title = "新开会话"
         }
         let tint: Color = resuming ? .blue : .secondary
-        return Menu {
-            if desktopOnly {
-                Button {} label: {
-                    Label("当前为桌面端只读会话", systemImage: "desktopcomputer")
-                }
-                .disabled(true)
-                Button {} label: {
-                    Label("发送时自动开启可续接的 CLI 会话", systemImage: "sparkles")
-                }
-                .disabled(true)
-            } else {
-                Button {
+        var choices: [PigeonMenuChoice] = []
+        if desktopOnly {
+            choices.append(
+                PigeonMenuChoice(
+                    title: "当前为桌面端只读会话",
+                    systemImage: "desktopcomputer",
+                    isEnabled: false
+                ) {}
+            )
+            choices.append(
+                PigeonMenuChoice(
+                    title: "发送时自动开启可续接的 CLI 会话",
+                    systemImage: "sparkles",
+                    isEnabled: false
+                ) {}
+            )
+        } else {
+            choices.append(
+                PigeonMenuChoice(
+                    title: "续接当前已关联会话",
+                    isSelected: resuming,
+                    isEnabled: boundNativeRef != nil
+                ) {
                     guard boundNativeRef != nil else { return }
                     composerSessionPreference = .resumeBound
                     composerError = nil
-                } label: {
-                    if resuming {
-                        Label("续接当前已关联会话", systemImage: "checkmark")
-                    } else {
-                        Text("续接当前已关联会话")
-                    }
                 }
-                .disabled(boundNativeRef == nil)
-                Button {
+            )
+            choices.append(
+                PigeonMenuChoice(
+                    title: "本次新开干净会话",
+                    isSelected: composerSessionPreference == .newSession
+                ) {
                     composerSessionPreference = .newSession
                     composerError = nil
-                } label: {
-                    if composerSessionPreference == .newSession {
-                        Label("本次新开干净会话", systemImage: "checkmark")
-                    } else {
-                        Text("本次新开干净会话")
-                    }
                 }
-            }
-            Divider()
-            Button {
+            )
+        }
+        choices.append(
+            PigeonMenuChoice(
+                title: "切换 / 关联其他会话…",
+                systemImage: "link.badge.plus",
+                showsSeparatorBefore: true
+            ) {
                 composerSessionPreference = .resumeBound
                 composerError = nil
                 engineHint = nil
                 dismissKeyboard()
                 showingBindSession = true
-            } label: {
-                Label("切换 / 关联其他会话…", systemImage: "link.badge.plus")
             }
-        } label: {
+        )
+        return PigeonCapsuleMenu(
+            choices: choices,
+            menuAccessibilityLabel: "会话模式 \(title)",
+            helpText: desktopOnly
+                ? "当前绑定的是桌面端只读会话；发送时会自动开启可续接的 CLI 会话"
+                : (resuming ? "本次派发会续接当前角色已关联的原生会话" : "本次派发会新开一个干净会话")
+        ) {
             HStack(spacing: 3) {
                 Text(title)
                 Image(systemName: "chevron.down")
@@ -1465,13 +1457,7 @@ struct MissionChatView: View {
             .background(tint.opacity(0.10), in: Capsule())
             .overlay(Capsule().stroke(tint.opacity(0.25), lineWidth: 1))
         }
-        .menuIndicator(.hidden)
-        .fixedSize(horizontal: true, vertical: false)
         .disabled(isArchived || !store.canWrite)
-        .help(desktopOnly
-            ? "当前绑定的是桌面端只读会话；发送时会自动开启可续接的 CLI 会话"
-            : (resuming ? "本次派发会续接当前角色已关联的原生会话" : "本次派发会新开一个干净会话"))
-        .accessibilityLabel("会话模式 \(title)")
     }
 
     private var unboundWorkspaceHint: some View {
@@ -2183,20 +2169,21 @@ private struct MessageRow: View {
     }
 
     private var quickForwardControl: some View {
-        Menu {
-            ForEach(quickForwardRoles) { role in
-                Button {
-                    if let body = quickForwardBody {
-                        onForward(role, body)
-                    }
-                } label: {
-                    Label(
-                        "@\(HumanPresentation.roleDisplayName(slot: role.slot, roles: store.roles))",
-                        systemImage: "person.crop.circle"
-                    )
+        let choices = quickForwardRoles.map { role in
+            PigeonMenuChoice(
+                title: "@\(HumanPresentation.roleDisplayName(slot: role.slot, roles: store.roles))",
+                systemImage: "person.crop.circle"
+            ) {
+                if let body = quickForwardBody {
+                    onForward(role, body)
                 }
             }
-        } label: {
+        }
+        return PigeonCapsuleMenu(
+            choices: choices,
+            menuAccessibilityLabel: "转派给其他角色",
+            helpText: "把这条回复填入底部输入栏并选择转派角色，不会直接发送"
+        ) {
             Label("转派给…", systemImage: "arrowshape.turn.up.right")
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(.secondary)
@@ -2205,11 +2192,7 @@ private struct MessageRow: View {
                 .background(Color.secondary.opacity(0.10), in: Capsule())
                 .overlay(Capsule().stroke(Color.secondary.opacity(0.18), lineWidth: 1))
         }
-        .menuIndicator(.hidden)
-        .fixedSize(horizontal: true, vertical: false)
         .disabled(!store.canWrite || isArchivedMission)
-        .help("把这条回复填入底部输入栏并选择转派角色，不会直接发送")
-        .accessibilityLabel("转派给其他角色")
     }
 
     @ViewBuilder

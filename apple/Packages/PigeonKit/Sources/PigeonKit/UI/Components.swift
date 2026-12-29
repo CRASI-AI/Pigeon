@@ -186,6 +186,128 @@ struct PigeonImagePreviewSheet: View {
     }
 }
 
+struct PigeonMenuChoice: Identifiable {
+    let id = UUID()
+    let title: String
+    let systemImage: String?
+    let isSelected: Bool
+    let isEnabled: Bool
+    let showsSeparatorBefore: Bool
+    let action: () -> Void
+
+    init(
+        title: String,
+        systemImage: String? = nil,
+        isSelected: Bool = false,
+        isEnabled: Bool = true,
+        showsSeparatorBefore: Bool = false,
+        action: @escaping () -> Void
+    ) {
+        self.title = title
+        self.systemImage = systemImage
+        self.isSelected = isSelected
+        self.isEnabled = isEnabled
+        self.showsSeparatorBefore = showsSeparatorBefore
+        self.action = action
+    }
+}
+
+/// A plain capsule button that opens its own popover menu. Unlike SwiftUI's
+/// macOS `Menu`, it never paints a second rounded system control behind the
+/// custom capsule label.
+struct PigeonCapsuleMenu<Label: View>: View {
+    let choices: [PigeonMenuChoice]
+    let label: Label
+    let menuAccessibilityLabel: String
+    let helpText: String?
+    @State private var isPresented = false
+
+    init(
+        choices: [PigeonMenuChoice],
+        menuAccessibilityLabel: String,
+        helpText: String? = nil,
+        @ViewBuilder label: () -> Label
+    ) {
+        self.choices = choices
+        self.menuAccessibilityLabel = menuAccessibilityLabel
+        self.helpText = helpText
+        self.label = label()
+    }
+
+    var body: some View {
+        Button {
+            isPresented = true
+        } label: {
+            label
+        }
+        .buttonStyle(.plain)
+        .fixedSize(horizontal: true, vertical: false)
+        .help(helpText ?? "")
+        .accessibilityLabel(menuAccessibilityLabel)
+        .popover(
+            isPresented: $isPresented,
+            attachmentAnchor: .rect(.bounds),
+            arrowEdge: .bottom
+        ) {
+            Group {
+                if choices.count > 8 {
+                    ScrollView {
+                        choiceList
+                    }
+                    .frame(width: 240, height: 320)
+                } else {
+                    choiceList
+                        .frame(minWidth: 200, alignment: .leading)
+                }
+            }
+            .presentationCompactAdaptation(.popover)
+        }
+    }
+
+    private var choiceList: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(choices) { choice in
+                if choice.showsSeparatorBefore {
+                    Divider().padding(.vertical, 3)
+                }
+                Button {
+                    guard choice.isEnabled else { return }
+                    isPresented = false
+                    choice.action()
+                } label: {
+                    HStack(spacing: 8) {
+                        Group {
+                            if choice.isSelected {
+                                Image(systemName: "checkmark")
+                                    .font(.caption.weight(.bold))
+                                    .foregroundStyle(Color.accentColor)
+                            } else if let systemImage = choice.systemImage {
+                                Image(systemName: systemImage)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                Color.clear
+                            }
+                        }
+                        .frame(width: 16, height: 16)
+                        Text(choice.title)
+                            .font(.callout)
+                            .foregroundStyle(choice.isEnabled ? Color.primary : Color.secondary)
+                            .lineLimit(1)
+                        Spacer(minLength: 12)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!choice.isEnabled)
+            }
+        }
+        .padding(8)
+    }
+}
+
 /// Cross-platform one-shot plain-text clipboard helper. Message and code
 /// copying never parses or evaluates the copied content.
 @MainActor
