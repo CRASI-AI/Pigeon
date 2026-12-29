@@ -38,7 +38,7 @@ private func shortNativeSessionID(_ raw: String?) -> String {
 private func compactPermissionName(_ tier: WorkspacePermissionTier) -> String {
     switch tier {
     case .readonly: return "只读"
-    case .workspace: return "工作区读写"
+    case .workspace: return "读写"
     case .elevatedOnce: return "单次提权"
     }
 }
@@ -398,21 +398,32 @@ struct BindSessionSheet: View {
     private var newSessionSection: some View {
         Section {
             if let selectedRole {
-                HStack(alignment: .center, spacing: 8) {
-                    RoleAvatar(slot: selectedRole.slot, roles: store.roles)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(HumanPresentation.roleDisplayName(slot: selectedRole.slot, roles: store.roles))
-                            .font(.callout.weight(.semibold))
-                        Text("Harness 工具 · \(bindEngineToolName(selectedRole.providerKind))")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(alignment: .center, spacing: 10) {
+                        RoleAvatar(slot: selectedRole.slot, roles: store.roles)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(HumanPresentation.roleDisplayName(slot: selectedRole.slot, roles: store.roles))
+                                .font(.callout.weight(.semibold))
+                                .lineLimit(1)
+                            HStack(spacing: 5) {
+                                Text("Harness 工具")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.secondary.opacity(0.12), in: Capsule())
+                                    .fixedSize(horizontal: true, vertical: false)
+                                Text(bindEngineToolName(selectedRole.providerKind))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                            }
+                        }
+                        Spacer(minLength: 0)
                     }
-                    Spacer(minLength: 4)
-                    Text("新会话权限")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: true, vertical: false)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
                     Picker("新会话权限", selection: $newSessionPermission) {
                         ForEach(WorkspacePermissionTier.allCases, id: \.self) { tier in
                             Text(compactPermissionName(tier)).tag(tier)
@@ -420,26 +431,28 @@ struct BindSessionSheet: View {
                     }
                     .labelsHidden()
                     .pickerStyle(.segmented)
-                    .fixedSize(horizontal: true, vertical: false)
-                    .disabled(sessionBusy || !store.canWrite)
-                }
-                Text(newSessionPermission.explanation)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                Button {
-                    prepareNewSession(role: selectedRole)
-                } label: {
-                    HStack(spacing: 6) {
-                        if pendingNewSession {
-                            ProgressView().controlSize(.small)
-                        }
-                        Label("开启新会话", systemImage: "plus.bubble")
-                    }
                     .frame(maxWidth: .infinity)
+                    .disabled(sessionBusy || !store.canWrite)
+
+                    Text(newSessionPermission.explanation)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Button {
+                        prepareNewSession(role: selectedRole)
+                    } label: {
+                        HStack(spacing: 6) {
+                            if pendingNewSession {
+                                ProgressView().controlSize(.small)
+                            }
+                            Label("开启新会话", systemImage: "plus.bubble")
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!canPrepareNewSession)
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(!canPrepareNewSession)
             } else {
                 Text("请先选择一个角色，再开启新会话。")
                     .font(.callout)
@@ -475,8 +488,10 @@ struct BindSessionSheet: View {
                     Button {
                         loadSessions()
                     } label: {
-                        Label("刷新列表", systemImage: "arrow.clockwise")
+                        Label("刷新", systemImage: "arrow.clockwise")
                             .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)

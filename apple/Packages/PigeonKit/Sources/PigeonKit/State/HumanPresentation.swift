@@ -137,7 +137,9 @@ public enum HumanPresentation {
         sessions: [SessionSnapshot],
         roles: [RoleProfile]
     ) -> (name: String, slot: String?, isHuman: Bool) {
-        if message.kind == PigeonMessageKind.chatHuman {
+        let author = trimmed(message.authorID)
+        if message.kind == PigeonMessageKind.chatHuman ||
+            (message.kind == PigeonMessageKind.commandDispatch && author.hasPrefix("device:")) {
             return (name: "我", slot: nil, isHuman: true)
         }
 
@@ -149,7 +151,6 @@ public enum HumanPresentation {
             }
         }
 
-        let author = trimmed(message.authorID)
         if let role = roles.first(where: { candidate in trimmed(candidate.slot) == author }) {
             return (name: roleDisplayName(slot: role.slot, roles: roles), slot: role.slot, isHuman: false)
         }

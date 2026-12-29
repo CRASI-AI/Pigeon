@@ -167,6 +167,11 @@ public extension MessageView {
 
 /// Presentation helpers shared by the SwiftUI screens and their unit tests.
 public enum MessagePresentation {
+    private static let defaultDispatchObjectiveRefs: Set<String> = [
+        "objective:dispatch",
+        "objective:handoff-dispatch",
+    ]
+
     public static func kindLabel(_ kind: String) -> String {
         switch kind {
         case PigeonMessageKind.chatHuman: return "人类"
@@ -178,6 +183,27 @@ public enum MessagePresentation {
         case PigeonMessageKind.commandDispatch: return "派发"
         default: return kind
         }
+    }
+
+    /// Whether a `report.done` outcome already states execution failure.
+    public static func isFailedReportDone(_ message: MessageView) -> Bool {
+        guard message.kind == PigeonMessageKind.reportDone,
+              let outcome = message.reportDoneBody?.outcome else { return false }
+        return outcome.hasPrefix("执行失败")
+    }
+
+    /// Header badge text: failed `report.done` messages read "失败", never "完成".
+    public static func statusBadgeLabel(for message: MessageView) -> String {
+        if isFailedReportDone(message) { return "失败" }
+        return kindLabel(message.kind)
+    }
+
+    /// Default dispatch objective refs are machine identifiers with no
+    /// user-facing meaning, so summaries omit them. Custom refs are kept.
+    public static func dispatchObjectiveLabel(_ objectiveRef: String) -> String? {
+        let value = objectiveRef.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty, !defaultDispatchObjectiveRefs.contains(value) else { return nil }
+        return value
     }
 
     /// Short plain-text fallback for message kinds without a dedicated card.
@@ -196,14 +222,16 @@ public enum MessagePresentation {
             }
         case PigeonMessageKind.reportDone:
             if let body = message.reportDoneBody {
-                if body.outcome.hasPrefix("执行失败") {
-                    return body.outcome
-                }
+                if isFailedReportDone(message) { return body.outcome }
                 return "已完成：\(body.outcome)"
             }
         case PigeonMessageKind.commandDispatch:
             if let body = message.dispatchBody {
-                return "派发给 \(body.slot) · \(body.objectiveRef)"
+                var summary = "派发给 \(body.slot)"
+                if let objective = dispatchObjectiveLabel(body.objectiveRef) {
+                    summary += " · \(objective)"
+                }
+                return summary
             }
         default:
             break

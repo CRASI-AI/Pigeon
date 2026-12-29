@@ -91,6 +91,25 @@ final class WorkspaceDispatchTests: XCTestCase {
         )
     }
 
+    private func dispatchMessage(
+        authorID: String = "device:mac",
+        objectiveRef: String = "objective:dispatch"
+    ) -> MessageView {
+        MessageView(
+            id: "msg_dispatch_summary", missionID: "mis_alpha", runID: "run_1",
+            sessionID: nil, turnID: nil, authorID: authorID,
+            kind: PigeonMessageKind.commandDispatch,
+            body: .object([
+                "run_id": .string("run_1"),
+                "operation_id": .string("op_1"),
+                "slot": .string("reviewer"),
+                "objective_ref": .string(objectiveRef),
+            ]),
+            entityRef: nil, replyTo: nil, opID: nil,
+            createdAt: "2026-12-27T08:00:07Z"
+        )
+    }
+
     func testSnapshotAndEventsMaintainWorkspaceBindings() throws {
         let bindingJSON = Fixtures.jsonValue(binding(rev: 2))
         let encoded = try String(data: JSONEncoder().encode(bindingJSON), encoding: .utf8) ?? "{}"
@@ -935,6 +954,76 @@ final class WorkspaceDispatchTests: XCTestCase {
             MessagePresentation.fallbackText(for: reportDoneMessage(outcome: "全量测试通过")),
             "已完成：全量测试通过"
         )
+    }
+
+    func testOwnDeviceDispatchUsesHumanAuthor() {
+        let roles = [makeRole(slot: "reviewer", name: "评审", providerKind: "codex")]
+        let own = HumanPresentation.authorDisplay(
+            for: dispatchMessage(authorID: "device:dev_8d522e"),
+            sessions: [],
+            roles: roles
+        )
+        XCTAssertEqual(own.name, "我")
+        XCTAssertNil(own.slot)
+        XCTAssertTrue(own.isHuman)
+
+        let role = HumanPresentation.authorDisplay(
+            for: dispatchMessage(authorID: "reviewer"),
+            sessions: [],
+            roles: roles
+        )
+        XCTAssertEqual(role.name, "评审")
+        XCTAssertEqual(role.slot, "reviewer")
+        XCTAssertFalse(role.isHuman)
+    }
+
+    func testDefaultDispatchObjectiveRefsAreOmittedFromMessageSummary() {
+        for ref in ["objective:dispatch", "objective:handoff-dispatch"] {
+            let message = dispatchMessage(objectiveRef: ref)
+            XCTAssertEqual(MessagePresentation.fallbackText(for: message), "派发给 reviewer")
+            XCTAssertFalse(MessagePresentation.fallbackText(for: message).contains("objective:"))
+            XCTAssertNil(MessagePresentation.dispatchObjectiveLabel(ref))
+        }
+
+        let custom = dispatchMessage(objectiveRef: "objective:review")
+        XCTAssertEqual(
+            MessagePresentation.fallbackText(for: custom),
+            "派发给 reviewer · objective:review"
+        )
+        XCTAssertEqual(
+            MessagePresentation.dispatchObjectiveLabel(" objective:review "),
+            "objective:review"
+        )
+        XCTAssertNil(MessagePresentation.dispatchObjectiveLabel("   "))
+    }
+
+    func testFailedReportDoneShowsFailureBadgeInsteadOfCompleted() {
+        let failed = reportDoneMessage(outcome: "执行失败：AGY 参数错误")
+        XCTAssertTrue(MessagePresentation.isFailedReportDone(failed))
+        XCTAssertEqual(MessagePresentation.statusBadgeLabel(for: failed), "失败")
+
+        let completed = reportDoneMessage(outcome: "全量测试通过")
+        XCTAssertFalse(MessagePresentation.isFailedReportDone(completed))
+        XCTAssertEqual(MessagePresentation.statusBadgeLabel(for: completed), "完成")
+
+        let mentioned = reportDoneMessage(outcome: "未执行失败处理路径")
+        XCTAssertFalse(MessagePresentation.isFailedReportDone(mentioned))
+        XCTAssertEqual(MessagePresentation.statusBadgeLabel(for: mentioned), "完成")
+
+        let progress = MessageView(
+            id: "msg_progress_badge", missionID: "mis_alpha", runID: "run_1",
+            sessionID: nil, turnID: nil, authorID: "executor",
+            kind: PigeonMessageKind.reportProgress,
+            body: .object([
+                "kind": .string("progress"),
+                "phase": .string("执行"),
+                "text": .string("执行失败前的检查"),
+            ]),
+            entityRef: nil, replyTo: nil, opID: nil,
+            createdAt: "2026-12-27T08:00:08Z"
+        )
+        XCTAssertFalse(MessagePresentation.isFailedReportDone(progress))
+        XCTAssertEqual(MessagePresentation.statusBadgeLabel(for: progress), "进度")
     }
 
     func testDispatchDisplayDetailsRemainAvailableForMessageStream() {

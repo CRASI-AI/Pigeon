@@ -9,6 +9,7 @@ struct MissionChatView: View {
     let missionID: String
     @Environment(\.dismiss) private var dismiss
     @State private var draft = ""
+    @FocusState private var composerFocused: Bool
     @State private var confirmingKill = false
     @State private var confirmingArchive = false
     @State private var confirmingDelete = false
@@ -93,6 +94,19 @@ struct MissionChatView: View {
                         .help("关联或新建会话")
                         missionManagementMenu(mission)
                     }
+                    #if os(iOS)
+                    ToolbarItemGroup(placement: .keyboard) {
+                        Spacer()
+                        if composerFocused {
+                            Button {
+                                composerFocused = false
+                            } label: {
+                                Label("收起键盘", systemImage: "keyboard.chevron.compact.down")
+                                    .labelStyle(.titleAndIcon)
+                            }
+                        }
+                    }
+                    #endif
                 }
                 .alert("确认全局急停？", isPresented: $confirmingKill) {
                     Button("取消", role: .cancel) {}
@@ -138,6 +152,28 @@ struct MissionChatView: View {
                         )
                     }
                 }
+                #if os(iOS)
+                .sheet(item: $telemetryPopoverTarget) { target in
+                    NavigationStack {
+                        ScrollView {
+                            MissionSessionContextPopover(
+                                store: store, missionID: missionID, sessionID: target.id
+                            )
+                        }
+                        .navigationTitle("当前会话上下文健康度")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("完成") {
+                                    telemetryPopoverTarget = nil
+                                }
+                            }
+                        }
+                    }
+                    .presentationDetents([.medium, .large])
+                    .presentationDragIndicator(.visible)
+                }
+                #endif
                 .task(id: missionTelemetryRefreshKey) {
                     await store.refreshMissionTelemetry(missionID: mission.id)
                 }
@@ -341,6 +377,7 @@ struct MissionChatView: View {
         }
         .buttonStyle(.plain)
         .fixedSize(horizontal: true, vertical: false)
+        #if os(macOS)
         .popover(
             isPresented: telemetryPopoverBinding(for: session.id),
             attachmentAnchor: .rect(.bounds),
@@ -349,8 +386,8 @@ struct MissionChatView: View {
             MissionSessionContextPopover(
                 store: store, missionID: missionID, sessionID: session.id
             )
-            .presentationCompactAdaptation(.popover)
         }
+        #endif
         .accessibilityLabel("\(roleName) 当前会话上下文健康度")
         .help("点击查看 \(roleName) 当前会话上下文健康度")
     }
@@ -415,28 +452,45 @@ struct MissionChatView: View {
             let containerWidth = max(geometry.size.width - 24, 0)
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 14) {
-                        if messages.isEmpty {
-                            Text("还没有消息。可以在下方发送第一条，或等待团队回复。")
-                                .font(.callout)
-                                .foregroundStyle(.secondary)
-                                .padding(.vertical, 20)
-                        }
-                        ForEach(messages) { message in
-                            MessageRow(
-                                store: store,
-                                message: message,
-                                containerWidth: containerWidth,
-                                onForward: { role, text in
-                                    forwardMessage(text, to: role)
-                                }
+                    ZStack(alignment: .topLeading) {
+                        #if os(iOS)
+                        Color.clear
+                            .frame(
+                                maxWidth: .infinity,
+                                minHeight: geometry.size.height,
+                                alignment: .topLeading
                             )
-                            .id(message.id)
+                            .contentShape(Rectangle())
+                            .onTapGesture { composerFocused = false }
+                            .accessibilityHidden(true)
+                        #endif
+                        LazyVStack(alignment: .leading, spacing: 14) {
+                            if messages.isEmpty {
+                                Text("还没有消息。可以在下方发送第一条，或等待团队回复。")
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.vertical, 20)
+                            }
+                            ForEach(messages) { message in
+                                MessageRow(
+                                    store: store,
+                                    message: message,
+                                    containerWidth: containerWidth,
+                                    onForward: { role, text in
+                                        forwardMessage(text, to: role)
+                                    }
+                                )
+                                .id(message.id)
+                            }
                         }
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                #if os(iOS)
+                .scrollDismissesKeyboard(.interactively)
+                #endif
                 .onChange(of: messages.last?.id) { _, lastID in
                     guard let lastID else { return }
                     withAnimation(.easeOut(duration: 0.15)) {
@@ -614,6 +668,7 @@ struct MissionChatView: View {
                 TextField("", text: $draft, prompt: Text(composerPrompt), axis: .vertical)
                     .textFieldStyle(.roundedBorder)
                     .lineLimit(1...4)
+                    .focused($composerFocused)
                     .disabled(!store.canWrite || isArchived)
                     .onSubmit { sendComposer() }
                 Button {
@@ -1117,12 +1172,12 @@ private struct MessageRow: View {
                 Text(author.name)
                     .font(.caption.weight(.semibold))
                     .lineLimit(1)
-                Text(MessagePresentation.kindLabel(message.kind))
+                Text(MessagePresentation.statusBadgeLabel(for: message))
                     .font(.caption2.weight(.semibold))
-                    .foregroundStyle(roleColor)
+                    .foregroundStyle(messageBadgeColor)
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
-                    .background(roleColor.opacity(0.12), in: Capsule())
+                    .background(messageBadgeColor.opacity(0.12), in: Capsule())
                 Text(HumanPresentation.shortTimestamp(message.createdAt))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
@@ -1130,6 +1185,10 @@ private struct MessageRow: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: author.isHuman ? .trailing : .leading)
+    }
+
+    private var messageBadgeColor: Color {
+        MessagePresentation.isFailedReportDone(message) ? .orange : roleColor
     }
 
     @ViewBuilder
@@ -1244,10 +1303,14 @@ private struct MessageRow: View {
             let permission = details?.permissionTier.map { tier in
                 HumanPresentation.workspacePermissionDisplayName(tier)
             }
-            let heading = [engine, permission].compactMap { value in value }.joined(separator: " · ")
+            let tags = [
+                engine,
+                permission,
+                MessagePresentation.dispatchObjectiveLabel(dispatch.objectiveRef),
+            ].compactMap { value in value }
+            let heading = tags.isEmpty ? "" : " · " + tags.joined(separator: " · ")
             lines.append(
-                "派发给 \(slot)" + (heading.isEmpty ? "" : " · \(heading)") +
-                    " · \(dispatch.objectiveRef)"
+                "派发给 \(slot)" + heading
             )
             if let nativeID = details?.nativeSessionID, !nativeID.isEmpty {
                 lines.append("续接会话 · \(String(nativeID.prefix(12)))")
@@ -1304,8 +1367,10 @@ private struct MissionSessionContextPopover: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
+            #if os(macOS)
             Text("当前会话上下文健康度")
                 .font(.headline)
+            #endif
 
             HStack(spacing: 8) {
                 if !slot.isEmpty {
@@ -1333,7 +1398,11 @@ private struct MissionSessionContextPopover: View {
             }
         }
         .padding(16)
+        #if os(macOS)
         .frame(minWidth: 300, idealWidth: 330, maxWidth: 380, alignment: .leading)
+        #else
+        .frame(maxWidth: .infinity, alignment: .leading)
+        #endif
     }
 
     @ViewBuilder
