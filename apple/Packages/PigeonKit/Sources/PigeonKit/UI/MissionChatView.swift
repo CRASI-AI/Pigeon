@@ -14,6 +14,10 @@ private struct MissionSessionHistoryTarget: Identifiable, Equatable {
     let nativeRef: String
 }
 
+private struct ReportDoneArtifactTarget: Identifiable, Equatable {
+    let id: String
+}
+
 struct MissionChatView: View {
     @ObservedObject var store: PigeonStore
     let missionID: String
@@ -52,7 +56,10 @@ struct MissionChatView: View {
     }
 
     private var messages: [MessageView] {
-        store.messages(for: missionID)
+        MessageStreamProjection.visibleMessages(
+            from: store.messages(for: missionID),
+            sessions: store.sessions(for: missionID)
+        )
     }
 
     /// Re-fetch per-session telemetry whenever the active session set changes
@@ -1254,11 +1261,86 @@ enum HandoffQuickForward {
     }
 }
 
+enum ReportDoneArtifacts {
+    static func normalizedIDs(for message: MessageView) -> [String] {
+        guard message.kind == PigeonMessageKind.reportDone,
+              let body = message.reportDoneBody else { return [] }
+        var seen = Set<String>()
+        var ids: [String] = []
+        for rawID in body.artifactIDs {
+            let id = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty, seen.insert(id).inserted else { continue }
+            ids.append(id)
+        }
+        return ids
+    }
+}
+
+enum MessageStreamProjection {
+    static func visibleMessages(
+        from messages: [MessageView],
+        sessions: [SessionSnapshot]
+    ) -> [MessageView] {
+        var keep = Array(repeating: true, count: messages.count)
+        var pendingProgress: [String: Int] = [:]
+        for (index, message) in messages.enumerated() {
+            guard let role = roleKey(for: message, sessions: sessions) else { continue }
+            switch message.kind {
+            case PigeonMessageKind.reportProgress:
+                if let previous = pendingProgress[role] {
+                    keep[previous] = false
+                }
+                pendingProgress[role] = index
+            case PigeonMessageKind.reportDone, PigeonMessageKind.commandDispatch:
+                if let previous = pendingProgress.removeValue(forKey: role) {
+                    keep[previous] = false
+                }
+            default:
+                break
+            }
+        }
+        return messages.enumerated().compactMap { index, message in
+            keep[index] ? message : nil
+        }
+    }
+
+    private static func roleKey(
+        for message: MessageView,
+        sessions: [SessionSnapshot]
+    ) -> String? {
+        if message.kind == PigeonMessageKind.commandDispatch,
+           let slot = normalized(
+               message.body["slot"]?.stringValue ?? message.dispatchBody?.slot
+           ) {
+            return "slot:" + slot
+        }
+        if let sessionID = normalized(message.sessionID),
+           let session = sessions.first(where: { session in session.id == sessionID }),
+           let slot = normalized(session.slot) {
+            return "slot:" + slot
+        }
+        if let sessionID = normalized(message.sessionID) {
+            return "session:" + sessionID
+        }
+        if let author = normalized(message.authorID) {
+            return "slot:" + author
+        }
+        return nil
+    }
+
+    private static func normalized(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else { return nil }
+        return trimmed
+    }
+}
+
 private struct MessageRow: View {
     @ObservedObject var store: PigeonStore
     let message: MessageView
     let containerWidth: CGFloat
     let onForward: (RoleProfile, String) -> Void
+    @State private var selectedReportDoneArtifact: ReportDoneArtifactTarget?
 
     private let avatarSize: CGFloat = 26
     private let avatarGap: CGFloat = 8
@@ -1279,9 +1361,23 @@ private struct MessageRow: View {
         renderedBody.isExternalSync
     }
 
+    private var isRunningProgress: Bool {
+        message.kind == PigeonMessageKind.reportProgress
+    }
+
+    private var runningProgressText: String {
+        let raw = message.reportProgressBody?.text ?? renderedBody.text
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "正在处理…" : trimmed
+    }
+
     private var isWideCard: Bool {
         message.kind == PigeonMessageKind.gateCard
             || message.kind == PigeonMessageKind.reportArtifact
+    }
+
+    private var reportDoneArtifactIDs: [String] {
+        ReportDoneArtifacts.normalizedIDs(for: message)
     }
 
     private var maxContentWidth: CGFloat {
@@ -1304,23 +1400,135 @@ private struct MessageRow: View {
     }
 
     var body: some View {
-        if author.isHuman {
-            VStack(alignment: .trailing, spacing: 5) {
-                header
-                bubbleSurface
-            }
-            .frame(width: maxContentWidth, alignment: .trailing)
-            .frame(maxWidth: .infinity, alignment: .trailing)
-        } else {
-            HStack(alignment: .top, spacing: avatarGap) {
-                RoleAvatar(slot: avatarLookup, roles: store.roles)
-                VStack(alignment: .leading, spacing: 5) {
+        Group {
+            if isRunningProgress {
+                HStack(alignment: .center, spacing: avatarGap) {
+                    RoleAvatar(slot: avatarLookup, roles: store.roles)
+                    HStack(spacing: 7) {
+                        ProgressView()
+                            .controlSize(.small)
+                        Text(author.name)
+                            .font(.caption.weight(.semibold))
+                        Text("·")
+                            .foregroundStyle(.secondary)
+                        Text(runningProgressText)
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(
+                        roleColor.opacity(0.07),
+                        in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(roleColor.opacity(0.18), lineWidth: 1)
+                    )
+                    .frame(maxWidth: maxContentWidth, alignment: .leading)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("\(author.name) · \(runningProgressText)")
+            } else if author.isHuman {
+                VStack(alignment: .trailing, spacing: 5) {
                     header
                     bubbleSurface
                 }
-                .frame(width: maxContentWidth, alignment: .leading)
+                .frame(width: maxContentWidth, alignment: .trailing)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+            } else {
+                HStack(alignment: .top, spacing: avatarGap) {
+                    RoleAvatar(slot: avatarLookup, roles: store.roles)
+                    VStack(alignment: .leading, spacing: 5) {
+                        header
+                        bubbleSurface
+                    }
+                    .frame(width: maxContentWidth, alignment: .leading)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .sheet(item: $selectedReportDoneArtifact) { target in
+            ArtifactPreviewSheet(
+                store: store,
+                artifactID: target.id,
+                metadata: nil,
+                forwardRoles: quickForwardRoles,
+                canForward: store.canWrite && !isArchivedMission,
+                onForwardCode: { role, codeBody in
+                    onForward(role, codeBody)
+                }
+            )
+        }
+    }
+
+    private func shortArtifactReference(_ artifactID: String) -> String {
+        guard artifactID.count > 24 else { return artifactID }
+        return "\(artifactID.prefix(12))…\(artifactID.suffix(8))"
+    }
+
+    private var reportDoneArtifactSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Divider()
+            HStack(spacing: 5) {
+                Image(systemName: "doc.text")
+                Text("只读产物")
+                    .font(.caption.weight(.bold))
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(.blue)
+            ForEach(Array(reportDoneArtifactIDs.enumerated()), id: \.offset) { index, artifactID in
+                Button {
+                    selectedReportDoneArtifact = ReportDoneArtifactTarget(id: artifactID)
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "doc.text")
+                            .foregroundStyle(.blue)
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(
+                                reportDoneArtifactIDs.count > 1
+                                    ? "只读产物卡 \(index + 1)"
+                                    : "只读产物卡"
+                            )
+                            .font(.callout.weight(.semibold))
+                            Text(shortArtifactReference(artifactID))
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        Spacer(minLength: 4)
+                        Text("只读")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 7)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(
+                        Color.blue.opacity(0.08),
+                        in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .stroke(Color.blue.opacity(0.24), lineWidth: 1)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(
+                    reportDoneArtifactIDs.count > 1
+                        ? "查看只读产物卡 \(index + 1)"
+                        : "查看只读产物卡"
+                )
+                .help("打开只读产物预览")
+            }
         }
     }
 
@@ -1494,28 +1702,40 @@ private struct MessageRow: View {
                 }
             )
         default:
-            if message.kind == PigeonMessageKind.commandDispatch {
-                Text(plainText)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-            } else if author.isHuman {
-                Text(renderedBody.text)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
+            if message.kind == PigeonMessageKind.reportDone, !reportDoneArtifactIDs.isEmpty {
+                VStack(alignment: .leading, spacing: 10) {
+                    messageBody
+                    reportDoneArtifactSection
+                }
             } else {
-                MarkdownMessageView(
-                    renderedBody.text,
-                    roleDisplayName: { slot in
-                        HumanPresentation.roleDisplayName(slot: slot, roles: store.roles)
-                    },
-                    forwardRoles: quickForwardRoles,
-                    canForward: store.canWrite && !isArchivedMission,
-                    onForwardCode: { role, codeBody in
-                        onForward(role, codeBody)
-                    }
-                )
-                .textSelection(.enabled)
+                messageBody
             }
+        }
+    }
+
+    @ViewBuilder
+    private var messageBody: some View {
+        if message.kind == PigeonMessageKind.commandDispatch {
+            Text(plainText)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        } else if author.isHuman {
+            Text(renderedBody.text)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        } else {
+            MarkdownMessageView(
+                renderedBody.text,
+                roleDisplayName: { slot in
+                    HumanPresentation.roleDisplayName(slot: slot, roles: store.roles)
+                },
+                forwardRoles: quickForwardRoles,
+                canForward: store.canWrite && !isArchivedMission,
+                onForwardCode: { role, codeBody in
+                    onForward(role, codeBody)
+                }
+            )
+            .textSelection(.enabled)
         }
     }
 

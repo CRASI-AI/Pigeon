@@ -79,6 +79,98 @@ func TestLeaseFenceMonotonicOwnershipExpiryAndRelease(t *testing.T) {
 	}
 }
 
+func TestBeginExecutionRejectsLiveLeaseWithoutDeactivatingOwner(t *testing.T) {
+	env := newTestEnv(t, nil, nil)
+	ctx := context.Background()
+	dev, _ := pairTestDevice(t, env, "mac", "macos")
+	primary := t.TempDir()
+	if _, err := env.h.HandleDeviceCommand(ctx, dev.ID, protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "cmd_begin_exec_ws", Action: protocol.CommandUpsertWorkspace,
+		ExpectedRev: 0, WorkspaceKey: env.mission.WorkspaceKey,
+		WorkspacePrimaryPath: primary,
+	}); err != nil {
+		t.Fatalf("upsert workspace: %v", err)
+	}
+	job1 := protocol.DispatchJob{
+		MissionID: env.mission.ID, RunID: env.run.ID, OperationID: "op_write_one",
+		Slot: "executor", WorkspaceKey: env.mission.WorkspaceKey,
+		Permission: "workspace", Prompt: "write one",
+	}
+	session1, err := env.h.BeginExecution(ctx, job1)
+	if err != nil {
+		t.Fatalf("first BeginExecution: %v", err)
+	}
+	lease1, err := env.h.AcquireWorkspaceLease(ctx, job1.WorkspaceKey,
+		session1.SessionID, session1.TurnID, time.Minute.Milliseconds())
+	if err != nil {
+		t.Fatalf("first lease: %v", err)
+	}
+	before := getSession(t, env, session1.SessionID)
+	if !before.Active || before.State != "running" {
+		t.Fatalf("session before contention = %+v", before)
+	}
+	run2, err := env.h.CreateRun(ctx, CreateRunInput{MissionID: env.mission.ID})
+	if err != nil {
+		t.Fatalf("create second run: %v", err)
+	}
+	job2 := job1
+	job2.RunID, job2.OperationID, job2.Prompt = run2.ID, "op_write_two", "write two"
+
+	if _, err := env.h.BeginExecution(ctx, job2); leaseCode(err) != protocol.CodeLeaseBusy {
+		t.Fatalf("contending BeginExecution err=%v, want LEASE_BUSY", err)
+	}
+	after := getSession(t, env, session1.SessionID)
+	if !after.Active || after.ActiveTurnID != before.ActiveTurnID ||
+		after.State != before.State || after.RunID != before.RunID ||
+		after.Rev != before.Rev {
+		t.Fatalf("live session changed after rejected BeginExecution: before=%+v after=%+v", before, after)
+	}
+	if renewed, err := env.h.AcquireWorkspaceLease(ctx, job1.WorkspaceKey,
+		session1.SessionID, session1.TurnID, time.Minute.Milliseconds()); err != nil ||
+		renewed.Fence != lease1.Fence {
+		t.Fatalf("lease renewal after rejected BeginExecution = %+v err=%v", renewed, err)
+	}
+	if err := env.h.CheckLease(ctx, job1.WorkspaceKey, session1.SessionID,
+		session1.TurnID, lease1.Fence); err != nil {
+		t.Fatalf("live lease check after rejected BeginExecution: %v", err)
+	}
+	var sessions []store.Session
+	if err := env.st.Read(ctx, func(q *store.Queries) error {
+		var e error
+		sessions, e = q.ListSessionsByMission(ctx, env.mission.ID)
+		return e
+	}); err != nil {
+		t.Fatal(err)
+	}
+	activeSessions := 0
+	for _, session := range sessions {
+		if session.Active {
+			activeSessions++
+			if session.ID != session1.SessionID {
+				t.Fatalf("unexpected active session after rejected BeginExecution: %+v", sessions)
+			}
+		}
+	}
+	if activeSessions != 1 {
+		t.Fatalf("sessions after rejected BeginExecution = %+v", sessions)
+	}
+
+	if err := env.h.ReleaseWorkspaceLease(ctx, job1.WorkspaceKey,
+		session1.SessionID, session1.TurnID, lease1.Fence); err != nil {
+		t.Fatalf("release lease: %v", err)
+	}
+	session2, err := env.h.BeginExecution(ctx, job2)
+	if err != nil {
+		t.Fatalf("BeginExecution after lease release: %v", err)
+	}
+	if session2.SessionID == session1.SessionID || !getSession(t, env, session2.SessionID).Active {
+		t.Fatalf("new generation was not created after release: %+v", session2)
+	}
+	if old := getSession(t, env, session1.SessionID); old.Active {
+		t.Fatalf("old session stayed active after a legitimate new generation: %+v", old)
+	}
+}
+
 func TestKillSwitchPersistsInvalidatesAndRearm(t *testing.T) {
 	env := newTestEnv(t, nil, nil)
 	ctx := context.Background()

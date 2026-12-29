@@ -732,6 +732,46 @@ printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"conv-del
 	}
 }
 
+func TestAgyRepeatedDeltasEmitSingleStageNotice(t *testing.T) {
+	base := t.TempDir()
+	workspace := filepath.Join(base, "workspace")
+	if err := os.MkdirAll(workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	script := writeExecutable(t, base, "fake-agy-slow-deltas", `#!/bin/sh
+printf '%s\n' '{"event":"init","conversation_id":"conv-slow-deltas"}'
+printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"conv-slow-deltas","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"片段一"}}'
+sleep 2
+printf '%s\n' '{"event":"step_update","step_update":{"conversation_id":"conv-slow-deltas","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"片段二"}}'
+printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-slow-deltas","status":"SUCCESS","response":"片段一片段二"}}'
+`)
+	runner := NewAgyRunner(script)
+	runner.CLIStoreDir = filepath.Join(base, "agy-cli")
+	runner.DesktopBrainDir = filepath.Join(base, "no-desktop-brain")
+	sink := &recordingSink{}
+	outcome, err := runner.Run(context.Background(), DispatchSpec{
+		PrimaryPath: workspace, Permission: PermissionReadOnly, Prompt: "流式去重",
+	}, sink)
+	if err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if outcome.Summary != "片段一片段二" {
+		t.Fatalf("outcome summary = %q", outcome.Summary)
+	}
+	_, progress, done, failures := sink.counts()
+	if progress != 1 {
+		t.Fatalf("repeated deltas across throttle windows emitted %d progress events, want 1", progress)
+	}
+	if done != 1 || failures != 0 {
+		t.Fatalf("sink counts done=%d failures=%d", done, failures)
+	}
+	sink.mu.Lock()
+	defer sink.mu.Unlock()
+	if sink.progress[0] != "Antigravity 正在生成答复…" {
+		t.Fatalf("stage progress = %q", sink.progress[0])
+	}
+}
+
 func TestAgyDesktopFallbackPrependsRecentTranscriptContextAndDegradesCleanly(t *testing.T) {
 	base := t.TempDir()
 	workspace := filepath.Join(base, "workspace")
@@ -1723,6 +1763,155 @@ func (h *fakeHub) SetDispatchHook(fn func(protocol.DispatchJob)) { h.dispatchHoo
 func (h *fakeHub) SetStopHook(fn func())                         { h.stopHook = fn }
 func (h *fakeHub) SetMissionEndedHook(fn func(string))           { h.missionEndedHook = fn }
 
+type leaseAwareHub struct {
+	mu sync.Mutex
+
+	binding protocol.WorkspaceBinding
+
+	sessions      map[string]bool
+	activeBySlot  map[string]string
+	sessionTurn   map[string]string
+	leaseState    string
+	leaseOwner    string
+	leaseTurn     string
+	leaseFence    int64
+	beginCalls    int
+	acquireCalls  int
+	renewals      int
+	releaseCalls  int
+	staleFailures int
+
+	progress       []protocol.RunProgressReport
+	progressLeased []bool
+	done           []protocol.RunDoneReport
+	failed         []protocol.RunFailedReport
+	finished       []protocol.ExecutionFinish
+	nativeRefs     []string
+	artifacts      []protocol.RunArtifactInput
+	proposals      []protocol.HandoffDispatchProposal
+}
+
+func newLeaseAwareHub(binding protocol.WorkspaceBinding) *leaseAwareHub {
+	return &leaseAwareHub{
+		binding: binding, sessions: map[string]bool{}, activeBySlot: map[string]string{},
+		sessionTurn: map[string]string{},
+	}
+}
+
+func (h *leaseAwareHub) GetWorkspaceBinding(context.Context, string) (protocol.WorkspaceBinding, error) {
+	return h.binding, nil
+}
+
+func (h *leaseAwareHub) BeginExecution(_ context.Context, job protocol.DispatchJob) (protocol.ExecutionSession, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.beginCalls++
+	slotKey := job.MissionID + "\x00" + job.Slot
+	if old := h.activeBySlot[slotKey]; old != "" {
+		h.sessions[old] = false
+	}
+	sessionID := "ses_" + job.RunID
+	turnID := "trn_" + job.RunID
+	h.sessions[sessionID] = true
+	h.sessionTurn[sessionID] = turnID
+	h.activeBySlot[slotKey] = sessionID
+	return protocol.ExecutionSession{
+		SessionID: sessionID, TurnID: turnID, Generation: int64(h.beginCalls),
+		ActorID: "runner:" + job.Slot, RunID: job.RunID,
+	}, nil
+}
+
+func (h *leaseAwareHub) SetExecutionSessionNativeRef(_ context.Context, _, nativeRef string) error {
+	h.mu.Lock()
+	h.nativeRefs = append(h.nativeRefs, nativeRef)
+	h.mu.Unlock()
+	return nil
+}
+
+func (h *leaseAwareHub) FinishExecution(_ context.Context, finish protocol.ExecutionFinish) error {
+	h.mu.Lock()
+	h.finished = append(h.finished, finish)
+	h.mu.Unlock()
+	return nil
+}
+
+func (h *leaseAwareHub) AcquireWorkspaceLease(_ context.Context, workspaceKey, sessionID, turnID string, _ int64) (protocol.WorkspaceLease, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.acquireCalls++
+	if !h.sessions[sessionID] {
+		h.staleFailures++
+		return protocol.WorkspaceLease{}, protocol.E(protocol.CodeStaleGeneration, "session is not active")
+	}
+	if h.leaseState == "active" {
+		if h.leaseOwner == sessionID && h.leaseTurn == turnID {
+			h.renewals++
+			return protocol.WorkspaceLease{
+				WorkspaceKey: workspaceKey, Fence: h.leaseFence, OwnerSession: sessionID,
+				TurnID: turnID, State: "active", Rev: int64(h.acquireCalls),
+			}, nil
+		}
+		return protocol.WorkspaceLease{}, protocol.E(protocol.CodeLeaseBusy, "workspace already has a live writer")
+	}
+	h.leaseFence++
+	h.leaseOwner = sessionID
+	h.leaseTurn = turnID
+	h.leaseState = "active"
+	return protocol.WorkspaceLease{
+		WorkspaceKey: workspaceKey, Fence: h.leaseFence, OwnerSession: sessionID,
+		TurnID: turnID, State: "active", Rev: int64(h.acquireCalls),
+	}, nil
+}
+
+func (h *leaseAwareHub) ReleaseWorkspaceLease(_ context.Context, workspaceKey, sessionID, turnID string, fence int64) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.leaseState != "active" || h.leaseOwner != sessionID || h.leaseTurn != turnID || h.leaseFence != fence {
+		return protocol.E(protocol.CodeLeaseStale, "lease fence or owner is stale")
+	}
+	h.leaseState = "released"
+	h.releaseCalls++
+	return nil
+}
+
+func (h *leaseAwareHub) ReportExecutionProgress(_ context.Context, report protocol.RunProgressReport) error {
+	h.mu.Lock()
+	h.progress = append(h.progress, report)
+	h.progressLeased = append(h.progressLeased,
+		h.leaseState == "active" && h.leaseOwner == report.SessionID)
+	h.mu.Unlock()
+	return nil
+}
+
+func (h *leaseAwareHub) ReportExecutionDone(_ context.Context, report protocol.RunDoneReport) error {
+	h.mu.Lock()
+	h.done = append(h.done, report)
+	h.mu.Unlock()
+	return nil
+}
+
+func (h *leaseAwareHub) ReportExecutionFailed(_ context.Context, report protocol.RunFailedReport) error {
+	h.mu.Lock()
+	h.failed = append(h.failed, report)
+	h.mu.Unlock()
+	return nil
+}
+
+func (h *leaseAwareHub) StoreExecutionArtifact(_ context.Context, in protocol.RunArtifactInput) (string, error) {
+	h.mu.Lock()
+	h.artifacts = append(h.artifacts, in)
+	id := "art_lease_" + strconv.Itoa(len(h.artifacts))
+	h.mu.Unlock()
+	return id, nil
+}
+
+func (h *leaseAwareHub) ProposeHandoffDispatch(_ context.Context, proposal protocol.HandoffDispatchProposal) (string, error) {
+	h.mu.Lock()
+	h.proposals = append(h.proposals, proposal)
+	h.mu.Unlock()
+	return "", nil
+}
+
 type funcRunner struct {
 	kind string
 	run  func(ctx context.Context, spec DispatchSpec, sink EventSink) (RunOutcome, error)
@@ -1804,6 +1993,182 @@ func TestManagerRefusesBusyLeaseAndNeverStartsRunner(t *testing.T) {
 	}
 }
 
+func TestManagerAnnouncesStartupProgressBeforeRunner(t *testing.T) {
+	workspace := t.TempDir()
+	hub := newFakeHub(protocol.WorkspaceBinding{
+		WorkspaceKey: "repo:test", PrimaryPath: workspace,
+	})
+	manager := NewManager(hub, ManagerOptions{ProgressEvery: time.Hour})
+	started := make(chan struct{})
+	release := make(chan struct{})
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	manager.Register(&funcRunner{kind: "engine-a", run: func(context.Context, DispatchSpec, EventSink) (RunOutcome, error) {
+		close(started)
+		<-release
+		return RunOutcome{Summary: "ok"}, nil
+	}})
+	manager.HandleDispatch(baseJob("workspace"))
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("runner did not start")
+	}
+	hub.mu.Lock()
+	if hub.acquireCalls == 0 {
+		hub.mu.Unlock()
+		t.Fatal("startup progress must follow lease acquisition")
+	}
+	if len(hub.progress) != 1 || hub.progress[0].Text != "正在思考并处理中…" {
+		got := append([]protocol.RunProgressReport(nil), hub.progress...)
+		hub.mu.Unlock()
+		t.Fatalf("startup progress = %+v", got)
+	}
+	hub.mu.Unlock()
+	close(release)
+	waitForAdapter(t, 2*time.Second, "startup run completion", func() bool {
+		hub.mu.Lock()
+		defer hub.mu.Unlock()
+		return len(hub.finished) == 1
+	})
+}
+
+func TestManagerRejectsConcurrentWritesWithoutTouchingLiveRun(t *testing.T) {
+	workspace := t.TempDir()
+	hub := newLeaseAwareHub(protocol.WorkspaceBinding{
+		WorkspaceKey: "repo:test", PrimaryPath: workspace,
+	})
+	manager := NewManager(hub, ManagerOptions{
+		LeaseTTL: 120 * time.Millisecond, ProgressEvery: time.Hour,
+	})
+	started := make(chan string, 3)
+	release := make(chan struct{})
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	manager.Register(&funcRunner{kind: "engine-a", run: func(ctx context.Context, spec DispatchSpec, sink EventSink) (RunOutcome, error) {
+		started <- spec.RunID
+		select {
+		case <-release:
+			sink.OnDone("任务一完整答复")
+			return RunOutcome{Summary: "任务一完整答复"}, nil
+		case <-ctx.Done():
+			return RunOutcome{}, ctx.Err()
+		}
+	}})
+	job1 := baseJob("workspace")
+	job1.RunID, job1.OperationID = "run_1", "op_1"
+	manager.HandleDispatch(job1)
+	select {
+	case runID := <-started:
+		if runID != job1.RunID {
+			t.Fatalf("started run = %q, want %q", runID, job1.RunID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("first write run did not start")
+	}
+	waitForAdapter(t, 2*time.Second, "first write lease renewals", func() bool {
+		hub.mu.Lock()
+		defer hub.mu.Unlock()
+		return hub.renewals >= 2
+	})
+	hub.mu.Lock()
+	if len(hub.progress) != 1 || hub.progress[0].Text != "正在思考并处理中…" ||
+		!hub.progressLeased[0] || hub.progress[0].SessionID != "ses_run_1" {
+		progress := append([]protocol.RunProgressReport(nil), hub.progress...)
+		leased := append([]bool(nil), hub.progressLeased...)
+		hub.mu.Unlock()
+		t.Fatalf("startup progress = %+v leased=%v, want one leased startup notice", progress, leased)
+	}
+	hub.mu.Unlock()
+
+	job2 := baseJob("workspace")
+	job2.RunID, job2.OperationID = "run_2", "op_2"
+	manager.HandleDispatch(job2)
+	waitForAdapter(t, 2*time.Second, "same-slot rejection", func() bool {
+		hub.mu.Lock()
+		defer hub.mu.Unlock()
+		return len(hub.failed) >= 1
+	})
+
+	job3 := baseJob("workspace")
+	job3.RunID, job3.OperationID, job3.Slot = "run_3", "op_3", "reviewer"
+	manager.HandleDispatch(job3)
+	waitForAdapter(t, 2*time.Second, "same-workspace rejection", func() bool {
+		hub.mu.Lock()
+		defer hub.mu.Unlock()
+		return len(hub.failed) >= 2
+	})
+
+	hub.mu.Lock()
+	beginCalls := hub.beginCalls
+	firstStillActive := hub.sessions["ses_run_1"]
+	staleFailures := hub.staleFailures
+	renewals := hub.renewals
+	failures := append([]protocol.RunFailedReport(nil), hub.failed...)
+	doneBeforeRelease := len(hub.done)
+	hub.mu.Unlock()
+	if beginCalls != 1 {
+		t.Fatalf("BeginExecution calls = %d, want only the live run", beginCalls)
+	}
+	if !firstStillActive {
+		t.Fatal("live write session was deactivated by a rejected concurrent dispatch")
+	}
+	if staleFailures != 0 {
+		t.Fatalf("STALE_GENERATION failures = %d, want 0", staleFailures)
+	}
+	if renewals < 2 {
+		t.Fatalf("lease renewals = %d, want >= 2", renewals)
+	}
+	if doneBeforeRelease != 0 {
+		t.Fatalf("first run finished before its work was released: %+v", doneBeforeRelease)
+	}
+	byRun := map[string]protocol.RunFailedReport{}
+	for _, failure := range failures {
+		if failure.Code == protocol.CodeStaleGeneration {
+			t.Fatalf("unexpected STALE_GENERATION failure: %+v", failure)
+		}
+		byRun[failure.RunID] = failure
+	}
+	if got := byRun["run_2"]; got.Code != protocol.CodeSessionBusy ||
+		got.Message != "该角色正在执行上一条任务，请等待完成后再派发" {
+		t.Fatalf("same-slot failure = %+v", got)
+	}
+	if got := byRun["run_3"]; got.Code != protocol.CodeLeaseBusy ||
+		got.Message != "工作区已有执行中的写任务，请稍后重试" {
+		t.Fatalf("same-workspace failure = %+v", got)
+	}
+
+	close(release)
+	waitForAdapter(t, 3*time.Second, "first run completion", func() bool {
+		hub.mu.Lock()
+		defer hub.mu.Unlock()
+		return len(hub.done) == 1 && len(hub.finished) == 1 &&
+			hub.releaseCalls == 1
+	})
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	if hub.done[0].RunID != "run_1" || hub.done[0].SessionID != "ses_run_1" ||
+		hub.done[0].Summary != "任务一完整答复" {
+		t.Fatalf("completed run = %+v", hub.done[0])
+	}
+	if hub.staleFailures != 0 {
+		t.Fatalf("STALE_GENERATION failures = %d after completion, want 0", hub.staleFailures)
+	}
+	if hub.releaseCalls != 1 {
+		t.Fatalf("lease release calls = %d, want 1", hub.releaseCalls)
+	}
+}
+
 func TestManagerLeasesRenewsReleasesAndWritesLongOutputArtifact(t *testing.T) {
 	workspace := t.TempDir()
 	hub := newFakeHub(protocol.WorkspaceBinding{
@@ -1841,8 +2206,10 @@ func TestManagerLeasesRenewsReleasesAndWritesLongOutputArtifact(t *testing.T) {
 	if len(hub.artifacts) != 2 || string(hub.artifacts[1].Data) != longSummary {
 		t.Fatalf("stored artifacts = %+v", hub.artifacts)
 	}
-	if len(hub.progress) != 1 {
-		t.Fatalf("progress was not throttled: %+v", hub.progress)
+	if len(hub.progress) != 2 ||
+		hub.progress[0].Text != managerStartupProgressText ||
+		hub.progress[1].Text != "first progress" {
+		t.Fatalf("startup and throttled progress = %+v", hub.progress)
 	}
 	if len(hub.nativeRefs) != 1 || hub.nativeRefs[0] != "native-a" {
 		t.Fatalf("native refs = %v", hub.nativeRefs)
@@ -1924,6 +2291,7 @@ func TestProgressThrottleUsesInjectedClock(t *testing.T) {
 	now = now.Add(500 * time.Millisecond)
 	sink.OnProgress("too soon")
 	now = now.Add(1200 * time.Millisecond)
+	sink.OnProgress("first")
 	sink.OnProgress("third")
 	hub.mu.Lock()
 	defer hub.mu.Unlock()

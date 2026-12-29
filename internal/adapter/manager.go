@@ -19,6 +19,7 @@ const (
 	defaultReportTimeout        = 10 * time.Second
 	maxChatSummaryBytes         = 4000
 	executionOutputArtifactName = "execution-output.txt"
+	managerStartupProgressText  = "正在思考并处理中…"
 )
 
 // Hub is the neutral execution bridge implemented structurally by core.Hub.
@@ -290,6 +291,10 @@ func (m *Manager) execute(ctx context.Context, handle *runHandle, job protocol.D
 		m.reportFailure(job, "", "INVALID_PERMISSION", "权限档位无效，任务未执行")
 		return
 	}
+	if code, detail := m.activeConflict(m.activeKey(job), job, permission); code != "" {
+		m.reportFailure(job, "", code, detail)
+		return
+	}
 	runner, registered := m.runner(job.ProviderKind)
 	if !registered {
 		m.reportFailure(job, "", "ENGINE_NOT_READY", unsupportedEngineMessage(job.ProviderKind))
@@ -350,6 +355,7 @@ func (m *Manager) execute(ctx context.Context, handle *runHandle, job protocol.D
 		}
 		go m.renewLease(renewCtx, handle, job, execSession, interval)
 	}
+	sink.announceProgress(managerStartupProgressText)
 	spec := DispatchSpec{
 		MissionID: job.MissionID, RunID: job.RunID, OperationID: job.OperationID,
 		SessionID: execSession.SessionID, Slot: job.Slot, ProviderKind: job.ProviderKind,
@@ -380,6 +386,30 @@ func (m *Manager) execute(ctx context.Context, handle *runHandle, job protocol.D
 			sink.OnDone(summary)
 		}
 	}
+}
+
+func (m *Manager) activeConflict(currentKey string, job protocol.DispatchJob, permission PermissionTier) (string, string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for key, other := range m.runs {
+		if key == currentKey || other == nil {
+			continue
+		}
+		if other.job.MissionID == job.MissionID && other.job.Slot == job.Slot {
+			return protocol.CodeSessionBusy, "该角色正在执行上一条任务，请等待完成后再派发"
+		}
+		if permission != PermissionWorkspace && permission != PermissionElevatedOnce {
+			continue
+		}
+		otherPermission, ok := validPermissionTier(other.job.Permission)
+		if !ok || (otherPermission != PermissionWorkspace && otherPermission != PermissionElevatedOnce) {
+			continue
+		}
+		if other.job.WorkspaceKey == job.WorkspaceKey {
+			return protocol.CodeLeaseBusy, "工作区已有执行中的写任务，请稍后重试"
+		}
+	}
+	return "", ""
 }
 
 func cloneHints(hints map[string]string) map[string]string {
@@ -505,6 +535,7 @@ type runSink struct {
 	terminal         bool
 	artifactIDs      []string
 	lastProgress     time.Time
+	lastProgressText string
 	nativeRef        string
 }
 
@@ -557,6 +588,14 @@ func (s *runSink) OnSessionRef(nativeID string) {
 }
 
 func (s *runSink) OnProgress(summary string) {
+	s.emitProgress(summary, true)
+}
+
+func (s *runSink) announceProgress(summary string) {
+	s.emitProgress(summary, false)
+}
+
+func (s *runSink) emitProgress(summary string, throttle bool) {
 	text := strings.TrimSpace(summary)
 	if text == "" {
 		return
@@ -567,11 +606,20 @@ func (s *runSink) OnProgress(summary string) {
 		s.mu.Unlock()
 		return
 	}
-	if !s.lastProgress.IsZero() && now.Sub(s.lastProgress) < s.progressInterval {
+	if text == s.lastProgressText {
 		s.mu.Unlock()
 		return
 	}
-	s.lastProgress = now
+	if throttle && !s.lastProgress.IsZero() && now.Sub(s.lastProgress) < s.progressInterval {
+		s.mu.Unlock()
+		return
+	}
+	s.lastProgressText = text
+	if throttle {
+		s.lastProgress = now
+	} else {
+		s.lastProgress = time.Time{}
+	}
 	s.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), defaultReportTimeout)
 	defer cancel()

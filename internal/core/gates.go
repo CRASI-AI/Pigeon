@@ -1594,6 +1594,16 @@ func (h *Hub) BeginExecution(ctx context.Context, job protocol.DispatchJob) (pro
 			return err
 		}
 		now := h.nowMS()
+		permission := strings.ToLower(strings.TrimSpace(job.Permission))
+		if permission == "workspace" || permission == "elevated_once" {
+			lease, leaseErr := q.GetLease(ctx, job.WorkspaceKey)
+			if leaseErr != nil && !errors.Is(leaseErr, store.ErrNotFound) {
+				return leaseErr
+			}
+			if leaseErr == nil && lease.State == "active" && lease.ExpiresAt > now {
+				return protocol.E(protocol.CodeLeaseBusy, "workspace already has a live writer")
+			}
+		}
 		if err := q.DeactivateSlotSessions(ctx, m.ID, job.Slot, now); err != nil {
 			return err
 		}

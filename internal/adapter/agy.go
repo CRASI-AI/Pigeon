@@ -156,9 +156,10 @@ func (r *AgyRunner) Run(ctx context.Context, spec DispatchSpec, sink EventSink) 
 	permissionDenied := false
 	permissionMessage := ""
 	lastProgressAt := time.Time{}
+	lastProgressText := ""
 	emitProgress := func(text string) {
 		text = strings.TrimSpace(text)
-		if text == "" {
+		if text == "" || text == lastProgressText {
 			return
 		}
 		now := time.Now()
@@ -166,6 +167,7 @@ func (r *AgyRunner) Run(ctx context.Context, spec DispatchSpec, sink EventSink) 
 			return
 		}
 		lastProgressAt = now
+		lastProgressText = text
 		sink.OnProgress(text)
 	}
 	scanner := bufio.NewScanner(proc.stdout)

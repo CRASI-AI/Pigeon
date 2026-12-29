@@ -110,6 +110,201 @@ final class WorkspaceDispatchTests: XCTestCase {
         )
     }
 
+    private func streamMessage(
+        id: String,
+        kind: String,
+        authorID: String,
+        sessionID: String? = nil,
+        progressText: String? = nil,
+        outcome: String? = nil,
+        chatText: String? = nil,
+        dispatchSlot: String? = nil
+    ) -> MessageView {
+        let body: JSONValue
+        switch kind {
+        case PigeonMessageKind.reportProgress:
+            body = .object([
+                "kind": .string("progress"),
+                "phase": .string("执行"),
+                "text": .string(progressText ?? ""),
+            ])
+        case PigeonMessageKind.reportDone:
+            body = .object([
+                "kind": .string("done"),
+                "outcome": .string(outcome ?? ""),
+                "artifact_ids": .array([]),
+            ])
+        case PigeonMessageKind.commandDispatch:
+            body = .object([
+                "run_id": .string("run_\(id)"),
+                "operation_id": .string("op_\(id)"),
+                "slot": .string(dispatchSlot ?? authorID),
+                "objective_ref": .string("objective:dispatch"),
+            ])
+        default:
+            body = .object(["text": .string(chatText ?? "")])
+        }
+        return MessageView(
+            id: id, missionID: "mis_alpha", runID: nil, sessionID: sessionID,
+            turnID: nil, authorID: authorID, kind: kind, body: body,
+            entityRef: nil, replyTo: nil, opID: nil,
+            createdAt: "2026-12-29T10:00:00Z"
+        )
+    }
+
+    func testMessageStreamProjectionHidesHistoricalProgressAfterDone() {
+        let sessions = [makeSession(slot: "executor")]
+        var history = [
+            streamMessage(
+                id: "msg_user", kind: PigeonMessageKind.chatHuman,
+                authorID: "device:mac", chatText: "开始"
+            )
+        ]
+        for index in 1...6 {
+            history.append(
+                streamMessage(
+                    id: "msg_progress_\(index)",
+                    kind: PigeonMessageKind.reportProgress,
+                    authorID: "executor",
+                    sessionID: sessions[0].id,
+                    progressText: "Antigravity 正在生成答复…"
+                )
+            )
+        }
+        history.append(
+            streamMessage(
+                id: "msg_done", kind: PigeonMessageKind.reportDone,
+                authorID: "executor", sessionID: sessions[0].id,
+                outcome: "正式答复"
+            )
+        )
+        let visible = MessageStreamProjection.visibleMessages(
+            from: history, sessions: sessions
+        )
+        XCTAssertEqual(visible.map(\.id), ["msg_user", "msg_done"])
+        XCTAssertEqual(history.count, 8, "projection must not mutate or delete stored messages")
+    }
+
+    func testMessageStreamProjectionKeepsOnlyLatestProgressWhileRunning() {
+        let sessions = [
+            makeSession(slot: "executor"),
+            makeSession(slot: "orchestrator"),
+        ]
+        let messages = [
+            streamMessage(
+                id: "p1", kind: PigeonMessageKind.reportProgress,
+                authorID: "executor", sessionID: sessions[0].id,
+                progressText: "正在思考并处理中…"
+            ),
+            streamMessage(
+                id: "p2", kind: PigeonMessageKind.reportProgress,
+                authorID: "executor", sessionID: sessions[0].id,
+                progressText: "Antigravity 正在生成答复…"
+            ),
+            streamMessage(
+                id: "brain_progress", kind: PigeonMessageKind.reportProgress,
+                authorID: "orchestrator", sessionID: sessions[1].id,
+                progressText: "大脑正在分析"
+            ),
+            streamMessage(
+                id: "p3", kind: PigeonMessageKind.reportProgress,
+                authorID: "executor", sessionID: sessions[0].id,
+                progressText: "正在收尾"
+            ),
+        ]
+        let visible = MessageStreamProjection.visibleMessages(
+            from: messages, sessions: sessions
+        )
+        XCTAssertEqual(visible.map(\.id), ["brain_progress", "p3"])
+    }
+
+    func testMessageStreamProjectionResetsOnDispatchAndMatchesRoles() {
+        let sessions = [
+            makeSession(slot: "executor"),
+            makeSession(slot: "orchestrator"),
+        ]
+        let messages = [
+            streamMessage(
+                id: "p_old", kind: PigeonMessageKind.reportProgress,
+                authorID: "executor", sessionID: sessions[0].id,
+                progressText: "旧任务的临时提示"
+            ),
+            streamMessage(
+                id: "dispatch_new", kind: PigeonMessageKind.commandDispatch,
+                authorID: "device:mac", dispatchSlot: "executor"
+            ),
+            streamMessage(
+                id: "p_new", kind: PigeonMessageKind.reportProgress,
+                authorID: "executor", sessionID: sessions[0].id,
+                progressText: "新任务的临时提示"
+            ),
+            streamMessage(
+                id: "p_brain", kind: PigeonMessageKind.reportProgress,
+                authorID: "orchestrator", sessionID: sessions[1].id,
+                progressText: "大脑进度"
+            ),
+            streamMessage(
+                id: "done_brain", kind: PigeonMessageKind.reportDone,
+                authorID: "orchestrator", sessionID: sessions[1].id,
+                outcome: "大脑答复"
+            ),
+            streamMessage(
+                id: "p_reviewer", kind: PigeonMessageKind.reportProgress,
+                authorID: "reviewer", progressText: "评审进度"
+            ),
+            streamMessage(
+                id: "done_executor", kind: PigeonMessageKind.reportDone,
+                authorID: "executor", outcome: "执行官答复"
+            ),
+        ]
+        let visible = MessageStreamProjection.visibleMessages(
+            from: messages, sessions: sessions
+        )
+        XCTAssertEqual(
+            visible.map(\.id),
+            ["dispatch_new", "done_brain", "p_reviewer", "done_executor"]
+        )
+    }
+
+    func testMessageStreamProjectionShowsProgressAfterEarlierDone() {
+        let sessions = [makeSession(slot: "executor")]
+        let messages = [
+            streamMessage(
+                id: "p1", kind: PigeonMessageKind.reportProgress,
+                authorID: "executor", sessionID: sessions[0].id,
+                progressText: "第一轮"
+            ),
+            streamMessage(
+                id: "d1", kind: PigeonMessageKind.reportDone,
+                authorID: "executor", sessionID: sessions[0].id,
+                outcome: "第一轮答复"
+            ),
+            streamMessage(
+                id: "p2", kind: PigeonMessageKind.reportProgress,
+                authorID: "executor", sessionID: sessions[0].id,
+                progressText: "第二轮"
+            ),
+        ]
+        let visible = MessageStreamProjection.visibleMessages(
+            from: messages, sessions: sessions
+        )
+        XCTAssertEqual(visible.map(\.id), ["d1", "p2"])
+
+        let completed = messages + [
+            streamMessage(
+                id: "d2", kind: PigeonMessageKind.reportDone,
+                authorID: "executor", sessionID: sessions[0].id,
+                outcome: "第二轮答复"
+            )
+        ]
+        XCTAssertEqual(
+            MessageStreamProjection.visibleMessages(
+                from: completed, sessions: sessions
+            ).map(\.id),
+            ["d1", "d2"]
+        )
+    }
+
     func testSnapshotAndEventsMaintainWorkspaceBindings() throws {
         let bindingJSON = Fixtures.jsonValue(binding(rev: 2))
         let encoded = try String(data: JSONEncoder().encode(bindingJSON), encoding: .utf8) ?? "{}"
@@ -1761,6 +1956,145 @@ final class WorkspaceDispatchTests: XCTestCase {
         )
         XCTAssertNil(offline)
         continuation.finish()
+    }
+
+    func testReportDoneArtifactIDsAreTrimmedFilteredAndDeduplicated() {
+        func reportDone(kind: String = PigeonMessageKind.reportDone, ids: [String]) -> MessageView {
+            MessageView(
+                id: "msg_report_done_artifacts", missionID: "mis_alpha", runID: nil,
+                sessionID: nil, turnID: nil, authorID: "reviewer", kind: kind,
+                body: .object([
+                    "kind": .string("done"),
+                    "outcome": .string("截断正文\n…全文见只读产物卡"),
+                    "artifact_ids": .array(ids.map { id in .string(id) }),
+                ]),
+                entityRef: nil, replyTo: nil, opID: nil,
+                createdAt: "2026-12-29T10:00:00Z"
+            )
+        }
+
+        let message = reportDone(ids: [
+            "  art_first  ",
+            "",
+            " \n\t ",
+            "art_second",
+            "art_first",
+            "\nart_second\n",
+            "art_third",
+        ])
+        XCTAssertEqual(
+            ReportDoneArtifacts.normalizedIDs(for: message),
+            ["art_first", "art_second", "art_third"]
+        )
+        XCTAssertTrue(
+            ReportDoneArtifacts.normalizedIDs(for: reportDone(ids: ["", "   "])).isEmpty
+        )
+        XCTAssertTrue(
+            ReportDoneArtifacts.normalizedIDs(
+                for: reportDone(kind: PigeonMessageKind.chatHuman, ids: ["art_first"])
+            ).isEmpty
+        )
+
+        let missingIDs = MessageView(
+            id: "msg_report_done_legacy", missionID: "mis_alpha", runID: nil,
+            sessionID: nil, turnID: nil, authorID: "reviewer",
+            kind: PigeonMessageKind.reportDone,
+            body: .object([
+                "kind": .string("done"),
+                "outcome": .string("旧格式正文"),
+            ]),
+            entityRef: nil, replyTo: nil, opID: nil,
+            createdAt: "2026-12-29T10:00:00Z"
+        )
+        XCTAssertTrue(ReportDoneArtifacts.normalizedIDs(for: missingIDs).isEmpty)
+    }
+
+    func testArtifactPreviewLimitsStartAtDefaultAndExpandToBackendCap() {
+        XCTAssertEqual(ArtifactPreviewLimits.initialMaxBytes, 256 * 1024)
+        XCTAssertEqual(ArtifactPreviewLimits.maximumMaxBytes, 1024 * 1024)
+        XCTAssertEqual(
+            ArtifactPreviewLimits.nextMaxBytes(
+                current: 64 * 1024, truncated: true
+            ),
+            ArtifactPreviewLimits.initialMaxBytes
+        )
+        XCTAssertEqual(
+            ArtifactPreviewLimits.nextMaxBytes(
+                current: ArtifactPreviewLimits.initialMaxBytes, truncated: true
+            ),
+            ArtifactPreviewLimits.maximumMaxBytes
+        )
+        XCTAssertNil(
+            ArtifactPreviewLimits.nextMaxBytes(
+                current: ArtifactPreviewLimits.initialMaxBytes, truncated: false
+            )
+        )
+        XCTAssertNil(
+            ArtifactPreviewLimits.nextMaxBytes(
+                current: ArtifactPreviewLimits.maximumMaxBytes, truncated: true
+            )
+        )
+        XCTAssertNil(
+            ArtifactPreviewLimits.nextMaxBytes(
+                current: ArtifactPreviewLimits.maximumMaxBytes, truncated: false
+            )
+        )
+    }
+
+    func testArtifactPreviewExpansionRequestsBackendDefaultThenCap() async throws {
+        let http = FakeHTTPTransport()
+        http.snapshotHandler = { Fixtures.snapshot() }
+        http.messagesHandler = { _, _ in Fixtures.emptyMessageList() }
+        http.eventsHandler = { after, _ in Fixtures.emptyEvents(after: after) }
+        http.quotasHandler = { Fixtures.emptyQuotaList() }
+        var requestedMaxBytes: [Int?] = []
+        http.artifactHandler = { artifactID, maxBytes in
+            requestedMaxBytes.append(maxBytes)
+            return ArtifactPreview(
+                v: "0.1", artifactID: artifactID, missionID: "mis_alpha",
+                mediaType: "text/markdown", digest: Fixtures.digestA,
+                bytes: 700_000, preview: "# 预览片段",
+                previewBytes: 16, previewSHA256: Fixtures.digestB,
+                truncated: (maxBytes ?? 0) < 700_000
+            )
+        }
+        let ws = FakeWSStreaming()
+        let (stream, continuation) = AsyncThrowingStream<PigeonWSFrame, Error>.makeStream()
+        continuation.yield(helloFrame())
+        ws.queued = [stream]
+        let store = PigeonStore(
+            http: http, ws: ws,
+            tokenStore: InMemoryTokenStore(initial: "token-artifact-limits"),
+            profileStore: InMemoryProfileStore(baseURL: baseURL, device: device())
+        )
+        await store.restore()
+        let online = await waitFor { store.connectionState == .online }
+        XCTAssertTrue(online)
+
+        let initialPreview = await store.loadArtifactPreview(
+            artifactID: "art_preview", maxBytes: ArtifactPreviewLimits.initialMaxBytes
+        )
+        let initial = try XCTUnwrap(initialPreview)
+        XCTAssertTrue(initial.truncated)
+        let nextMaxBytes = try XCTUnwrap(
+            ArtifactPreviewLimits.nextMaxBytes(
+                current: ArtifactPreviewLimits.initialMaxBytes,
+                truncated: initial.truncated
+            )
+        )
+        let expandedPreview = await store.loadArtifactPreview(
+            artifactID: "art_preview", maxBytes: nextMaxBytes
+        )
+        let expanded = try XCTUnwrap(expandedPreview)
+        XCTAssertFalse(expanded.truncated)
+        XCTAssertEqual(
+            requestedMaxBytes,
+            [ArtifactPreviewLimits.initialMaxBytes, ArtifactPreviewLimits.maximumMaxBytes]
+        )
+        XCTAssertNil(store.lastArtifactError)
+
+        continuation.finish()
+        store.unpairLocal()
     }
 }
 

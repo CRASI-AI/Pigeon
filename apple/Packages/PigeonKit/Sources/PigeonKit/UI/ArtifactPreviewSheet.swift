@@ -7,6 +7,18 @@ enum ArtifactPreviewMarkdownMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum ArtifactPreviewLimits {
+    static let initialMaxBytes = 256 * 1024
+    static let maximumMaxBytes = 1024 * 1024
+
+    static func nextMaxBytes(current: Int, truncated: Bool) -> Int? {
+        guard truncated else { return nil }
+        if current < initialMaxBytes { return initialMaxBytes }
+        if current < maximumMaxBytes { return maximumMaxBytes }
+        return nil
+    }
+}
+
 enum ArtifactPreviewPresentation {
     static func supportsMarkdownRendering(
         mediaType: String,
@@ -137,8 +149,10 @@ struct ArtifactPreviewSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var preview: ArtifactPreview?
     @State private var loading = true
+    @State private var loadingMore = false
     @State private var errorText: String?
     @State private var markdownMode: ArtifactPreviewMarkdownMode = .rendered
+    @State private var loadedMaxBytes = ArtifactPreviewLimits.initialMaxBytes
 
     init(
         store: PigeonStore,
@@ -156,8 +170,10 @@ struct ArtifactPreviewSheet: View {
         self.onForwardCode = onForwardCode
         self._preview = State(initialValue: nil)
         self._loading = State(initialValue: true)
+        self._loadingMore = State(initialValue: false)
         self._errorText = State(initialValue: nil)
         self._markdownMode = State(initialValue: .rendered)
+        self._loadedMaxBytes = State(initialValue: ArtifactPreviewLimits.initialMaxBytes)
     }
 
     var body: some View {
@@ -188,13 +204,48 @@ struct ArtifactPreviewSheet: View {
         .task(id: artifactID) { await load() }
     }
 
+    @MainActor
     private func load() async {
+        let requestedArtifactID = artifactID
         loading = true
+        loadingMore = false
         errorText = nil
         markdownMode = .rendered
-        preview = await store.loadArtifactPreview(artifactID: artifactID, maxBytes: 64 * 1024)
+        preview = nil
+        loadedMaxBytes = ArtifactPreviewLimits.initialMaxBytes
+        let result = await store.loadArtifactPreview(
+            artifactID: requestedArtifactID,
+            maxBytes: ArtifactPreviewLimits.initialMaxBytes
+        )
+        guard !Task.isCancelled, requestedArtifactID == artifactID else { return }
+        preview = result
         if preview == nil { errorText = store.lastArtifactError ?? "无法加载产物预览" }
         loading = false
+    }
+
+    @MainActor
+    private func loadMore() async {
+        guard let current = preview,
+              let nextMaxBytes = ArtifactPreviewLimits.nextMaxBytes(
+                  current: loadedMaxBytes,
+                  truncated: current.truncated
+              ),
+              !loadingMore else { return }
+        let requestedArtifactID = artifactID
+        loadingMore = true
+        errorText = nil
+        let result = await store.loadArtifactPreview(
+            artifactID: requestedArtifactID,
+            maxBytes: nextMaxBytes
+        )
+        guard requestedArtifactID == artifactID else { return }
+        if let result {
+            preview = result
+            loadedMaxBytes = nextMaxBytes
+        } else {
+            errorText = store.lastArtifactError ?? "无法加载更多产物内容"
+        }
+        loadingMore = false
     }
 
     @ViewBuilder
@@ -202,6 +253,10 @@ struct ArtifactPreviewSheet: View {
         let markdownCapable = ArtifactPreviewPresentation.supportsMarkdownRendering(
             mediaType: preview.mediaType,
             content: preview.preview
+        )
+        let nextMaxBytes = ArtifactPreviewLimits.nextMaxBytes(
+            current: loadedMaxBytes,
+            truncated: preview.truncated
         )
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
@@ -246,9 +301,46 @@ struct ArtifactPreviewSheet: View {
                         .foregroundStyle(.secondary)
                 }
                 if preview.truncated {
-                    Label("预览已截断 · 仅显示服务端返回的开头部分", systemImage: "scissors")
-                        .font(.callout)
-                        .foregroundStyle(.orange)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Label("预览已截断 · 仅显示服务端返回的开头部分", systemImage: "scissors")
+                            .font(.callout)
+                            .foregroundStyle(.orange)
+                        if let nextMaxBytes {
+                            Button {
+                                Task { await loadMore() }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    if loadingMore {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                    } else {
+                                        Image(systemName: "arrow.down.circle")
+                                    }
+                                    Text(
+                                        "加载更多（最多 \(HumanPresentation.byteCountText(Int64(nextMaxBytes)))）"
+                                    )
+                                    .font(.caption.weight(.semibold))
+                                }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(loadingMore)
+                            .accessibilityLabel("加载更多只读预览")
+                            .help(
+                                "将预览上限提高到 \(HumanPresentation.byteCountText(Int64(nextMaxBytes)))"
+                            )
+                        } else {
+                            Label(
+                                "已达 \(HumanPresentation.byteCountText(Int64(ArtifactPreviewLimits.maximumMaxBytes))) 预览上限",
+                                systemImage: "info.circle"
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                if let errorText, !errorText.isEmpty {
+                    ErrorLine(text: errorText)
                 }
                 Divider()
                 // Markdown rendering uses Pigeon's safe value-type parser;
