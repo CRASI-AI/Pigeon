@@ -1246,7 +1246,7 @@ final class PigeonStoreTests: XCTestCase {
                 "events=\(eventsAfter) state=\(store.connectionState) " +
                 "error=\(store.lastErrorMessage ?? "nil")"
         )
-        XCTAssertFalse(store.messages(for: "mis_alpha").contains { $0.id == "msg_done" })
+        XCTAssertFalse(store.messages(for: "mis_alpha").contains { message in message.id == "msg_done" })
         XCTAssertTrue(store.hasLoadedMessages(for: "mis_alpha"))
 
         let (resumeStream, resumeContinuation) = AsyncThrowingStream<PigeonWSFrame, Error>.makeStream()
@@ -1254,7 +1254,7 @@ final class PigeonStoreTests: XCTestCase {
         ws.queued = [resumeStream]
         await store.resumeFromForeground()
         let recovered = await waitFor {
-            store.messages(for: "mis_alpha").contains { $0.id == "msg_done" }
+            store.messages(for: "mis_alpha").contains { message in message.id == "msg_done" }
         }
         XCTAssertTrue(recovered)
         XCTAssertEqual(http.messageCalls, 3)
