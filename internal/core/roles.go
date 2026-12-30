@@ -37,6 +37,7 @@ type roleFields struct {
 	DefaultModel           string
 	DefaultReasoningEffort string
 	DefaultPermission      string
+	DefaultSessionMode     string
 }
 
 func normalizedRoleFields(cmd protocol.DeviceCommand) (roleFields, *protocol.Error) {
@@ -81,9 +82,17 @@ func normalizedRoleFields(cmd protocol.DeviceCommand) (roleFields, *protocol.Err
 		return roleFields{}, protocol.E(protocol.CodeInvalidArgument,
 			"default_permission must be empty, readonly, workspace, or elevated_once")
 	}
+	sessionMode := strings.ToLower(strings.TrimSpace(cmd.DefaultSessionMode))
+	switch sessionMode {
+	case "", "resume", "new":
+	default:
+		return roleFields{}, protocol.E(protocol.CodeInvalidArgument,
+			"default_session_mode must be empty, resume, or new")
+	}
 	return roleFields{
 		DisplayName: name, Description: description, ColorToken: color, ProviderKind: engine,
 		DefaultModel: model, DefaultReasoningEffort: effort, DefaultPermission: permission,
+		DefaultSessionMode: sessionMode,
 	}, nil
 }
 
@@ -92,8 +101,9 @@ func roleProfileView(r store.RoleProfile) protocol.RoleProfile {
 		Slot: r.Slot, DisplayName: r.DisplayName, Description: r.Description,
 		ColorToken: r.ColorToken, ProviderKind: r.ProviderKind, SortOrder: r.SortOrder,
 		DefaultModel: r.DefaultModel, DefaultReasoningEffort: r.DefaultReasoningEffort,
-		DefaultPermission: r.DefaultPermission,
-		Enabled:           r.Enabled, Rev: r.Rev,
+		DefaultPermission:  r.DefaultPermission,
+		DefaultSessionMode: r.DefaultSessionMode,
+		Enabled:            r.Enabled, Rev: r.Rev,
 		CreatedAt: nowRFC(r.CreatedAt), UpdatedAt: nowRFC(r.UpdatedAt),
 	}
 }
@@ -161,6 +171,7 @@ func (h *Hub) commandUpsertRole(ctx context.Context, deviceID string, cmd protoc
 			row.DefaultModel = fields.DefaultModel
 			row.DefaultReasoningEffort = fields.DefaultReasoningEffort
 			row.DefaultPermission = fields.DefaultPermission
+			row.DefaultSessionMode = fields.DefaultSessionMode
 			if cmd.SortOrder != nil {
 				row.SortOrder = *cmd.SortOrder
 			}
@@ -188,8 +199,9 @@ func (h *Hub) commandUpsertRole(ctx context.Context, deviceID string, cmd protoc
 				Slot: cmd.Slot, DisplayName: fields.DisplayName, Description: fields.Description,
 				ColorToken: fields.ColorToken, ProviderKind: fields.ProviderKind,
 				DefaultModel: fields.DefaultModel, DefaultReasoningEffort: fields.DefaultReasoningEffort,
-				DefaultPermission: fields.DefaultPermission,
-				SortOrder:         sortOrder, Enabled: enabled, Rev: 1, CreatedAt: now, UpdatedAt: now,
+				DefaultPermission:  fields.DefaultPermission,
+				DefaultSessionMode: fields.DefaultSessionMode,
+				SortOrder:          sortOrder, Enabled: enabled, Rev: 1, CreatedAt: now, UpdatedAt: now,
 			}
 			if err := q.InsertRole(ctx, row); err != nil {
 				return err
@@ -304,7 +316,8 @@ func (h *Hub) EnsureDefaultRoles(ctx context.Context, seeds []RoleProfile) error
 			Slot: seed.Slot, DisplayName: seed.DisplayName, Description: seed.Description,
 			ColorToken: seed.ColorToken, ProviderKind: seed.ProviderKind,
 			DefaultModel: seed.DefaultModel, DefaultReasoningEffort: seed.DefaultReasoningEffort,
-			DefaultPermission: seed.DefaultPermission,
+			DefaultPermission:  seed.DefaultPermission,
+			DefaultSessionMode: seed.DefaultSessionMode,
 		})
 		if pe != nil {
 			return pe
@@ -317,8 +330,9 @@ func (h *Hub) EnsureDefaultRoles(ctx context.Context, seeds []RoleProfile) error
 			Slot: seed.Slot, DisplayName: fields.DisplayName, Description: fields.Description,
 			ColorToken: fields.ColorToken, ProviderKind: fields.ProviderKind,
 			DefaultModel: fields.DefaultModel, DefaultReasoningEffort: fields.DefaultReasoningEffort,
-			DefaultPermission: fields.DefaultPermission,
-			SortOrder:         seed.SortOrder, Enabled: seed.Enabled, Rev: 1,
+			DefaultPermission:  fields.DefaultPermission,
+			DefaultSessionMode: fields.DefaultSessionMode,
+			SortOrder:          seed.SortOrder, Enabled: seed.Enabled, Rev: 1,
 		})
 	}
 

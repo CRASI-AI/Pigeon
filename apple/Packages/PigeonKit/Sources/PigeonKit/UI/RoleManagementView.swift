@@ -130,6 +130,9 @@ struct RoleManagementView: View {
             .padding()
         }
         .navigationTitle("角色管理")
+        .task {
+            await store.loadEngineCatalog()
+        }
         .sheet(item: $editorContext) { context in
             RoleEditorSheet(store: store, original: context.role)
         }
@@ -208,7 +211,8 @@ struct RoleManagementView: View {
                 expectedRev: role.rev,
                 defaultModel: role.defaultModel,
                 defaultReasoningEffort: role.defaultReasoningEffort,
-                defaultPermission: role.defaultPermission
+                defaultPermission: role.defaultPermission,
+                defaultSessionMode: role.defaultSessionMode
             )
             if !saved { return }
         }
@@ -239,6 +243,9 @@ private struct RoleManagementCard: View {
         }
         if let permission = role.defaultPermissionTier {
             parts.append("权限 \(permission.displayName)")
+        }
+        if let sessionMode = role.defaultSessionModeValue {
+            parts.append("会话 \(sessionMode == .new ? "新开" : "续接")")
         }
         return parts.isEmpty ? "默认执行：跟随引擎与工作区" : "默认执行：" + parts.joined(separator: " · ")
     }
@@ -331,6 +338,7 @@ private struct RoleEditorSheet: View {
     @State private var defaultModel: String
     @State private var defaultReasoningEffort: String
     @State private var defaultPermission: String
+    @State private var defaultSessionMode: String
     @State private var enabled: Bool
     @State private var slot: String
     @State private var showAdvanced: Bool
@@ -351,6 +359,10 @@ private struct RoleEditorSheet: View {
         let permission = original?.defaultPermission ?? ""
         let validPermissions = ["", "readonly", "workspace", "elevated_once"]
         _defaultPermission = State(initialValue: validPermissions.contains(permission) ? permission : "")
+        let sessionMode = original?.defaultSessionMode ?? ""
+        _defaultSessionMode = State(
+            initialValue: RoleSessionMode(rawValue: sessionMode)?.rawValue ?? ""
+        )
         _enabled = State(initialValue: original?.enabled ?? true)
         _slot = State(initialValue: original?.slot ?? Self.makeSlot())
         _showAdvanced = State(initialValue: false)
@@ -363,9 +375,12 @@ private struct RoleEditorSheet: View {
 
     var body: some View {
         #if os(macOS)
-        content.frame(minWidth: 560, idealWidth: 620, minHeight: 600, idealHeight: 680)
+        content
+            .frame(minWidth: 560, idealWidth: 620, minHeight: 600, idealHeight: 680)
+            .task { await store.loadEngineCatalog() }
         #else
         content
+            .task { await store.loadEngineCatalog() }
         #endif
     }
 
@@ -386,40 +401,40 @@ private struct RoleEditorSheet: View {
         store.engineCatalogEntry(for: providerKind)
     }
 
-    private var selectedModelOption: EngineModelOption? {
-        let current = defaultModel.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !current.isEmpty, let entry = selectedCatalogEntry else { return nil }
-        return entry.models.first(where: { option in option.id == current })
-    }
-
     private var roleModelOptions: [EngineModelOption] {
         guard let entry = selectedCatalogEntry, entry.supportsModel else { return [] }
         return entry.models
     }
 
+    private var selectedModelID: String? {
+        let current = defaultModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        return current.isEmpty ? nil : current
+    }
+
+    private var roleEffortAvailability: RoleEffortAvailability? {
+        selectedCatalogEntry?.effortAvailability(selectedModelID: selectedModelID)
+    }
+
     private var roleEffortOptions: [String] {
-        guard let entry = selectedCatalogEntry, entry.supportsEffort else { return [] }
-        if let model = selectedModelOption {
-            if let efforts = model.efforts {
-                return efforts
-            }
-            if entry.provider.lowercased() == "agy", model.defaultEffort == nil {
-                return []
-            }
-        }
-        return entry.defaultEfforts ?? []
+        roleEffortAvailability?.options ?? []
     }
 
     private var showsDefaultEffortControl: Bool {
-        guard let entry = selectedCatalogEntry, entry.supportsEffort else { return false }
-        if let model = selectedModelOption {
-            if let efforts = model.efforts {
-                if efforts.isEmpty { return false }
-            } else if entry.provider.lowercased() == "agy", model.defaultEffort == nil {
-                return false
-            }
+        roleEffortAvailability?.canChoose ?? false
+    }
+
+    private var defaultEffortReadOnlyHint: String {
+        if let availability = roleEffortAvailability, !availability.canChoose {
+            return availability.readOnlyHint ?? "当前引擎沿用默认推理配置"
         }
-        return !roleEffortOptions.isEmpty
+        if selectedCatalogEntry == nil {
+            let current = providerKind.trimmingCharacters(in: .whitespacesAndNewlines)
+            if current.isEmpty {
+                return "未绑定引擎时沿用默认推理配置"
+            }
+            return "当前引擎沿用默认推理配置"
+        }
+        return ""
     }
 
     @ViewBuilder
@@ -462,6 +477,11 @@ private struct RoleEditorSheet: View {
                         .tag(current)
                 }
             }
+        } else {
+            Text(defaultEffortReadOnlyHint)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .accessibilityLabel(defaultEffortReadOnlyHint)
         }
     }
 
@@ -515,14 +535,17 @@ private struct RoleEditorSheet: View {
 
                 Section("默认执行配置") {
                     defaultModelControl
-                    if showsDefaultEffortControl {
-                        defaultEffortControl
-                    }
+                    defaultEffortControl
                     Picker("默认授权档位", selection: $defaultPermission) {
                         Text("跟随工作区默认").tag("")
                         Text(WorkspacePermissionTier.readonly.displayName).tag("readonly")
                         Text(WorkspacePermissionTier.workspace.displayName).tag("workspace")
                         Text(WorkspacePermissionTier.elevatedOnce.displayName).tag("elevated_once")
+                    }
+                    Picker("默认会话续接", selection: $defaultSessionMode) {
+                        Text("跟随系统默认（优先续接）").tag("")
+                        Text("续接已有会话").tag(RoleSessionMode.resume.rawValue)
+                        Text("每次新开会话").tag(RoleSessionMode.new.rawValue)
                     }
                     Text("角色默认值会用于该角色在所有议题中的派发；在议题输入栏单独选择后会按议题记住，未单独选择时自动沿用这里的默认值。")
                         .font(.caption)
@@ -696,7 +719,8 @@ private struct RoleEditorSheet: View {
                 expectedRev: original?.rev ?? 0,
                 defaultModel: model,
                 defaultReasoningEffort: effort,
-                defaultPermission: defaultPermission
+                defaultPermission: defaultPermission,
+                defaultSessionMode: defaultSessionMode
             )
             saving = false
             if ok {

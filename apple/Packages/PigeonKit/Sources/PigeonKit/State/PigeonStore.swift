@@ -351,6 +351,18 @@ public final class PigeonStore: ObservableObject {
         return setMissionRolePreference(preference, missionID: missionID, slot: slot)
     }
 
+    @discardableResult
+    public func setMissionRoleSessionMode(
+        missionID: String,
+        slot: String,
+        sessionMode: RoleSessionMode?
+    ) -> MissionRoleExecutionPreference? {
+        var preference = missionRolePreference(missionID: missionID, slot: slot)
+            ?? MissionRoleExecutionPreference()
+        preference.sessionMode = sessionMode?.rawValue ?? ""
+        return setMissionRolePreference(preference, missionID: missionID, slot: slot)
+    }
+
     // MARK: Session lifecycle
 
     /// Restore a previous pairing (Keychain token + non-secret profile). The
@@ -1261,7 +1273,8 @@ public final class PigeonStore: ObservableObject {
         expectedRev: Int64? = nil,
         defaultModel: String = "",
         defaultReasoningEffort: String = "",
-        defaultPermission: String = ""
+        defaultPermission: String = "",
+        defaultSessionMode: String = ""
     ) async -> Bool {
         lastCommandErrorMessage = nil
         do {
@@ -1278,6 +1291,8 @@ public final class PigeonStore: ObservableObject {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedDefaultPermission = defaultPermission
             .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let trimmedDefaultSessionMode = defaultSessionMode
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         isMutatingRole = true
         defer { isMutatingRole = false }
         let command = DeviceCommand(
@@ -1287,7 +1302,8 @@ public final class PigeonStore: ObservableObject {
             sortOrder: sortOrder, enabled: enabled,
             defaultModel: trimmedDefaultModel.isEmpty ? nil : trimmedDefaultModel,
             defaultReasoningEffort: trimmedDefaultEffort.isEmpty ? nil : trimmedDefaultEffort,
-            defaultPermission: trimmedDefaultPermission.isEmpty ? nil : trimmedDefaultPermission
+            defaultPermission: trimmedDefaultPermission.isEmpty ? nil : trimmedDefaultPermission,
+            defaultSessionMode: trimmedDefaultSessionMode.isEmpty ? nil : trimmedDefaultSessionMode
         )
         do {
             let response = try await http.command(command)

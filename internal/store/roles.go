@@ -18,6 +18,7 @@ type RoleProfile struct {
 	DefaultModel           string
 	DefaultReasoningEffort string
 	DefaultPermission      string
+	DefaultSessionMode     string
 	SortOrder              int
 	Enabled                bool
 	Rev                    int64
@@ -26,7 +27,7 @@ type RoleProfile struct {
 }
 
 const roleProfileCols = `slot, display_name, description, color_token, provider_kind,
-	default_model, default_reasoning_effort, default_permission,
+	default_model, default_reasoning_effort, default_permission, default_session_mode,
 	sort_order, enabled, rev, created_at, updated_at`
 
 func scanRoleProfile(s scanner) (RoleProfile, error) {
@@ -34,7 +35,7 @@ func scanRoleProfile(s scanner) (RoleProfile, error) {
 	var enabled int
 	err := s.Scan(
 		&r.Slot, &r.DisplayName, &r.Description, &r.ColorToken, &r.ProviderKind,
-		&r.DefaultModel, &r.DefaultReasoningEffort, &r.DefaultPermission,
+		&r.DefaultModel, &r.DefaultReasoningEffort, &r.DefaultPermission, &r.DefaultSessionMode,
 		&r.SortOrder, &enabled, &r.Rev, &r.CreatedAt, &r.UpdatedAt,
 	)
 	r.Enabled = enabled != 0
@@ -80,11 +81,11 @@ func roleEnabledInt(enabled bool) int {
 func (q *Queries) InsertRole(ctx context.Context, r RoleProfile) error {
 	_, err := q.tx.ExecContext(ctx,
 		`INSERT INTO role_profiles(slot, display_name, description, color_token, provider_kind,
-		   default_model, default_reasoning_effort, default_permission,
+		   default_model, default_reasoning_effort, default_permission, default_session_mode,
 		   sort_order, enabled, rev, created_at, updated_at)
-		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		r.Slot, r.DisplayName, r.Description, r.ColorToken, r.ProviderKind,
-		r.DefaultModel, r.DefaultReasoningEffort, r.DefaultPermission,
+		r.DefaultModel, r.DefaultReasoningEffort, r.DefaultPermission, r.DefaultSessionMode,
 		r.SortOrder, roleEnabledInt(r.Enabled), r.Rev, r.CreatedAt, r.UpdatedAt)
 	return err
 }
@@ -92,10 +93,10 @@ func (q *Queries) InsertRole(ctx context.Context, r RoleProfile) error {
 func (q *Queries) UpdateRole(ctx context.Context, r RoleProfile) error {
 	res, err := q.tx.ExecContext(ctx,
 		`UPDATE role_profiles SET display_name=?, description=?, color_token=?, provider_kind=?,
-		   default_model=?, default_reasoning_effort=?, default_permission=?,
+		   default_model=?, default_reasoning_effort=?, default_permission=?, default_session_mode=?,
 		   sort_order=?, enabled=?, rev=?, updated_at=? WHERE slot=?`,
 		r.DisplayName, r.Description, r.ColorToken, r.ProviderKind,
-		r.DefaultModel, r.DefaultReasoningEffort, r.DefaultPermission,
+		r.DefaultModel, r.DefaultReasoningEffort, r.DefaultPermission, r.DefaultSessionMode,
 		r.SortOrder, roleEnabledInt(r.Enabled), r.Rev, r.UpdatedAt, r.Slot)
 	if err != nil {
 		return err

@@ -33,7 +33,7 @@ func TestRoleDefaultExecutionConfigPersistsValidatesAndProjects(t *testing.T) {
 		V: protocol.Version, MsgID: "role_defaults_create", Action: protocol.CommandUpsertRole,
 		ExpectedRev: 0, Slot: "alpha", DisplayName: "甲角色",
 		DefaultModel: "  model-alpha  ", DefaultReasoningEffort: " high ",
-		DefaultPermission: " WORKSPACE ",
+		DefaultPermission: " WORKSPACE ", DefaultSessionMode: " RESUME ",
 	}
 	resp, err := e.h.HandleDeviceCommand(ctx, dev.ID, create)
 	if err != nil {
@@ -45,7 +45,8 @@ func TestRoleDefaultExecutionConfigPersistsValidatesAndProjects(t *testing.T) {
 	}
 	if created.DefaultModel != "model-alpha" ||
 		created.DefaultReasoningEffort != "high" ||
-		created.DefaultPermission != "workspace" {
+		created.DefaultPermission != "workspace" ||
+		created.DefaultSessionMode != "resume" {
 		t.Fatalf("created role default execution config = %+v", created)
 	}
 	upserts := roleEventsOfKind(t, e.st, "role.upserted")
@@ -73,6 +74,7 @@ func TestRoleDefaultExecutionConfigPersistsValidatesAndProjects(t *testing.T) {
 	updateAll.DefaultModel = "model-beta"
 	updateAll.DefaultReasoningEffort = "low"
 	updateAll.DefaultPermission = "elevated_once"
+	updateAll.DefaultSessionMode = "new"
 	updatedResp, err := e.h.HandleDeviceCommand(ctx, dev.ID, updateAll)
 	if err != nil {
 		t.Fatalf("update role default execution config: %v", err)
@@ -82,7 +84,8 @@ func TestRoleDefaultExecutionConfigPersistsValidatesAndProjects(t *testing.T) {
 		t.Fatalf("decode updated role: %v", err)
 	}
 	if updated.Rev != 2 || updated.DefaultModel != "model-beta" ||
-		updated.DefaultReasoningEffort != "low" || updated.DefaultPermission != "elevated_once" {
+		updated.DefaultReasoningEffort != "low" || updated.DefaultPermission != "elevated_once" ||
+		updated.DefaultSessionMode != "new" {
 		t.Fatalf("updated role default execution config = %+v", updated)
 	}
 
@@ -92,6 +95,7 @@ func TestRoleDefaultExecutionConfigPersistsValidatesAndProjects(t *testing.T) {
 	clearDefaults.DefaultModel = ""
 	clearDefaults.DefaultReasoningEffort = ""
 	clearDefaults.DefaultPermission = ""
+	clearDefaults.DefaultSessionMode = ""
 	clearedResp, err := e.h.HandleDeviceCommand(ctx, dev.ID, clearDefaults)
 	if err != nil {
 		t.Fatalf("clear role default execution config: %v", err)
@@ -101,7 +105,8 @@ func TestRoleDefaultExecutionConfigPersistsValidatesAndProjects(t *testing.T) {
 		t.Fatalf("decode cleared role: %v", err)
 	}
 	if cleared.Rev != 3 || cleared.DefaultModel != "" ||
-		cleared.DefaultReasoningEffort != "" || cleared.DefaultPermission != "" {
+		cleared.DefaultReasoningEffort != "" || cleared.DefaultPermission != "" ||
+		cleared.DefaultSessionMode != "" {
 		t.Fatalf("cleared role default execution config = %+v", cleared)
 	}
 
@@ -114,6 +119,7 @@ func TestRoleDefaultExecutionConfigPersistsValidatesAndProjects(t *testing.T) {
 		{"effort too long", func(c *protocol.DeviceCommand) { c.DefaultReasoningEffort = strings.Repeat("x", 65) }},
 		{"effort control char", func(c *protocol.DeviceCommand) { c.DefaultReasoningEffort = "high\tlevel" }},
 		{"permission invalid", func(c *protocol.DeviceCommand) { c.DefaultPermission = "admin" }},
+		{"session mode invalid", func(c *protocol.DeviceCommand) { c.DefaultSessionMode = "sometimes" }},
 	}
 	for i, tc := range badCases {
 		cmd := clearDefaults
@@ -130,7 +136,7 @@ func TestRoleDefaultExecutionConfigPersistsValidatesAndProjects(t *testing.T) {
 	seeds := []protocol.RoleProfile{{
 		Slot: "beta", DisplayName: "乙角色", ColorToken: "green", Enabled: true,
 		DefaultModel: "model-gamma", DefaultReasoningEffort: "medium",
-		DefaultPermission: "readonly",
+		DefaultPermission: "readonly", DefaultSessionMode: "new",
 	}}
 	e2 := newTestEnv(t, nil, nil)
 	if err := e2.h.EnsureDefaultRoles(ctx, seeds); err != nil {
@@ -143,7 +149,8 @@ func TestRoleDefaultExecutionConfigPersistsValidatesAndProjects(t *testing.T) {
 	if len(seedSnapshot.Roles) != 1 ||
 		seedSnapshot.Roles[0].DefaultModel != "model-gamma" ||
 		seedSnapshot.Roles[0].DefaultReasoningEffort != "medium" ||
-		seedSnapshot.Roles[0].DefaultPermission != "readonly" {
+		seedSnapshot.Roles[0].DefaultPermission != "readonly" ||
+		seedSnapshot.Roles[0].DefaultSessionMode != "new" {
 		t.Fatalf("seeded role default execution config = %+v", seedSnapshot.Roles)
 	}
 }

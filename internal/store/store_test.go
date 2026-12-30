@@ -460,3 +460,182 @@ func TestSchemaV5RoleDefaultsMigrationPreservesV4Data(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestSchemaV6RoleSessionModeMigrationReplayAndConstraints(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pigeon.db")
+	ctx := context.Background()
+	st, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := WallClock()
+	if err := st.Write(ctx, func(q *Queries) error {
+		return q.InsertRole(ctx, RoleProfile{
+			Slot: "alpha", DisplayName: "审计员", Description: "检查质量",
+			ColorToken: "pink", ProviderKind: "provider-a",
+			DefaultModel: "legacy-model", DefaultReasoningEffort: "high",
+			DefaultPermission: "workspace", DefaultSessionMode: "resume",
+			SortOrder: 2, Enabled: true, Rev: 3, CreatedAt: now, UpdatedAt: now,
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Rebuild role_profiles with the historical v5 column set (no
+	// default_session_mode) while preserving the live row, then reopen as
+	// user_version 5 to apply the additive v6 migration.
+	for _, stmt := range []string{
+		`DROP INDEX IF EXISTS ix_role_profiles_order`,
+		`ALTER TABLE role_profiles RENAME TO role_profiles_v6_backup`,
+		`CREATE TABLE role_profiles (
+			slot TEXT PRIMARY KEY,
+			display_name TEXT NOT NULL CHECK (length(display_name) > 0),
+			description TEXT NOT NULL DEFAULT '',
+			color_token TEXT NOT NULL DEFAULT 'blue',
+			provider_kind TEXT NOT NULL DEFAULT '',
+			default_model TEXT NOT NULL DEFAULT '',
+			default_reasoning_effort TEXT NOT NULL DEFAULT '',
+			default_permission TEXT NOT NULL DEFAULT ''
+				CHECK (default_permission IN ('', 'readonly', 'workspace', 'elevated_once')),
+			sort_order INTEGER NOT NULL DEFAULT 0,
+			enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+			rev INTEGER NOT NULL DEFAULT 1 CHECK (rev >= 1),
+			created_at INTEGER NOT NULL,
+			updated_at INTEGER NOT NULL
+		)`,
+		`INSERT INTO role_profiles(slot, display_name, description, color_token, provider_kind,
+			default_model, default_reasoning_effort, default_permission,
+			sort_order, enabled, rev, created_at, updated_at)
+		 SELECT slot, display_name, description, color_token, provider_kind,
+			default_model, default_reasoning_effort, default_permission,
+			sort_order, enabled, rev, created_at, updated_at FROM role_profiles_v6_backup`,
+		`DROP TABLE role_profiles_v6_backup`,
+		`CREATE INDEX ix_role_profiles_order ON role_profiles(sort_order, slot)`,
+		`PRAGMA user_version = 5`,
+	} {
+		if _, err := st.db.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("prepare v5 fixture: %v", err)
+		}
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	st2, err := Open(ctx, path)
+	if err != nil {
+		t.Fatalf("reopen for v6 migration: %v", err)
+	}
+	var version int
+	if err := st2.db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil || version != 6 {
+		t.Fatalf("user_version = %d err=%v, want 6", version, err)
+	}
+	rows, err := st2.db.QueryContext(ctx, `PRAGMA table_info(role_profiles)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for rows.Next() {
+		var cid, notNull, primaryKey int
+		var name, columnType string
+		var defaultValue sql.NullString
+		if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &primaryKey); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
+		if name == "default_session_mode" {
+			found = true
+		}
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !found {
+		t.Fatal("role_profiles missing migrated column default_session_mode")
+	}
+	if err := st2.Write(ctx, func(q *Queries) error {
+		got, err := q.GetRole(ctx, "alpha")
+		if err != nil {
+			return err
+		}
+		if got.DefaultSessionMode != "" || got.DefaultModel != "legacy-model" ||
+			got.DefaultPermission != "workspace" || got.Rev != 3 {
+			t.Fatalf("v5 role row changed unexpectedly across v6 migration: %+v", got)
+		}
+		got.DefaultSessionMode = "resume"
+		got.Rev = 4
+		got.UpdatedAt = now + 1
+		if err := q.UpdateRole(ctx, got); err != nil {
+			return err
+		}
+		updated, err := q.GetRole(ctx, "alpha")
+		if err != nil {
+			return err
+		}
+		if updated.DefaultSessionMode != "resume" || updated.Rev != 4 {
+			t.Fatalf("default_session_mode did not round-trip: %+v", updated)
+		}
+		updated.DefaultSessionMode = "new"
+		if err := q.UpdateRole(ctx, updated); err != nil {
+			return err
+		}
+		updated, err = q.GetRole(ctx, "alpha")
+		if err != nil {
+			return err
+		}
+		if updated.DefaultSessionMode != "new" {
+			t.Fatalf("default_session_mode new did not round-trip: %+v", updated)
+		}
+		updated.DefaultSessionMode = ""
+		if err := q.UpdateRole(ctx, updated); err != nil {
+			return err
+		}
+		cleared, err := q.GetRole(ctx, "alpha")
+		if err != nil {
+			return err
+		}
+		if cleared.DefaultSessionMode != "" {
+			t.Fatalf("default_session_mode clear did not round-trip: %+v", cleared)
+		}
+		bad := cleared
+		bad.DefaultSessionMode = "always"
+		if err := q.UpdateRole(ctx, bad); err == nil {
+			t.Fatal("role_profiles accepted an invalid default_session_mode")
+		}
+		badInsert := bad
+		badInsert.Slot = "beta"
+		if err := q.InsertRole(ctx, badInsert); err == nil {
+			t.Fatal("role_profiles insert accepted an invalid default_session_mode")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Replaying the v6 migration against a database that already has the
+	// column must be a no-op rather than a duplicate-column error.
+	if _, err := st2.db.ExecContext(ctx, `PRAGMA user_version = 5`); err != nil {
+		t.Fatalf("reset user_version for replay: %v", err)
+	}
+	if err := st2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st3, err := Open(ctx, path)
+	if err != nil {
+		t.Fatalf("reopen for v6 replay: %v", err)
+	}
+	defer st3.Close()
+	if err := st3.db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil || version != 6 {
+		t.Fatalf("replayed user_version = %d err=%v, want 6", version, err)
+	}
+	if err := st3.Write(ctx, func(q *Queries) error {
+		got, err := q.GetRole(ctx, "alpha")
+		if err != nil {
+			return err
+		}
+		if got.DefaultSessionMode != "" || got.Rev != 4 {
+			t.Fatalf("replayed v6 row = %+v", got)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -3,7 +3,7 @@ package store
 // currentSchemaVersion is stored in SQLite's PRAGMA user_version. Wave 1 ships
 // one additive baseline schema; future waves bump this constant and append
 // migrations rather than editing historical DDL in place.
-const currentSchemaVersion = 5
+const currentSchemaVersion = 6
 
 const schemaV1 = `
 CREATE TABLE IF NOT EXISTS control_state (
@@ -263,4 +263,13 @@ ALTER TABLE role_profiles ADD COLUMN default_model TEXT NOT NULL DEFAULT '';
 ALTER TABLE role_profiles ADD COLUMN default_reasoning_effort TEXT NOT NULL DEFAULT '';
 ALTER TABLE role_profiles ADD COLUMN default_permission TEXT NOT NULL DEFAULT ''
   CHECK (default_permission IN ('', 'readonly', 'workspace', 'elevated_once'));
+`
+
+// schemaV6 adds the durable default session continuation mode to each role
+// profile. The historical schemaV1 through schemaV5 DDL stays untouched;
+// existing v5 databases keep every row while gaining the new column with an
+// empty default (follow system default, which prefers resume).
+const schemaV6 = `
+ALTER TABLE role_profiles ADD COLUMN default_session_mode TEXT NOT NULL DEFAULT ''
+  CHECK (default_session_mode IN ('', 'resume', 'new'));
 `

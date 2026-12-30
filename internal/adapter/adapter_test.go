@@ -25,6 +25,59 @@ func writeExecutable(t *testing.T, dir, name, content string) string {
 	return path
 }
 
+func TestScanCodexDefaultEffortsOrderAndFallback(t *testing.T) {
+	dir := t.TempDir()
+	cachePath := filepath.Join(dir, "models_cache.json")
+	cache := `{
+  "models": [
+    {"slug":"m1","display_name":"M1","visibility":"list",
+     "supported_reasoning_levels":[{"effort":"high"},{"effort":"minimal"},{"effort":"xhigh"}]},
+    {"slug":"m2","display_name":"M2","visibility":"list",
+     "supported_reasoning_levels":[{"effort":"max"},{"effort":"low"},{"effort":"high"}]},
+    {"slug":"hidden","display_name":"Hidden","visibility":"hide",
+     "supported_reasoning_levels":[{"effort":"medium"}]}
+  ]
+}`
+	if err := os.WriteFile(cachePath, []byte(cache), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := scanCodex(cachePath)
+	want := []string{"minimal", "low", "high", "xhigh", "max"}
+	if strings.Join(got.DefaultEfforts, ",") != strings.Join(want, ",") {
+		t.Fatalf("scanCodex DefaultEfforts = %v, want %v", got.DefaultEfforts, want)
+	}
+
+	emptyEffortsPath := filepath.Join(dir, "empty_efforts.json")
+	if err := os.WriteFile(emptyEffortsPath, []byte(`{"models":[{"slug":"plain","supported_reasoning_levels":[]}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fallback := []string{"low", "medium", "high", "xhigh"}
+	for name, path := range map[string]string{
+		"missing":     filepath.Join(dir, "missing.json"),
+		"malformed":   filepath.Join(dir, "malformed.json"),
+		"no-levels":   emptyEffortsPath,
+		"empty-cache": filepath.Join(dir, "empty_cache.json"),
+	} {
+		if name == "malformed" {
+			if err := os.WriteFile(path, []byte(`{"models":[`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if name == "empty-cache" {
+			if err := os.WriteFile(path, []byte(`{"models":[]}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		entry := scanCodex(path)
+		if strings.Join(entry.DefaultEfforts, ",") != strings.Join(fallback, ",") {
+			t.Fatalf("%s DefaultEfforts = %v, want fallback %v", name, entry.DefaultEfforts, fallback)
+		}
+		if !entry.SupportsEffort {
+			t.Fatalf("%s should keep SupportsEffort=true", name)
+		}
+	}
+}
+
 func writeAgyConversationFixture(t *testing.T, root, id string) {
 	t.Helper()
 	dir := filepath.Join(root, "conversations")

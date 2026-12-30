@@ -42,6 +42,7 @@ type RoleProfile struct {
 	DefaultModel           string `json:"default_model,omitempty"`
 	DefaultReasoningEffort string `json:"default_reasoning_effort,omitempty"`
 	DefaultPermission      string `json:"default_permission,omitempty"`
+	DefaultSessionMode     string `json:"default_session_mode,omitempty"`
 	SortOrder              int    `json:"sort_order"`
 	Enabled                bool   `json:"enabled"`
 	Rev                    int64  `json:"rev"`
@@ -231,6 +232,7 @@ type DeviceCommand struct {
 	DefaultModel               string            `json:"default_model,omitempty"`
 	DefaultReasoningEffort     string            `json:"default_reasoning_effort,omitempty"`
 	DefaultPermission          string            `json:"default_permission,omitempty"`
+	DefaultSessionMode         string            `json:"default_session_mode,omitempty"`
 	SortOrder                  *int              `json:"sort_order,omitempty"`
 	Enabled                    *bool             `json:"enabled,omitempty"`
 	PermissionTier             string            `json:"permission_tier,omitempty"`

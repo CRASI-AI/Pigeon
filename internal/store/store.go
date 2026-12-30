@@ -165,6 +165,11 @@ func (s *Store) migrate(ctx context.Context) error {
 			return fmt.Errorf("store: apply schema v5: %w", err)
 		}
 	}
+	if version < 6 {
+		if err := applySchemaV6(ctx, tx); err != nil {
+			return fmt.Errorf("store: apply schema v6: %w", err)
+		}
+	}
 	if _, err := tx.ExecContext(ctx, "PRAGMA user_version = "+strconv.Itoa(currentSchemaVersion)); err != nil {
 		return fmt.Errorf("store: set schema version: %w", err)
 	}
@@ -197,6 +202,25 @@ func applySchemaV5(ctx context.Context, tx *sql.Tx) error {
 		}
 	}
 	return nil
+}
+
+// applySchemaV6 adds only the missing session-mode column. Replaying the
+// forward-only migration against a database that already has the column is a
+// no-op.
+func applySchemaV6(ctx context.Context, tx *sql.Tx) error {
+	exists, err := sqliteTableHasColumn(ctx, tx, "role_profiles", "default_session_mode")
+	if err != nil {
+		return err
+	}
+	if exists {
+		return nil
+	}
+	statements := splitStatements(schemaV6)
+	if len(statements) != 1 {
+		return fmt.Errorf("schema v6 has %d statements, want 1", len(statements))
+	}
+	_, err = tx.ExecContext(ctx, statements[0])
+	return err
 }
 
 func sqliteTableHasColumn(ctx context.Context, tx *sql.Tx, table, column string) (bool, error) {

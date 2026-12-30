@@ -490,8 +490,10 @@ func scanCodex(path string) protocol.EngineCatalogEntry {
 		SupportsModel:  true,
 		SupportsEffort: true,
 		SupportsImages: true,
+		DefaultEfforts: []string{"low", "medium", "high", "xhigh"},
 		Models:         []protocol.EngineModelOption{},
 	}
+	discoveredEfforts := make(map[string]struct{})
 	data, err := readBoundedFile(path, maxCatalogConfigBytes)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -541,6 +543,7 @@ func scanCodex(path string) protocol.EngineCatalogEntry {
 			if effort == "" {
 				continue
 			}
+			discoveredEfforts[effort] = struct{}{}
 			if _, exists := effortSeen[effort]; exists {
 				continue
 			}
@@ -554,6 +557,16 @@ func scanCodex(path string) protocol.EngineCatalogEntry {
 	}
 	if len(entry.Models) == 0 {
 		entry.Note = "Codex 本地模型缓存为空，将沿用 CLI 默认模型"
+	}
+	ordered := []string{"minimal", "low", "medium", "high", "xhigh", "max"}
+	efforts := make([]string, 0, len(ordered))
+	for _, level := range ordered {
+		if _, ok := discoveredEfforts[level]; ok {
+			efforts = append(efforts, level)
+		}
+	}
+	if len(efforts) > 0 {
+		entry.DefaultEfforts = efforts
 	}
 	return entry
 }

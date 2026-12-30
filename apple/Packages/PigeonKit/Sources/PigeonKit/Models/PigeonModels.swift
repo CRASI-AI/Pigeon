@@ -54,6 +54,20 @@ public struct SnapshotControl: Codable, Equatable, Sendable {
     }
 }
 
+/// Durable default session continuation mode for a role, or for one role
+/// inside one mission.
+public enum RoleSessionMode: String, Codable, CaseIterable, Sendable {
+    case resume
+    case new
+
+    public var displayName: String {
+        switch self {
+        case .resume: return "续接会话"
+        case .new: return "新开会话"
+        }
+    }
+}
+
 public struct RoleProfile: Codable, Equatable, Sendable, Identifiable {
     public let slot: String
     public let displayName: String
@@ -63,6 +77,7 @@ public struct RoleProfile: Codable, Equatable, Sendable, Identifiable {
     public let defaultModel: String
     public let defaultReasoningEffort: String
     public let defaultPermission: String
+    public let defaultSessionMode: String
     public let sortOrder: Int
     public let enabled: Bool
     public let rev: Int64
@@ -80,6 +95,7 @@ public struct RoleProfile: Codable, Equatable, Sendable, Identifiable {
         defaultModel: String = "",
         defaultReasoningEffort: String = "",
         defaultPermission: String = "",
+        defaultSessionMode: String = "",
         sortOrder: Int = 0,
         enabled: Bool = true,
         rev: Int64 = 1,
@@ -94,6 +110,7 @@ public struct RoleProfile: Codable, Equatable, Sendable, Identifiable {
         self.defaultModel = defaultModel
         self.defaultReasoningEffort = defaultReasoningEffort
         self.defaultPermission = defaultPermission
+        self.defaultSessionMode = defaultSessionMode
         self.sortOrder = sortOrder
         self.enabled = enabled
         self.rev = rev
@@ -110,6 +127,7 @@ public struct RoleProfile: Codable, Equatable, Sendable, Identifiable {
         case defaultModel = "default_model"
         case defaultReasoningEffort = "default_reasoning_effort"
         case defaultPermission = "default_permission"
+        case defaultSessionMode = "default_session_mode"
         case sortOrder = "sort_order"
         case enabled, rev
         case createdAt = "created_at"
@@ -126,6 +144,7 @@ public struct RoleProfile: Codable, Equatable, Sendable, Identifiable {
         defaultModel = try c.decodeIfPresent(String.self, forKey: .defaultModel) ?? ""
         defaultReasoningEffort = try c.decodeIfPresent(String.self, forKey: .defaultReasoningEffort) ?? ""
         defaultPermission = try c.decodeIfPresent(String.self, forKey: .defaultPermission) ?? ""
+        defaultSessionMode = try c.decodeIfPresent(String.self, forKey: .defaultSessionMode) ?? ""
         sortOrder = try c.decodeIfPresent(Int.self, forKey: .sortOrder) ?? 0
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         rev = try c.decodeIfPresent(Int64.self, forKey: .rev) ?? 1
@@ -142,15 +161,22 @@ public struct MissionRoleExecutionPreference: Codable, Equatable, Sendable {
     public var model: String
     public var reasoningEffort: String
     public var permission: String
+    public var sessionMode: String
 
-    public init(model: String = "", reasoningEffort: String = "", permission: String = "") {
+    public init(
+        model: String = "",
+        reasoningEffort: String = "",
+        permission: String = "",
+        sessionMode: String = ""
+    ) {
         self.model = model
         self.reasoningEffort = reasoningEffort
         self.permission = permission
+        self.sessionMode = sessionMode
     }
 
     enum CodingKeys: String, CodingKey {
-        case model, reasoningEffort, permission
+        case model, reasoningEffort, permission, sessionMode
     }
 
     public init(from decoder: Decoder) throws {
@@ -158,17 +184,19 @@ public struct MissionRoleExecutionPreference: Codable, Equatable, Sendable {
         model = try c.decodeIfPresent(String.self, forKey: .model) ?? ""
         reasoningEffort = try c.decodeIfPresent(String.self, forKey: .reasoningEffort) ?? ""
         permission = try c.decodeIfPresent(String.self, forKey: .permission) ?? ""
+        sessionMode = try c.decodeIfPresent(String.self, forKey: .sessionMode) ?? ""
     }
 
     public var isEmpty: Bool {
-        model.isEmpty && reasoningEffort.isEmpty && permission.isEmpty
+        model.isEmpty && reasoningEffort.isEmpty && permission.isEmpty && sessionMode.isEmpty
     }
 
     public var normalized: MissionRoleExecutionPreference {
         MissionRoleExecutionPreference(
             model: model.trimmingCharacters(in: .whitespacesAndNewlines),
             reasoningEffort: reasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines),
-            permission: permission.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            permission: permission.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+            sessionMode: sessionMode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         )
     }
 
@@ -184,15 +212,18 @@ public struct ResolvedRoleExecution: Equatable, Sendable {
     public let model: String
     public let reasoningEffort: String
     public let permission: WorkspacePermissionTier
+    public let sessionMode: RoleSessionMode
 
     public init(
         model: String = "",
         reasoningEffort: String = "",
-        permission: WorkspacePermissionTier = .readonly
+        permission: WorkspacePermissionTier = .readonly,
+        sessionMode: RoleSessionMode = .resume
     ) {
         self.model = model
         self.reasoningEffort = reasoningEffort
         self.permission = permission
+        self.sessionMode = sessionMode
     }
 
     public var modelOrNil: String? { model.isEmpty ? nil : model }
@@ -215,6 +246,11 @@ public extension RoleProfile {
         return WorkspacePermissionTier(rawValue: value)
     }
 
+    var defaultSessionModeValue: RoleSessionMode? {
+        let value = defaultSessionMode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return RoleSessionMode(rawValue: value)
+    }
+
     func resolvedExecution(
         preference: MissionRoleExecutionPreference?,
         workspaceDefaultPermission: WorkspacePermissionTier
@@ -225,6 +261,9 @@ public extension RoleProfile {
         let overridePermission = WorkspacePermissionTier(
             rawValue: override?.permission ?? ""
         )
+        let overrideSessionMode = RoleSessionMode(
+            rawValue: override?.sessionMode ?? ""
+        )
         let model = overrideModel.isEmpty
             ? (defaultModelOrNil ?? "")
             : overrideModel
@@ -234,10 +273,14 @@ public extension RoleProfile {
         let permission = overridePermission
             ?? defaultPermissionTier
             ?? workspaceDefaultPermission
+        let sessionMode = overrideSessionMode
+            ?? defaultSessionModeValue
+            ?? .resume
         return ResolvedRoleExecution(
             model: model,
             reasoningEffort: effort,
-            permission: permission
+            permission: permission,
+            sessionMode: sessionMode
         )
     }
 }
@@ -363,6 +406,56 @@ public struct EngineCatalogEntry: Codable, Equatable, Sendable, Identifiable {
         case defaultEfforts = "default_efforts"
         case models
         case note
+    }
+}
+
+/// Resolved reasoning-effort choices for one engine/model combination. When
+/// no choices exist, `readOnlyHint` explains why the control is read-only
+/// instead of the UI silently hiding it.
+public struct RoleEffortAvailability: Equatable, Sendable {
+    public let options: [String]
+    public let readOnlyHint: String?
+
+    public init(options: [String], readOnlyHint: String? = nil) {
+        self.options = options
+        self.readOnlyHint = readOnlyHint
+    }
+
+    public var canChoose: Bool { !options.isEmpty }
+}
+
+public extension EngineCatalogEntry {
+    func effortAvailability(selectedModelID: String?) -> RoleEffortAvailability {
+        guard supportsEffort else {
+            return RoleEffortAvailability(
+                options: [], readOnlyHint: "当前引擎沿用默认推理配置"
+            )
+        }
+        if let selected = selectedModelID?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !selected.isEmpty,
+           let model = models.first(where: { option in option.id == selected }) {
+            if let efforts = model.efforts {
+                if efforts.isEmpty {
+                    return RoleEffortAvailability(
+                        options: [], readOnlyHint: "所选模型不提供单独推理程度"
+                    )
+                }
+                return RoleEffortAvailability(options: efforts, readOnlyHint: nil)
+            }
+            if provider.lowercased() == "agy", model.defaultEffort == nil {
+                return RoleEffortAvailability(
+                    options: [], readOnlyHint: "所选模型不提供单独推理程度"
+                )
+            }
+        }
+        let defaults = defaultEfforts ?? []
+        if defaults.isEmpty {
+            return RoleEffortAvailability(
+                options: [], readOnlyHint: "当前引擎沿用默认推理配置"
+            )
+        }
+        return RoleEffortAvailability(options: defaults, readOnlyHint: nil)
     }
 }
 
@@ -1192,6 +1285,7 @@ public struct DeviceCommand: Codable, Equatable, Sendable {
     public var defaultModel: String?
     public var defaultReasoningEffort: String?
     public var defaultPermission: String?
+    public var defaultSessionMode: String?
     public var sortOrder: Int?
     public var enabled: Bool?
     public var permissionTier: String?
@@ -1223,7 +1317,8 @@ public struct DeviceCommand: Codable, Equatable, Sendable {
         workspaceDefaultPermission: String? = nil,
         defaultModel: String? = nil,
         defaultReasoningEffort: String? = nil,
-        defaultPermission: String? = nil
+        defaultPermission: String? = nil,
+        defaultSessionMode: String? = nil
     ) {
         self.v = v
         self.msgID = msgID
@@ -1260,6 +1355,7 @@ public struct DeviceCommand: Codable, Equatable, Sendable {
         self.defaultModel = defaultModel
         self.defaultReasoningEffort = defaultReasoningEffort
         self.defaultPermission = defaultPermission
+        self.defaultSessionMode = defaultSessionMode
     }
 
     enum CodingKeys: String, CodingKey {
@@ -1295,6 +1391,7 @@ public struct DeviceCommand: Codable, Equatable, Sendable {
         case defaultModel = "default_model"
         case defaultReasoningEffort = "default_reasoning_effort"
         case defaultPermission = "default_permission"
+        case defaultSessionMode = "default_session_mode"
     }
 }
 

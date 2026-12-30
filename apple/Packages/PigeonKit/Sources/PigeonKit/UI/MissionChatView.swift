@@ -117,7 +117,6 @@ struct MissionChatView: View {
     @State private var workspaceFileRequest: WorkspaceFilePreviewRequest?
     @State private var sessionFeedback: String?
     @State private var selectedTarget: ComposerTarget = .noteOnly
-    @State private var composerSessionPreference: ComposerSessionPreference = .resumeBound
     @State private var composerSubmitting = false
     @State private var composerError: String?
     @State private var engineHint: String?
@@ -980,7 +979,12 @@ struct MissionChatView: View {
     /// workspace discovery cache) to be desktop-only and therefore not
     /// resumable through the CLI.
     private var boundSessionIsDesktopOnly: Bool {
-        guard let nativeRef = boundNativeRef, let workspaceKey = mission?.workspaceKey else {
+        guard let slot = selectedRole?.slot else { return false }
+        return boundSessionIsDesktopOnly(for: slot)
+    }
+
+    private func boundSessionIsDesktopOnly(for slot: String) -> Bool {
+        guard let nativeRef = boundNativeRef(for: slot), let workspaceKey = mission?.workspaceKey else {
             return false
         }
         return store.workspaceSessions(for: workspaceKey).contains { ref in
@@ -988,8 +992,9 @@ struct MissionChatView: View {
         }
     }
 
-    private var willResumeBoundSession: Bool {
-        composerSessionPreference == .resumeBound && boundNativeRef != nil && !boundSessionIsDesktopOnly
+    private var selectedSessionMode: RoleSessionMode {
+        guard let role = selectedRole else { return .resume }
+        return resolvedExecution(for: role).sessionMode
     }
 
     private var composerContextKey: String {
@@ -1000,7 +1005,7 @@ struct MissionChatView: View {
             bindingKey = "none"
         }
         let roleKey = store.roles.map { role in
-            "\(role.slot)#\(role.enabled)#\(role.providerKind ?? "")#\(role.defaultModel)#\(role.defaultReasoningEffort)#\(role.defaultPermission)#\(role.sortOrder)#\(role.displayName)"
+            "\(role.slot)#\(role.enabled)#\(role.providerKind ?? "")#\(role.defaultModel)#\(role.defaultReasoningEffort)#\(role.defaultPermission)#\(role.defaultSessionMode)#\(role.sortOrder)#\(role.displayName)"
         }.joined(separator: "|")
         let sessionKey = store.sessions(for: missionID).map { session in
             "\(session.slot)#\(session.active)#\(session.nativeRef ?? "")"
@@ -1020,7 +1025,7 @@ struct MissionChatView: View {
                 return "发给 @\(roleName)（单次提权，发送后先出红色审批卡）…"
             }
             let permission = shortPermissionLabel(selectedPermission)
-            if composerSessionPreference == .resumeBound,
+            if resolvedExecution(for: role).sessionMode == .resume,
                let nativeRef = boundNativeRef(for: role.slot) {
                 if boundSessionIsDesktopOnly {
                     return "发给 @\(roleName)（将自动新开 CLI 会话 · \(permission)）…"
@@ -1652,8 +1657,11 @@ struct MissionChatView: View {
     }
 
     private var sessionModeCapsule: some View {
+        let role = selectedRole
+        let slot = role?.slot ?? ""
         let desktopOnly = boundNativeRef != nil && boundSessionIsDesktopOnly
-        let resuming = willResumeBoundSession
+        let resolvedMode = selectedSessionMode
+        let resuming = resolvedMode == .resume && boundNativeRef != nil && !desktopOnly
         let title: String
         if desktopOnly {
             title = "新开 CLI 会话"
@@ -1663,40 +1671,58 @@ struct MissionChatView: View {
             title = "新开会话"
         }
         let tint: Color = resuming ? .blue : .secondary
+        let preferenceMode = role.map { selected in
+            store.missionRolePreference(missionID: missionID, slot: selected.slot)?
+                .normalized.sessionMode ?? ""
+        } ?? ""
+        let hasOverride = !preferenceMode.isEmpty
+        let roleDefaultLabel = role?.defaultSessionModeValue?.displayName
+            ?? RoleSessionMode.resume.displayName
         var choices: [PigeonMenuChoice] = []
         if desktopOnly {
             choices.append(
                 PigeonMenuChoice(
-                    title: "当前为桌面端只读会话",
+                    title: "当前为桌面端只读会话，发送时自动开启可续接的 CLI 会话",
                     systemImage: "desktopcomputer",
-                    isEnabled: false
-                ) {}
-            )
-            choices.append(
-                PigeonMenuChoice(
-                    title: "发送时自动开启可续接的 CLI 会话",
-                    systemImage: "sparkles",
                     isEnabled: false
                 ) {}
             )
         } else {
             choices.append(
                 PigeonMenuChoice(
-                    title: "续接当前已关联会话",
-                    isSelected: resuming,
-                    isEnabled: boundNativeRef != nil
+                    title: "跟随角色默认（\(roleDefaultLabel)）",
+                    isSelected: !hasOverride
                 ) {
-                    guard boundNativeRef != nil else { return }
-                    composerSessionPreference = .resumeBound
+                    guard !slot.isEmpty else { return }
+                    store.setMissionRoleSessionMode(
+                        missionID: missionID, slot: slot, sessionMode: nil
+                    )
                     composerError = nil
                 }
             )
             choices.append(
                 PigeonMenuChoice(
-                    title: "本次新开干净会话",
-                    isSelected: composerSessionPreference == .newSession
+                    title: "续接当前已关联会话",
+                    isSelected: preferenceMode == RoleSessionMode.resume.rawValue,
+                    isEnabled: boundNativeRef != nil,
+                    showsSeparatorBefore: true
                 ) {
-                    composerSessionPreference = .newSession
+                    guard boundNativeRef != nil, !slot.isEmpty else { return }
+                    store.setMissionRoleSessionMode(
+                        missionID: missionID, slot: slot, sessionMode: .resume
+                    )
+                    composerError = nil
+                }
+            )
+            choices.append(
+                PigeonMenuChoice(
+                    title: "新开干净会话",
+                    isSelected: preferenceMode == RoleSessionMode.new.rawValue
+                ) {
+                    guard !slot.isEmpty else { return }
+                    store.setMissionRoleSessionMode(
+                        missionID: missionID, slot: slot, sessionMode: .new
+                    )
                     composerError = nil
                 }
             )
@@ -1707,7 +1733,6 @@ struct MissionChatView: View {
                 systemImage: "link.badge.plus",
                 showsSeparatorBefore: true
             ) {
-                composerSessionPreference = .resumeBound
                 composerError = nil
                 engineHint = nil
                 dismissKeyboard()
@@ -1718,7 +1743,7 @@ struct MissionChatView: View {
             choices: choices,
             menuAccessibilityLabel: "会话模式 \(title)",
             helpText: desktopOnly
-                ? "当前绑定的是桌面端只读会话；发送时会自动开启可续接的 CLI 会话"
+                ? "当前为桌面端只读会话，发送时自动开启可续接的 CLI 会话"
                 : (resuming ? "本次派发会续接当前角色已关联的原生会话" : "本次派发会新开一个干净会话")
         ) {
             HStack(spacing: 3) {
@@ -1789,7 +1814,7 @@ struct MissionChatView: View {
     /// moves to that role, adopts the chosen permission tier, and explicitly
     /// asks for a fresh session; no dispatch happens until the user sends.
     private func applyPreparedNewSession(slot: String, permission: WorkspacePermissionTier) {
-        composerSessionPreference = .newSession
+        store.setMissionRoleSessionMode(missionID: missionID, slot: slot, sessionMode: .new)
         store.setMissionRolePermission(
             missionID: missionID, slot: slot, permission: permission
         )
@@ -1824,7 +1849,7 @@ struct MissionChatView: View {
     }
 
     private func applyBoundSession(slot: String) {
-        composerSessionPreference = .resumeBound
+        store.setMissionRoleSessionMode(missionID: missionID, slot: slot, sessionMode: .resume)
         if let role = enabledRoles.first(where: { candidate in candidate.slot == slot }),
            ComposerRouting.isExecutionEngineReady(role.providerKind) {
             selectedTarget = .role(slot: slot)
@@ -1843,7 +1868,6 @@ struct MissionChatView: View {
             composerError = nil
             engineHint = nil
             composerSubmitting = false
-            composerSessionPreference = .resumeBound
             didChooseTarget = false
             sessionFeedback = nil
         }
@@ -1931,7 +1955,9 @@ struct MissionChatView: View {
                 return
             }
             guard store.canWrite, !composerSubmitting, !store.isDispatchingTask else { return }
-            let nativeSessionID: String? = composerSessionPreference == .resumeBound
+            let sessionMode = resolvedExecution(for: role).sessionMode
+            let nativeSessionID: String? = sessionMode == .resume
+                && !boundSessionIsDesktopOnly(for: slot)
                 ? boundNativeRef(for: slot)
                 : nil
             let prompt = submission.text
