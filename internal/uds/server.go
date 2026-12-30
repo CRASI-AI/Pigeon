@@ -31,6 +31,7 @@ const (
 	AdminRearm         = "rearm"
 	AdminControl       = "control"
 	AdminReport        = "report"
+	AdminReload        = "reload"
 )
 
 const (
@@ -49,6 +50,8 @@ type Server struct {
 	dataDir    string
 	socketPath string
 	logger     *log.Logger
+	mu         sync.Mutex
+	reload     func(context.Context) (any, error)
 	closeOnce  sync.Once
 	closeErr   error
 }
@@ -120,6 +123,14 @@ func ListenWithLock(dataDir string, lock *InstanceLock, hub *core.Hub, logger *l
 
 func (s *Server) SocketPath() string { return s.socketPath }
 func (s *Server) DataDir() string    { return s.dataDir }
+
+// SetReloadHandler installs the local-only graceful reload callback. It is
+// reachable only through the private 0600 UDS admin endpoint.
+func (s *Server) SetReloadHandler(fn func(context.Context) (any, error)) {
+	s.mu.Lock()
+	s.reload = fn
+	s.mu.Unlock()
+}
 
 // Serve blocks until Shutdown closes the server. It always releases the
 // listener, socket path, and single-instance lock on return.
@@ -344,6 +355,25 @@ func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request, op string) 
 			return
 		}
 		out, err := s.hub.AdminReport(r.Context(), in)
+		if err != nil {
+			s.adminErrorResponse(w, op, err)
+			return
+		}
+		s.adminOK(w, out)
+	case AdminReload:
+		var in struct{}
+		if pe := decodeAdminBody(body, &in); pe != nil {
+			writeJSON(w, http.StatusOK, AdminResponse{OK: false, Error: pe})
+			return
+		}
+		s.mu.Lock()
+		fn := s.reload
+		s.mu.Unlock()
+		if fn == nil {
+			s.adminErrorResponse(w, op, protocol.E(protocol.CodeUnavailable, "reload is not configured"))
+			return
+		}
+		out, err := fn(r.Context())
 		if err != nil {
 			s.adminErrorResponse(w, op, err)
 			return

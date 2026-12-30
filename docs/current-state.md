@@ -1,6 +1,6 @@
 # Pigeon 当前系统权威现状（schema v5）
 
-> 口径日期：**2026-12-30** · 分支 `develop` · Wave 5j 收口。
+> 口径日期：**2026-12-30** · 分支 `develop` · Wave 5k 收口。
 > 本文逐项对照当前源码，是当前系统现状的**单一权威入口**。
 > 历史设计定稿 [architecture-baseline-v1.md](architecture-baseline-v1.md) 仍有价值，但其中
 > 命令集、路由数、schema 版本与部分 Wave 4 衔接项已被后续波次取代，**冲突时以本文为准**。
@@ -31,10 +31,16 @@ iPad 常规宽度与 Mac 共用 `SidebarShellView` 双栏侧边栏（按 `worksp
 升级为「设置」页并集中外观、连接、推送与设备管理；全端用户可见文案统一使用「议题」，
 底层协议字段与 Swift 类型名保持不变。
 - **Wave 5j 新增**：角色管理清理过时引擎文案并统一展示四家引擎；每个角色可配置系统默认
-模型、默认推理层级与默认授权档位。SQLite schema v5 仅对 `role_profiles` 追加三列并向前
-无损迁移；角色默认值随 `Snapshot.Roles`、`role.upserted` 事件与 `upsert_role` 命令全端
-同步。议题输入栏按 `(missionID, slot)` 在本机记住最近一次选择的模型、推理层级与授权
-档位，未单独设置时自动沿用角色默认值（授权档位再回退到工作区默认）。
+  模型、默认推理层级与默认授权档位。SQLite schema v5 仅对 `role_profiles` 追加三列并向前
+  无损迁移；角色默认值随 `Snapshot.Roles`、`role.upserted` 事件与 `upsert_role` 命令全端
+  同步。议题输入栏按 `(missionID, slot)` 在本机记住最近一次选择的模型、推理层级与授权
+  档位，未单独设置时自动沿用角色默认值（授权档位再回退到工作区默认）。
+- **Wave 5k 新增**：本机私有 UDS 管理命令 `pigeond admin reload`：停止接收新派发、等待
+  在途执行结束，保留 400ms 响应/事件/推送缓冲后干净退出（`control_state.stopped = 0`），
+  配合 LaunchAgent `KeepAlive=true` 自动拉起新的二进制；启动恢复增加会话与报告对账：
+  活跃且 `state='running'` 的会话复位为 `idle` 并清空 `active_turn_id`，为活跃未归档议题里
+  无后续 `report.done` 或 `command.dispatch` 的断尾 `report.progress` 补写带重启中断说明的
+  `report.done` 与 `message.appended` 事件。
 
 ```text
 四家 Harness（MCP 上行 / CLI 下行 / 本地只读存储）
@@ -54,9 +60,9 @@ pigeond admin / 本机 CLI ── UDS ──────────────
 | 项 | 现状（代码为准） |
 |---|---|
 | HTTP 开关 | `pigeond serve` 不给 `--http-addr` 就完全不创建 HTTP 监听；给了也只允许回环、RFC1918、Tailscale `100.64.0.0/10` 或 IPv6 ULA，拒绝通配、公网、组播、link-local |
-| UDS | `<data-dir>/pigeond.sock`，目录 0700、socket 0600；单实例文件锁先于 SQLite 打开；`pigeond mcp` 与 `pigeond admin` 都走它 |
+| UDS | `<data-dir>/pigeond.sock`，目录 0700、socket 0600；单实例文件锁先于 SQLite 打开；`pigeond mcp` 与 `pigeond admin` 都走它；`pigeond admin reload` 的回调只在此 `0600` UDS 上注册，远程 HTTP `/v0/*` 路由数保持 20 条 |
 | SQLite | `modernc.org/sqlite`，WAL、`foreign_keys=ON`、`synchronous=FULL`、`busy_timeout=5000`；最大连接数 1；schema 只向前迁移 |
-| 恢复 | 启动时扫描并过期 gate/lease；发现上次非干净退出（缺少 running 标记）则**持久化 `stopped=true` 并 `epoch++`**，必须显式 rearm |
+| 恢复 | 启动时扫描并过期 gate/lease；把 `active=1` 且 `state='running'` 的遗留会话复位为 `idle`（清空 `active_turn_id`），并为活跃未归档议题中断尾的 `report.progress` 补写 `report.done`；发现上次非干净退出（缺少 running 标记）则**持久化 `stopped=true` 并 `epoch++`**，必须显式 rearm |
 | 网络安全 | `pigeond` 进程固定回环 `NO_PROXY`；UDS 客户端明确禁用 HTTP 代理；HTTP API 不设置 CORS 头、没有通配绑定，响应统一 `Cache-Control: no-store` 与 `X-Content-Type-Options: nosniff`（图片 raw 响应例外，设置私有短缓存的 Content-Type/nosniff） |
 | 协议信封 | `protocol.Version = "0.1"`；请求严格 JSON 解码（重复键拒绝）；所有设备变更以 `msg_id` 幂等、`expected_rev` 乐观并发 |
 | 上限（默认） | HTTP 请求体：commands 1 MiB / stop 64 KiB / pair 16 KiB / APNs 16 KiB；消息 text 32 KiB；派发指令 32 KiB；产物预览 256 KiB 默认、1 MiB 上限，源对象 8 MiB 上限；图片上传单张 10 MiB、单条派发最多 4 张；工作区文件预览 128 KiB；MCP 等待上限 20 秒；Capability Token 默认 5 分钟（`--ttl-seconds` 1–3600）；Lease 默认 30 秒、最长 5 分钟；会话历史默认 40 条、最多 100 条，每条内容 16 KiB 上限 |
@@ -234,12 +240,15 @@ Capability Token 由 `pigeond admin attach-observe` 签发（默认 300 秒，`-
 绑定 mission / run / session / generation / slot / epoch；Hub 只在内存保存哈希，不写入
 `operations` / 事件 / 交接包。全局急停会吊销全部内存令牌；归档/删除议题会吊销该议题令牌。
 
-`pigeond admin` 子命令全集（11 个业务子命令 + `help`）：`create-mission`、`create-run`、
+`pigeond admin` 子命令全集（12 个业务子命令 + `help`）：`create-mission`、`create-run`、
 `attach-observe`、`pair`、`devices`、`revoke-device`、`update-device-apns`、`decide`、`stop`、
-`rearm`、`report`。其中 `report` 是本机运维向议题追加一条角色报告：按 `--mission-id` 或
-`--workspace-key` 选择目标（后者取最近更新的活跃未归档议题），`--slot` 默认 `executor`，
+`rearm`、`report`、`reload`。其中 `report` 是本机运维向议题追加一条角色报告：按 `--mission-id`
+或 `--workspace-key` 选择目标（后者取最近更新的活跃未归档议题），`--slot` 默认 `executor`，
 `--status` 支持 `done|progress|failed`（默认 `done`），`--summary` / `--summary-file` 上限
 8000 字节；不伪造 session/run，并复用与正常报告一致的中性推送钩子（仅 `done`/`failed` 摘要事件）。
+`reload` 只通过私有 UDS 向运行中的 `pigeond` 请求排空重启并打印 JSON 结果：停止接收新派发
+（新派发失败码 `RELOADING`），等待在途执行结束，400ms 缓冲后干净退出且不改写
+`control_state.stopped`；LaunchAgent `KeepAlive=true` 随后拉起替换后的二进制。
 
 ## 6. 双端客户端与 PigeonKit 模块清单
 
@@ -518,6 +527,36 @@ Capability Token 由 `pigeond admin attach-observe` 签发（默认 300 秒，`-
 - **验收**：Go 覆盖 v4→v5 无损迁移、角色默认读写/校验/事件投影/Snapshot；Swift 覆盖旧
   角色载荷解码默认空值、新字段往返、`upsert_role` 命令下发、议题级隔离/重载、角色默认回退、
   UserDefaults 持久化与命令字段编码。
+
+## 15. 优雅热更与启动恢复对账（Wave 5k 细节）
+
+- **排空重启**：`adapter.Manager.RequestDrain` 在 `m.mu` 下置 `draining`；无在途执行时立即
+  异步触发回调，有在途执行时等待最后一个任务完成 `fireDispatchFinished` 并从 `runs` 移除后
+  只触发一次回调。重复请求返回 `(active_runs, true)`，不会重复调度回调。排空期间
+  `HandleDispatch` 不再启动子进程，直接上报 `RELOADING` 失败报告。
+- **仅本机私有入口**：`uds.Server` 注册 `AdminReload = "reload"`；未配置 handler 时返回
+  `UNAVAILABLE`，配置后调用 handler 并由 `adminOK` 返回
+  `{"scheduled":true,"already_scheduled":...,"active_runs":...}`。该路由只存在于 `0600`
+  UDS 的 `/v0/admin/reload`，远程 HTTP `/v0/*` 不暴露 reload/restart。
+- **干净退出**：`cmd/pigeond serve` 同时等待信号取消或 reload 取消，走同一条
+  `apiSrv.Shutdown → srv.Shutdown → stopObserver → apnsClient.Close → st.Close →
+  removeMarker` 流程；reload 不调用 `Hub.Stop`，因此 `control_state.stopped` 保持 `0`，
+  LaunchAgent `KeepAlive=true` 自动拉起新进程。CLI
+  `pigeond admin reload --socket <path>` 通过 `uds/client.Admin(ctx, "reload", struct{}{})`
+  请求并打印 JSON。
+- **启动对账**：`Hub.Recover` 在原有 gate/lease 过期扫描后，于一个写事务中扫描
+  `active=1 AND state='running'` 的会话，将 `state` 复位为 `idle`、清空 `active_turn_id`、
+  递增 `rev` 并追加 `session.updated` 事件。随后按活跃未归档议题的消息时间顺序，以角色
+  （`slot`，优先取会话归属角色，缺失时回退 `author_id`）归并 `report.progress`；
+  后续出现同角色 `report.done` 或带目标 `slot` 的 `command.dispatch` 则清除待收尾项，
+  否则补插一条 `report.done`：
+  `outcome = "服务已重启，上一条在途执行已中断；请核对进度或按需重新派发。"`，
+  `artifact_ids = []`，并追加 `message.appended` 事件。`RecoveryResult` 新增
+  `reconciled_sessions` 与 `closed_progress_reports` 计数；重复启动恢复保持幂等，正常
+  `report.progress → report.done` 历史不会重复补写，归档议题不参与。
+- **测试**：`adapter` 覆盖零/单在途任务的排空时机、重复调用幂等与排空期间新派发
+  `RELOADING`；`uds` 覆盖 `/v0/admin/reload` 未注册与成功/失败回调；`core` 覆盖遗留
+  `running` 会话复位、断尾进度补写、归档跳过、正常历史不重复与二次恢复幂等。
 
 口径来源：`internal/store/schema.go`、`internal/api/server.go`、`internal/protocol/*`、
 `internal/core/*`、`internal/adapter/*`、`internal/discovery/*`、`internal/observer/*`、

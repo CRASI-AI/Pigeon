@@ -324,3 +324,11 @@ type RunFailedReport struct {
 	Code        string `json:"code"`
 	Message     string `json:"message"`
 }
+
+// AdminReloadResult is the local-only UDS response to a graceful reload
+// request. It is never exposed on the remote HTTP API.
+type AdminReloadResult struct {
+	Scheduled        bool `json:"scheduled"`
+	AlreadyScheduled bool `json:"already_scheduled"`
+	ActiveRuns       int  `json:"active_runs"`
+}

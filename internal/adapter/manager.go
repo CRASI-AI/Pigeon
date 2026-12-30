@@ -163,6 +163,9 @@ type Manager struct {
 	runners map[string]Runner
 	runs    map[string]*runHandle
 
+	draining  bool
+	onDrained func()
+
 	dispatchFinishedHook func(missionID, slot, nativeRef string)
 }
 
@@ -254,6 +257,31 @@ func (m *Manager) SetDispatchFinishedHook(fn func(missionID, slot, nativeRef str
 	m.mu.Unlock()
 }
 
+// RequestDrain asks the manager to stop accepting new executions and run
+// onDrained once all in-flight executions have finished. Repeated calls are
+// idempotent and never schedule the callback twice.
+func (m *Manager) RequestDrain(onDrained func()) (activeRuns int, alreadyScheduled bool) {
+	if onDrained == nil {
+		onDrained = func() {}
+	}
+	m.mu.Lock()
+	if m.draining {
+		activeRuns = len(m.runs)
+		m.mu.Unlock()
+		return activeRuns, true
+	}
+	m.draining = true
+	activeRuns = len(m.runs)
+	if activeRuns == 0 {
+		m.mu.Unlock()
+		go onDrained()
+		return 0, false
+	}
+	m.onDrained = onDrained
+	m.mu.Unlock()
+	return activeRuns, false
+}
+
 // HasActiveDispatch reports whether Pigeon currently owns a background
 // execution for this mission seat. It is safe for concurrent use.
 func (m *Manager) HasActiveDispatch(missionID, slot string) bool {
@@ -284,17 +312,21 @@ func (m *Manager) fireDispatchFinished(missionID, slot, nativeRef string) {
 // HandleDispatch starts one background execution. It is safe to install as
 // the Hub's dispatch hook; it returns immediately.
 func (m *Manager) HandleDispatch(job protocol.DispatchJob) {
+	key := m.activeKey(job)
+	m.mu.Lock()
+	if m.draining {
+		m.mu.Unlock()
+		m.reportFailure(job, "", "RELOADING", "服务正在准备热重启，请几秒后重试")
+		return
+	}
+	if _, exists := m.runs[key]; exists {
+		m.mu.Unlock()
+		return
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	ctrl := newRunControl(cancel)
 	handle := &runHandle{
 		job: job, missionID: job.MissionID, ctrl: ctrl, done: make(chan struct{}),
-	}
-	key := m.activeKey(job)
-	m.mu.Lock()
-	if _, exists := m.runs[key]; exists {
-		m.mu.Unlock()
-		cancel()
-		return
 	}
 	m.runs[key] = handle
 	m.mu.Unlock()
@@ -310,7 +342,15 @@ func (m *Manager) HandleDispatch(job protocol.DispatchJob) {
 			if m.runs[key] == handle {
 				delete(m.runs, key)
 			}
+			var drained func()
+			if m.draining && len(m.runs) == 0 && m.onDrained != nil {
+				drained = m.onDrained
+				m.onDrained = nil
+			}
 			m.mu.Unlock()
+			if drained != nil {
+				go drained()
+			}
 			cancel()
 		}()
 		m.execute(withRunControl(ctx, ctrl), handle, job)

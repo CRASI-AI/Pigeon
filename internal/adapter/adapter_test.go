@@ -2566,6 +2566,113 @@ func TestManagerCancelAllAndMissionCancelStopInFlightRuns(t *testing.T) {
 	}
 }
 
+func TestManagerRequestDrainWithNoActiveRunsTriggersImmediately(t *testing.T) {
+	hub := newFakeHub(baseBinding(t))
+	manager := NewManager(hub, ManagerOptions{})
+	drained := make(chan struct{}, 2)
+	active, already := manager.RequestDrain(func() { drained <- struct{}{} })
+	if active != 0 || already {
+		t.Fatalf("first RequestDrain = (%d, %v), want (0, false)", active, already)
+	}
+	select {
+	case <-drained:
+	case <-time.After(2 * time.Second):
+		t.Fatal("drain callback did not run when no executions were active")
+	}
+	active, already = manager.RequestDrain(func() { drained <- struct{}{} })
+	if active != 0 || !already {
+		t.Fatalf("repeated RequestDrain = (%d, %v), want (0, true)", active, already)
+	}
+	select {
+	case <-drained:
+		t.Fatal("repeated RequestDrain triggered the callback twice")
+	case <-time.After(80 * time.Millisecond):
+	}
+}
+
+func TestManagerRequestDrainWaitsForInFlightRunAndRejectsNewDispatch(t *testing.T) {
+	hub := newFakeHub(baseBinding(t))
+	manager := NewManager(hub, ManagerOptions{ProgressEvery: time.Hour})
+	started := make(chan string, 2)
+	release := make(chan struct{})
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+	}()
+	manager.Register(&funcRunner{kind: "engine-a", run: func(_ context.Context, spec DispatchSpec, sink EventSink) (RunOutcome, error) {
+		started <- spec.RunID
+		<-release
+		sink.OnDone("已完成")
+		return RunOutcome{Summary: "已完成"}, nil
+	}})
+	job := baseJob("readonly")
+	manager.HandleDispatch(job)
+	select {
+	case got := <-started:
+		if got != job.RunID {
+			t.Fatalf("started run = %q, want %q", got, job.RunID)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("first execution did not start")
+	}
+
+	drained := make(chan struct{}, 2)
+	active, already := manager.RequestDrain(func() { drained <- struct{}{} })
+	if active != 1 || already {
+		t.Fatalf("first RequestDrain = (%d, %v), want (1, false)", active, already)
+	}
+	active, already = manager.RequestDrain(func() { drained <- struct{}{} })
+	if active != 1 || !already {
+		t.Fatalf("repeated RequestDrain = (%d, %v), want (1, true)", active, already)
+	}
+
+	reloadJob := baseJob("readonly")
+	reloadJob.RunID, reloadJob.OperationID, reloadJob.Slot = "run_reloading", "op_reloading", "reviewer"
+	manager.HandleDispatch(reloadJob)
+	waitForAdapter(t, 2*time.Second, "reloading failure report", func() bool {
+		hub.mu.Lock()
+		defer hub.mu.Unlock()
+		return len(hub.failed) == 1
+	})
+	hub.mu.Lock()
+	if hub.failed[0].Code != "RELOADING" ||
+		hub.failed[0].Message != "服务正在准备热重启，请几秒后重试" ||
+		hub.failed[0].RunID != reloadJob.RunID || hub.failed[0].SessionID != "" {
+		hub.mu.Unlock()
+		t.Fatalf("reloading failure = %+v", hub.failed[0])
+	}
+	hub.mu.Unlock()
+	select {
+	case got := <-started:
+		t.Fatalf("runner started during drain for %q", got)
+	case <-time.After(80 * time.Millisecond):
+	}
+	select {
+	case <-drained:
+		t.Fatal("drain callback fired before the in-flight run finished")
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	close(release)
+	select {
+	case <-drained:
+	case <-time.After(2 * time.Second):
+		t.Fatal("drain callback did not run after the in-flight run completed")
+	}
+	select {
+	case <-drained:
+		t.Fatal("drain callback fired more than once")
+	case <-time.After(120 * time.Millisecond):
+	}
+	active, already = manager.RequestDrain(func() { drained <- struct{}{} })
+	if active != 0 || !already {
+		t.Fatalf("post-drain RequestDrain = (%d, %v), want (0, true)", active, already)
+	}
+}
+
 func TestProgressThrottleUsesInjectedClock(t *testing.T) {
 	workspace := t.TempDir()
 	hub := newFakeHub(protocol.WorkspaceBinding{

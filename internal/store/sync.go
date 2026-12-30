@@ -63,6 +63,27 @@ func (q *Queries) ListActiveSessions(ctx context.Context) ([]Session, error) {
 	return out, rows.Err()
 }
 
+// ListRunningActiveSessions returns active session generations left in the
+// running state by a previous process. Startup reconciliation resets them.
+func (q *Queries) ListRunningActiveSessions(ctx context.Context) ([]Session, error) {
+	rows, err := q.tx.QueryContext(ctx,
+		`SELECT `+sessionCols+` FROM sessions WHERE active=1 AND state='running'
+		 ORDER BY mission_id, slot, generation`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Session
+	for rows.Next() {
+		s, err := scanSession(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
 // EventsAfterPage returns one cursor page plus the high-water mark observed in
 // the same read transaction. hasMore is true when at least limit+1 rows exist.
 func (q *Queries) EventsAfterPage(ctx context.Context, after int64, limit int) (events []Event, highWater int64, hasMore bool, err error) {
@@ -119,6 +140,26 @@ func (q *Queries) ListMessagesByMissionLimit(ctx context.Context, missionID stri
 		`SELECT `+messageCols+` FROM (
 		   SELECT `+messageCols+` FROM messages WHERE mission_id=? ORDER BY created_at DESC, id DESC LIMIT ?
 		 ) ORDER BY created_at, id`, missionID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Message
+	for rows.Next() {
+		m, err := scanMessage(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// ListMessagesByMissionChronological returns every message of a mission in
+// insertion-aware chronological order for startup reconciliation.
+func (q *Queries) ListMessagesByMissionChronological(ctx context.Context, missionID string) ([]Message, error) {
+	rows, err := q.tx.QueryContext(ctx,
+		`SELECT `+messageCols+` FROM messages WHERE mission_id=? ORDER BY created_at, rowid`, missionID)
 	if err != nil {
 		return nil, err
 	}

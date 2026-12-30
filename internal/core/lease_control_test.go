@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -375,5 +376,190 @@ func TestRecoverExpiresGatesLeasesAndCleansTempObjects(t *testing.T) {
 	}
 	if err := env.h.CheckLease(ctx, "repo:test", env.attach.SessionID, env.attach.TurnID, 1); leaseCode(err) != protocol.CodeLeaseExpired {
 		t.Fatalf("check recovered expired lease err=%v", err)
+	}
+}
+
+func TestRecoverResetsRunningSessionsAndClosesDanglingProgress(t *testing.T) {
+	env := newTestEnv(t, nil, nil)
+	ctx := context.Background()
+	dev, _ := pairTestDevice(t, env, "mac", "macos")
+	if _, err := env.h.HandleDeviceCommand(ctx, dev.ID, protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "cmd_recover_workspace", Action: protocol.CommandUpsertWorkspace,
+		ExpectedRev: 0, WorkspaceKey: env.mission.WorkspaceKey,
+		WorkspacePrimaryPath: t.TempDir(),
+	}); err != nil {
+		t.Fatalf("upsert workspace: %v", err)
+	}
+	job := protocol.DispatchJob{
+		MissionID: env.mission.ID, RunID: env.run.ID, OperationID: "op_recover_running",
+		Slot: "executor", ProviderKind: "engine-a", WorkspaceKey: env.mission.WorkspaceKey,
+		Permission: "readonly", Prompt: "recover interrupted execution",
+	}
+	execSession, err := env.h.BeginExecution(ctx, job)
+	if err != nil {
+		t.Fatalf("BeginExecution: %v", err)
+	}
+	running := getSession(t, env, execSession.SessionID)
+	if !running.Active || running.State != "running" || running.ActiveTurnID == "" {
+		t.Fatalf("running session before recovery = %+v", running)
+	}
+	if err := env.h.ReportExecutionProgress(ctx, protocol.RunProgressReport{
+		MissionID: env.mission.ID, RunID: env.run.ID, SessionID: execSession.SessionID,
+		AuthorID: "executor", Text: "执行中",
+	}); err != nil {
+		t.Fatalf("execution progress: %v", err)
+	}
+	if _, err := env.h.AdminReport(ctx, AdminReportInput{
+		MissionID: env.mission.ID, Slot: "reviewer", Status: "progress", Summary: "评审中",
+	}); err != nil {
+		t.Fatalf("admin progress: %v", err)
+	}
+	if _, err := env.h.AdminReport(ctx, AdminReportInput{
+		MissionID: env.mission.ID, Slot: "mapper", Status: "progress", Summary: "测绘中",
+	}); err != nil {
+		t.Fatalf("normal progress: %v", err)
+	}
+	if _, err := env.h.AdminReport(ctx, AdminReportInput{
+		MissionID: env.mission.ID, Slot: "mapper", Status: "done", Summary: "测绘完成",
+	}); err != nil {
+		t.Fatalf("normal done: %v", err)
+	}
+	archived, err := env.h.CreateMission(ctx, CreateMissionInput{
+		Title: "归档恢复测试", WorkspaceKey: env.mission.WorkspaceKey,
+	})
+	if err != nil {
+		t.Fatalf("create archived mission: %v", err)
+	}
+	if _, err := env.h.AdminReport(ctx, AdminReportInput{
+		MissionID: archived.ID, Slot: "executor", Status: "progress", Summary: "归档中的进度",
+	}); err != nil {
+		t.Fatalf("archived progress: %v", err)
+	}
+	if _, err := env.h.HandleDeviceCommand(ctx, dev.ID, protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "cmd_recover_archive", Action: protocol.CommandArchiveMission,
+		MissionID: archived.ID, ExpectedRev: archived.Rev,
+	}); err != nil {
+		t.Fatalf("archive mission: %v", err)
+	}
+
+	rep, err := env.h.Recover(ctx)
+	if err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	if rep.ReconciledSessions != 1 || rep.ClosedProgressReports != 2 {
+		t.Fatalf("recovery counts = %+v, want 1 reconciled session and 2 closed progress reports", rep)
+	}
+	recovered := getSession(t, env, execSession.SessionID)
+	if !recovered.Active || recovered.State != "idle" || recovered.ActiveTurnID != "" ||
+		recovered.Rev != running.Rev+1 {
+		t.Fatalf("recovered session = %+v, before = %+v", recovered, running)
+	}
+
+	var events []store.Event
+	if err := env.st.Read(ctx, func(q *store.Queries) error {
+		var err error
+		events, err = q.ListEvents(ctx, 0, 1000)
+		return err
+	}); err != nil {
+		t.Fatalf("list events: %v", err)
+	}
+	foundSessionEvent := false
+	for _, ev := range events {
+		if ev.Kind == "session.updated" && ev.EntityRef == recovered.ID && ev.EntityRev == recovered.Rev {
+			foundSessionEvent = true
+			var projection map[string]any
+			if err := json.Unmarshal([]byte(ev.ProjectionJSON), &projection); err != nil {
+				t.Fatalf("decode session event: %v", err)
+			}
+			if projection["state"] != "idle" || projection["session_id"] != recovered.ID {
+				t.Fatalf("session event projection = %v", projection)
+			}
+		}
+	}
+	if !foundSessionEvent {
+		t.Fatalf("missing session.updated event for reconciled session %s", recovered.ID)
+	}
+
+	messages := env.messages()
+	doneByAuthor := map[string][]store.Message{}
+	for _, message := range messages {
+		if message.Kind == "report.done" {
+			doneByAuthor[message.AuthorID] = append(doneByAuthor[message.AuthorID], message)
+		}
+	}
+	for _, author := range []string{"executor", "reviewer"} {
+		if len(doneByAuthor[author]) != 1 {
+			t.Fatalf("%s done messages = %+v, want exactly one synthesized report.done", author, doneByAuthor[author])
+		}
+		done := doneByAuthor[author][0]
+		var body protocol.ReportDone
+		if err := json.Unmarshal([]byte(done.BodyJSON), &body); err != nil {
+			t.Fatalf("decode %s done body: %v", author, err)
+		}
+		if body.Kind != "done" || body.Outcome != recoveryInterruptedOutcome ||
+			body.ArtifactIDs == nil || len(body.ArtifactIDs) != 0 ||
+			!bytes.Contains([]byte(done.BodyJSON), []byte(`"artifact_ids":[]`)) {
+			t.Fatalf("%s synthesized done body = %s", author, done.BodyJSON)
+		}
+		if author == "executor" &&
+			(done.SessionID != execSession.SessionID || done.RunID != env.run.ID) {
+			t.Fatalf("executor synthesized done = %+v", done)
+		}
+		if author == "reviewer" && done.SessionID != "" {
+			t.Fatalf("reviewer synthesized done = %+v", done)
+		}
+		foundEvent := false
+		for _, ev := range events {
+			if ev.Kind != "message.appended" || ev.EntityRef != done.ID {
+				continue
+			}
+			foundEvent = true
+			var projection map[string]any
+			if err := json.Unmarshal([]byte(ev.ProjectionJSON), &projection); err != nil {
+				t.Fatalf("decode message event: %v", err)
+			}
+			if projection["message_id"] != done.ID || projection["kind"] != "report.done" {
+				t.Fatalf("message event projection = %v", projection)
+			}
+		}
+		if !foundEvent {
+			t.Fatalf("missing message.appended event for synthesized done %s", done.ID)
+		}
+	}
+	if len(doneByAuthor["mapper"]) != 1 {
+		t.Fatalf("mapper done messages = %+v", doneByAuthor["mapper"])
+	}
+	var mapperBody protocol.ReportDone
+	if err := json.Unmarshal([]byte(doneByAuthor["mapper"][0].BodyJSON), &mapperBody); err != nil {
+		t.Fatal(err)
+	}
+	if mapperBody.Outcome != "测绘完成" {
+		t.Fatalf("normal mapper history was rewritten: %+v", mapperBody)
+	}
+
+	var archivedMessages []store.Message
+	if err := env.st.Read(ctx, func(q *store.Queries) error {
+		var err error
+		archivedMessages, err = q.ListMessagesByMission(ctx, archived.ID)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, message := range archivedMessages {
+		if message.Kind == "report.done" {
+			t.Fatalf("archived mission received synthesized done: %+v", message)
+		}
+	}
+
+	beforeIdempotent := len(env.messages())
+	rep2, err := env.h.Recover(ctx)
+	if err != nil {
+		t.Fatalf("second Recover: %v", err)
+	}
+	if rep2.ReconciledSessions != 0 || rep2.ClosedProgressReports != 0 {
+		t.Fatalf("second recovery counts = %+v, want zero", rep2)
+	}
+	if got := len(env.messages()); got != beforeIdempotent {
+		t.Fatalf("second Recover appended messages: before=%d after=%d", beforeIdempotent, got)
 	}
 }

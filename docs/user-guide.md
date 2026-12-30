@@ -2,7 +2,7 @@
 
 > 写给只想把事情推进的人。你不需要懂协议、schema 或命令行。
 > 需要精确字段、路由和边界时，再查 [current-state.md](current-state.md)。
-> 本手册口径：**2026-12-30** · `develop` · Wave 5j。
+> 本手册口径：**2026-12-30** · `develop` · Wave 5k。
 
 ## 1. 先把 Pigeon 想成三样东西
 
@@ -39,6 +39,23 @@ launchctl print gui/$(id -u)/<your.launchd.label>
 
 覆盖新二进制后执行 `kickstart -k`，看到 `state = running` 且 `pid` 已更新即可。
 注意：LaunchAgent 只保证进程常驻，Mac 进入睡眠时手机仍会离线。
+
+需要不断流地热升级 `pigeond` 时，可以原子替换二进制后调用本机私有 UDS 命令：
+
+```sh
+go build -o ~/.pigeon/bin/pigeond.new ./cmd/pigeond
+mv ~/.pigeon/bin/pigeond.new ~/.pigeon/bin/pigeond
+~/.pigeon/bin/pigeond admin reload --socket ~/.pigeon/pigeond.sock
+```
+
+`reload` 会输出包含 `scheduled`、`already_scheduled` 与 `active_runs` 的 JSON。服务先停止
+接收新派发（此时新任务收到 `RELOADING`），等待在途执行正常结束，再保留 400ms 让最后一条
+管理响应、WebSocket 事件与 APNs 队列发出，然后干净退出。它不会写入全局急停，所以
+`control_state.stopped` 保持 `0`；LaunchAgent 的 `KeepAlive=true` 会立刻拉起新 PID。
+反复执行 `reload` 是幂等的，不会重复安排退出。启动恢复还会把上次中断遗留的 `running` 会话
+复位为 `idle`，并给没有后续完成报告的断尾 `report.progress` 补一条说明「服务已重启，上一条
+在途执行已中断」的 `report.done`，界面不会再永久停留在转圈状态；正常完成的进度—完成记录
+和历史归档议题不会被改写。
 
 ### 2.2 Tailscale 与 5G 远程
 
@@ -282,6 +299,11 @@ iOS 没有 Mac 文件系统权限；在绑定页手输 Mac 上的绝对路径即
 按顺序查：iPhone 上的 Tailscale 是否在线、Mac 是否睡眠/断网、`pigeond serve` 是否在运行、
 `tailscale serve status` 是否仍指向 `http://127.0.0.1:8787`、是否误开了 funnel 或改了
 服务端地址。401 是设备凭据失效，重新配对；连接超时通常是网络或 Mac 睡眠。
+
+**刚升级或重启过服务，界面还停在「正在处理」？**
+新版本启动时会自动恢复：遗留的 `running` 会话复位为 `idle`，断尾的 `report.progress`
+会补写一条重启中断说明的 `report.done`。如果看到收尾消息，说明上一条在途执行被打断，核对
+进度后按需重新派发即可。正常完成的历史不会重复补写，归档议题也不会被修改。
 
 **为什么有些 `file://` 链接不能点？**
 只有助手 Markdown 消息里的 `file://` 链接会被拦截；普通文本路径、代码块里的路径和

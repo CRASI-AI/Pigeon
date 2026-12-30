@@ -497,6 +497,44 @@ func TestUDSAdminReportMissionWorkspaceArchivedStoppedAndRedactedPush(t *testing
 	}
 }
 
+func TestUDSAdminReloadRequiresHandlerAndReturnsResult(t *testing.T) {
+	f := newUDSFixture(t)
+	missing := f.admin(t, AdminReload, struct{}{})
+	if missing.OK || missing.Error == nil ||
+		missing.Error.Code != protocol.CodeUnavailable {
+		t.Fatalf("reload without handler = %+v", missing)
+	}
+
+	called := make(chan struct{}, 2)
+	f.srv.SetReloadHandler(func(context.Context) (any, error) {
+		called <- struct{}{}
+		return protocol.AdminReloadResult{
+			Scheduled: true, AlreadyScheduled: false, ActiveRuns: 2,
+		}, nil
+	})
+	resp := f.admin(t, AdminReload, struct{}{})
+	var got protocol.AdminReloadResult
+	decodeAdminResult(t, resp, &got)
+	if !got.Scheduled || got.AlreadyScheduled || got.ActiveRuns != 2 {
+		t.Fatalf("reload result = %+v", got)
+	}
+	select {
+	case <-called:
+	case <-time.After(2 * time.Second):
+		t.Fatal("reload handler was not invoked")
+	}
+
+	f.srv.SetReloadHandler(func(context.Context) (any, error) {
+		return nil, protocol.E(protocol.CodeUnavailable, "reload unavailable")
+	})
+	failed := f.admin(t, AdminReload, struct{}{})
+	if failed.OK || failed.Error == nil ||
+		failed.Error.Code != protocol.CodeUnavailable ||
+		failed.Error.Message != "reload unavailable" {
+		t.Fatalf("reload handler failure = %+v", failed)
+	}
+}
+
 func int64p(v int64) *int64 { return &v }
 
 func TestRunningMarkerDetectsUncleanExitAndSupportsCleanRemoval(t *testing.T) {

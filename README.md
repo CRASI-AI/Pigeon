@@ -1,8 +1,8 @@
 # Pigeon（信鸽）
 
 > 个人 Mac 上的议题式 AI 研发指挥台，Mac + iPad + iPhone 原生三端。
-> 当前口径：**2026-12-30** · 分支 `develop` · SQLite **schema v5** · **Wave 5j**
-> （含 Wave 4a/4b 与 Wave 5a–5j 收口）。
+> 当前口径：**2026-12-30** · 分支 `develop` · SQLite **schema v5** · **Wave 5k**
+> （含 Wave 4a/4b 与 Wave 5a–5k 收口）。
 > 权威字段、路由与边界见 [docs/current-state.md](docs/current-state.md)；日常用法见
 > [docs/user-guide.md](docs/user-guide.md)。
 
@@ -48,7 +48,7 @@ MCP 汇报进度、提交只读产物、发起需要你拍板的门禁；你也�
 `0.0.0.0` / `::`。UDS 是本机管理面；HTTP/WS 是双端同步面；下行执行与只读观察都在本机
 运行，远程客户端不直接读宿主机任意路径。
 
-## Wave 4a/4b + Wave 5a–5j 能力一览
+## Wave 4a/4b + Wave 5a–5k 能力一览
 
 | 能力 | 当前状态 |
 |---|---|
@@ -70,6 +70,7 @@ MCP 汇报进度、提交只读产物、发起需要你拍板的门禁；你也�
 | 三端导航 | ✅ iPhone 三个底部 Tab（议题 / 额度 / 设置）；iPad 常规宽度与 Mac 共用双栏侧边栏（按项目分组的活跃议题、已归档折叠组、全局额度 / 工作区 / 角色管理 / 设置）；iPhone「设置」提供工作台配置入口，未配对或 401 失效时回到「连接与配对」页；全端统一使用「议题」文案 |
 | 议题与审批 | ✅ 议题归档/删除、角色管理（含系统默认执行配置）、全局急停与显式恢复、只读产物预览、APNs 脱敏推送 |
 | 常驻与远程 | ✅ LaunchAgent 常驻 + Tailscale Serve（仅 tailnet）+ 5G 手机远程使用；Mac 防休眠是远程可用性关键 |
+| 优雅热更与启动恢复 | ✅ 本机私有 UDS `pigeond admin reload` 停止接收新派发、排空在途任务后干净退出（`control_state.stopped` 保持 0），由 LaunchAgent `KeepAlive=true` 拉起新二进制；启动恢复把遗留 `running` 会话复位为 `idle`，并为断尾 `report.progress` 补写收尾 `report.done` |
 
 ## 仓库结构
 
@@ -135,8 +136,21 @@ launchctl kickstart -k gui/$(id -u)/<your.launchd.label>
 launchctl print gui/$(id -u)/<your.launchd.label>
 ```
 
-升级二进制后执行 `kickstart -k`，确认 `state = running` 且 `pid` 更新；不要把真实标签、
-密钥或本机路径写进仓库。LaunchAgent 只保证进程重启，Mac 睡眠时仍然离线。
+升级二进制时先原子替换文件，再通过本机私有 UDS 请求排空重启，让 LaunchAgent 拉起新进程：
+
+```sh
+go build -o ~/.pigeon/bin/pigeond.new ./cmd/pigeond
+mv ~/.pigeon/bin/pigeond.new ~/.pigeon/bin/pigeond
+~/.pigeon/bin/pigeond admin reload --socket ~/.pigeon/pigeond.sock
+```
+
+`reload` 会返回包含 `scheduled`、`already_scheduled` 与 `active_runs` 的 JSON；有在途执行时
+先等待其结束，期间新派发会收到 `RELOADING`，排空后保留 400ms 缓冲干净退出，`stopped` 保持
+`0`，再由 `KeepAlive=true` 拉起更新的 PID。也可以直接执行 `launchctl kickstart -k` 强制
+重启，确认 `state = running` 且 `pid` 更新。启动恢复会同步把上次中断遗留的 `running` 会话
+复位为 `idle`，并为断尾的 `report.progress` 补写一条说明重启中断的 `report.done`，避免界面
+永久残留转圈。不要把真实标签、密钥或本机路径写进仓库。LaunchAgent 只保证进程重启，Mac 睡眠
+时仍然离线。
 
 ### 3. Tailscale Serve 与 5G 远程使用
 

@@ -48,7 +48,7 @@ Usage:
       Start the stateless stdio MCP server. Capability token is read from PIGEON_TOKEN.
   pigeond admin <command> --socket <path> [flags]
       Commands: create-mission, create-run, attach-observe, pair, devices,
-      revoke-device, update-device-apns, decide, stop, rearm, report.
+      revoke-device, update-device-apns, decide, stop, rearm, report, reload.
       Run "pigeond admin help" for flags.
 
 Commands:
@@ -83,6 +83,8 @@ Usage:
   pigeond admin rearm --socket <path> --epoch <current-epoch>
   pigeond admin report --socket <path> [--mission-id <id> | --workspace-key <key>] [--slot executor] [--status done|progress|failed] [--summary <text> | --summary-file <path>]
       --mission-id wins over --workspace-key; --summary-file - reads the report body from stdin.
+  pigeond admin reload --socket <path>
+      Drain in-flight executions and exit cleanly so LaunchAgent KeepAlive restarts the upgraded binary.
   pigeond admin help
 
 All commands print {"ok":true,"result":...} on stdout. A business rejection prints
@@ -300,11 +302,22 @@ External execution binary overrides: --codex-bin, --agy-bin, --dsh-bin and
 		obs.Wait()
 	}
 	defer stopObserver()
+	reloadCtx, triggerReload := context.WithCancel(context.Background())
+	defer triggerReload()
 	srv, err := uds.ListenWithLock(abs, lock, hub, logger)
 	if err != nil {
 		_ = st.Close()
 		return err
 	}
+	srv.SetReloadHandler(func(context.Context) (any, error) {
+		active, already := runnerManager.RequestDrain(func() {
+			time.Sleep(400 * time.Millisecond)
+			triggerReload()
+		})
+		return protocol.AdminReloadResult{
+			Scheduled: true, AlreadyScheduled: already, ActiveRuns: active,
+		}, nil
+	})
 	ctrl, _ := hub.ControlState(ctx)
 	logger.Printf("serving socket=%s db=%s epoch=%d stopped=%v recovered=%+v", srv.SocketPath(), st.Path(), ctrl.Epoch, ctrl.Stopped, recovery)
 
@@ -403,7 +416,10 @@ External execution binary overrides: --codex-bin, --agy-bin, --dsh-bin and
 	shutdownDone := make(chan struct{})
 	go func() {
 		defer close(shutdownDone)
-		<-sigCtx.Done()
+		select {
+		case <-sigCtx.Done():
+		case <-reloadCtx.Done():
+		}
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		defer cancel()
 		if apiSrv != nil {
@@ -429,6 +445,9 @@ External execution binary overrides: --codex-bin, --agy-bin, --dsh-bin and
 		apnsClient.Close()
 	}
 	_ = st.Close()
+	if err := removeMarker(); err != nil {
+		logger.Printf("running marker cleanup: %v", err)
+	}
 	if serveErr != nil {
 		return serveErr
 	}
@@ -664,6 +683,8 @@ func runAdmin(args []string) error {
 		return adminRearm(rest)
 	case "report":
 		return adminReport(rest)
+	case "reload":
+		return adminReload(rest)
 	default:
 		fmt.Fprint(os.Stderr, adminUsage)
 		return fmt.Errorf("unknown admin command %q", sub)
@@ -834,6 +855,28 @@ func adminStop(args []string) error {
 	resp, err := client.Admin(ctx, uds.AdminStop, struct {
 		Reason string `json:"reason,omitempty"`
 	}{Reason: *reason})
+	if err != nil {
+		return err
+	}
+	return printAdmin(resp)
+}
+
+func adminReload(args []string) error {
+	fs := newFlagSet("pigeond admin reload", adminUsage)
+	socket := fs.String("socket", "", "pigeond UDS socket (required)")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if fs.NArg() != 0 || *socket == "" {
+		return errors.New("reload requires --socket")
+	}
+	client, ctx, cancel := adminClient(*socket)
+	defer cancel()
+	defer client.CloseIdleConnections()
+	resp, err := client.Admin(ctx, uds.AdminReload, struct{}{})
 	if err != nil {
 		return err
 	}
