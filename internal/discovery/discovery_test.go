@@ -1057,3 +1057,203 @@ func TestDiscoverProjectsMissingStoresDegradeToEmpty(t *testing.T) {
 		t.Fatalf("missing stores returned %+v", projects)
 	}
 }
+
+func TestIsTCCProtectedPathIsLexicalAndCaseInsensitive(t *testing.T) {
+	scanner := NewScanner(Options{HomeDir: "/opt/pigeon-test-home"})
+	for _, raw := range []string{
+		"/opt/pigeon-test-home/Documents",
+		"/opt/pigeon-test-home/documents/child",
+		"/opt/pigeon-test-home/Desktop/child",
+		"/opt/pigeon-test-home/Downloads/child",
+		"/opt/pigeon-test-home/DoCuMeNtS/secret-proj",
+	} {
+		if !scanner.isTCCProtectedPath(raw) {
+			t.Errorf("isTCCProtectedPath(%q) = false, want true", raw)
+		}
+	}
+	for _, raw := range []string{
+		"",
+		"/opt/pigeon-test-home",
+		"/opt/pigeon-test-home/Workspaces/real-proj",
+		"/opt/pigeon-test-home/Documents2/real-proj",
+		"/opt/pigeon-test-home/Desktop-archive/real-proj",
+		"/opt/other/Documents/real-proj",
+		"Documents/real-proj",
+		"/opt/pigeon-test-home/Documents/../Workspaces/real-proj",
+	} {
+		if scanner.isTCCProtectedPath(raw) {
+			t.Errorf("isTCCProtectedPath(%q) = true, want false", raw)
+		}
+	}
+}
+
+func TestDiscoverProjectsSkipsTCCProtectedDirectoriesUnlessExplicitlyBound(t *testing.T) {
+	base := t.TempDir()
+	home := filepath.Join(base, "home")
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	home = canonicalPath(home)
+	realProject := filepath.Join(home, "Workspaces", "real-proj")
+	documents := filepath.Join(home, "Documents")
+	desktop := filepath.Join(home, "Desktop")
+	downloads := filepath.Join(home, "Downloads")
+	secretProject := filepath.Join(documents, "secret-proj")
+	deskProject := filepath.Join(desktop, "desk-proj")
+	dlProject := filepath.Join(downloads, "dl-proj")
+	for _, dir := range []string{realProject, secretProject, deskProject, dlProject} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	realProject = canonicalPath(realProject)
+	secretProject = canonicalPath(secretProject)
+	deskProject = canonicalPath(deskProject)
+	dlProject = canonicalPath(dlProject)
+	projects := []string{realProject, secretProject, deskProject, dlProject}
+	projectNames := []string{"real-proj", "secret-proj", "desk-proj", "dl-proj"}
+	baseTime := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	fileURI := func(path string) string {
+		return (&url.URL{Scheme: "file", Path: path}).String()
+	}
+
+	agyProjectsDir := filepath.Join(home, ".gemini", "config", "projects")
+	if err := os.MkdirAll(agyProjectsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	agyDB := filepath.Join(base, "agy", "conversation_summaries.db")
+	if err := os.MkdirAll(filepath.Dir(agyDB), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	agyStatements := []string{
+		`CREATE TABLE conversation_summaries (
+		 conversation_id TEXT, last_modified_time TEXT, workspace_uris TEXT,
+		 project_id TEXT, parent_conversation_id TEXT
+		)`,
+	}
+	for i, path := range projects {
+		projectID := fmt.Sprintf("proj-%d", i)
+		writeDiscoveryFile(t,
+			filepath.Join(agyProjectsDir, projectID+".json"),
+			fmt.Sprintf(`{"id":%q,"name":%q,"projectResources":{"resources":[{"folderUri":%q}]}}`,
+				projectID, projectNames[i], fileURI(path)),
+			baseTime)
+		uris, err := json.Marshal([]string{fileURI(path)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		agyStatements = append(agyStatements, fmt.Sprintf(
+			`INSERT INTO conversation_summaries VALUES ('agy-%d','%s','%s','%s','')`,
+			i, baseTime.Add(time.Duration(i+1)*time.Minute).Format(time.RFC3339),
+			strings.ReplaceAll(string(uris), "'", "''"), projectID))
+	}
+	createDiscoveryDB(t, agyDB, agyStatements...)
+
+	codexDB := filepath.Join(base, "codex", "state_5.sqlite")
+	if err := os.MkdirAll(filepath.Dir(codexDB), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	codexStatements := []string{
+		`CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT, updated_at_ms INTEGER)`,
+		`CREATE TABLE project_roots (project_id TEXT, path TEXT)`,
+		`CREATE TABLE threads (cwd TEXT, updated_at INTEGER)`,
+	}
+	for i, path := range projects {
+		codexStatements = append(codexStatements,
+			fmt.Sprintf(`INSERT INTO projects VALUES ('codex-%d','Codex %s',%d)`,
+				i, projectNames[i], baseTime.Add(time.Duration(i)*time.Minute).UnixMilli()),
+			fmt.Sprintf(`INSERT INTO project_roots VALUES ('codex-%d','%s')`, i, path),
+			fmt.Sprintf(`INSERT INTO threads VALUES ('%s',%d)`,
+				path, baseTime.Add(time.Duration(i)*time.Minute).Unix()),
+		)
+	}
+	createDiscoveryDB(t, codexDB, codexStatements...)
+
+	dshRoot := filepath.Join(base, "dsh")
+	for i, path := range projects {
+		sessionID := fmt.Sprintf("10000000-0000-4000-8000-%012d", i)
+		writeDiscoveryFile(t,
+			filepath.Join(dshRoot, "--"+encodeDSHPath(path)+"--", sessionID, "session.v4.jsonl.zstd"),
+			"fixture", baseTime.Add(time.Duration(i)*time.Minute))
+	}
+
+	mcodeDB := filepath.Join(base, "mcode", "runtime-state.sqlite")
+	if err := os.MkdirAll(filepath.Dir(mcodeDB), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	mcodeStatements := []string{
+		`CREATE TABLE local_runtime_projects (
+		 project_kind TEXT, workspace_dir TEXT, hidden INTEGER,
+		 display_name TEXT, session_count INTEGER, latest_activity_at_ms INTEGER
+		)`,
+	}
+	for i, path := range projects {
+		mcodeStatements = append(mcodeStatements, fmt.Sprintf(
+			`INSERT INTO local_runtime_projects VALUES ('workspace','%s',0,'%s',%d,%d)`,
+			path, projectNames[i], i+1, baseTime.Add(time.Duration(i)*time.Minute).UnixMilli()))
+	}
+	createDiscoveryDB(t, mcodeDB, mcodeStatements...)
+
+	scanner := NewScanner(Options{
+		HomeDir:          home,
+		AgyProjectsDir:   agyProjectsDir,
+		AgySQLitePath:    agyDB,
+		AgyCLISQLitePath: filepath.Join(base, "missing-agy-cli.db"),
+		CodexStatePath:   codexDB,
+		CodexSessionsDir: filepath.Join(base, "missing-codex-sessions"),
+		DSHSessionsDir:   dshRoot,
+		MCodeSQLitePath:  mcodeDB,
+		Now:              func() time.Time { return baseTime.Add(time.Hour) },
+	})
+	assertPaths := func(got []protocol.DiscoveredProject, want ...string) {
+		t.Helper()
+		if len(got) != len(want) {
+			t.Fatalf("projects = %+v, want paths %v", got, want)
+		}
+		seen := make(map[string]protocol.DiscoveredProject, len(got))
+		for _, project := range got {
+			seen[project.PrimaryPath] = project
+		}
+		for _, path := range want {
+			if _, ok := seen[path]; !ok {
+				t.Fatalf("project %q missing from %+v", path, got)
+			}
+		}
+	}
+
+	got, err := scanner.DiscoverProjects(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("DiscoverProjects: %v", err)
+	}
+	assertPaths(got, realProject)
+	realFound, ok := findDiscoveredProject(got, realProject)
+	if !ok || strings.Join(realFound.Providers, ",") != "agy,codex,dsh,mcode" {
+		t.Fatalf("real project = %+v ok=%v", realFound, ok)
+	}
+
+	if err := os.Chmod(documents, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(documents, 0o700) })
+	got, err = scanner.DiscoverProjects(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("DiscoverProjects with unreadable Documents: %v", err)
+	}
+	assertPaths(got, realProject)
+	if err := os.Chmod(documents, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err = scanner.DiscoverProjects(context.Background(), []protocol.WorkspaceBinding{{
+		WorkspaceKey: "repo:secret", PrimaryPath: secretProject,
+	}})
+	if err != nil {
+		t.Fatalf("DiscoverProjects with explicit binding: %v", err)
+	}
+	assertPaths(got, realProject, secretProject)
+	secretFound, ok := findDiscoveredProject(got, secretProject)
+	if !ok || !secretFound.AlreadyBound || secretFound.BoundWorkspaceKey != "repo:secret" ||
+		strings.Join(secretFound.Providers, ",") != "agy,codex,dsh,mcode" {
+		t.Fatalf("explicitly bound secret project = %+v ok=%v", secretFound, ok)
+	}
+}

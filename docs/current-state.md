@@ -1,6 +1,6 @@
 # Pigeon 当前系统权威现状（schema v6）
 
-> 口径日期：**2026-12-30** · 分支 `develop` · Wave 5o 收口。
+> 口径日期：**2026-12-30** · 分支 `develop` · Wave 5p 收口。
 > 本文逐项对照当前源码，是当前系统现状的**单一权威入口**。
 > 历史设计定稿 [architecture-baseline-v1.md](architecture-baseline-v1.md) 仍有价值，但其中
 > 命令集、路由数、schema 版本与部分 Wave 4 衔接项已被后续波次取代，**冲突时以本文为准**。
@@ -46,6 +46,10 @@ iPad 常规宽度与 Mac 共用 `SidebarShellView` 双栏侧边栏（按 `worksp
   `DefaultEfforts`（跟随引擎默认模型时也可配置角色/议题推理程度）。议题输入栏的会话模式、
   模型、推理程度与权限档位按角色分别解析并记住：当前议题覆写 → 角色全局默认 → 系统默认
   （会话模式固定回退 `.resume`）。
+- **Wave 5n 新增**：聊天滚动稳定化与 Markdown 解析缓存。
+- **Wave 5o-A 新增**：同议题兄弟上下文注入、外部运行写冲突防护与 Antigravity CLI 会话库扫描。
+- **Wave 5p 新增**：自动发现默认跳过 macOS TCC 受保护目录（显式绑定豁免），并新增
+  `scripts/pigeon-build-reload.sh` 实现本机稳定签名构建、原子替换与 `admin reload` 热更。
 
 ```text
 四家 Harness（MCP 上行 / CLI 下行 / 本地只读存储）
@@ -334,6 +338,7 @@ Capability Token 由 `pigeond admin attach-observe` 签发（默认 300 秒，`-
   runtime-state SQLite / 会话目录），按真实目录 canonical 路径与 `provider_hints` 合并；
   `GET /v0/discovery/projects` 返回可选项目，`GET /v0/workspaces/{key}/sessions` 返回某绑定
   工作区的可挂载会话。缺失的存储贡献空结果，不阻塞其它来源。
+- 自动发现默认跳过未显式绑定的 `Documents`/`Desktop`/`Downloads` 目录。
 - 只读打开使用 immutable SQLite DSN，不写 provider 目录。
 
 ### 7.4 四家统一执行器与租约

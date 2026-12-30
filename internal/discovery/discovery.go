@@ -87,6 +87,37 @@ func (s *Scanner) homeDir() string {
 	return filepath.Clean(home)
 }
 
+// isTCCProtectedPath reports whether raw is lexically inside one of macOS's
+// TCC-protected user folders (Documents, Desktop, Downloads). It deliberately
+// performs no filesystem calls so callers can prune these paths before any
+// os.Stat, os.ReadDir or filepath.EvalSymlinks can trigger a privacy prompt.
+func (s *Scanner) isTCCProtectedPath(raw string) bool {
+	value := strings.TrimSpace(raw)
+	if value == "" || !filepath.IsAbs(value) {
+		return false
+	}
+	home := s.homeDir()
+	if home == "" {
+		return false
+	}
+	clean := filepath.Clean(value)
+	if !pathIsWithin(home, clean) {
+		return false
+	}
+	rel, err := filepath.Rel(home, clean)
+	if err != nil || rel == "." || rel == ".." || filepath.IsAbs(rel) ||
+		strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	first := strings.Split(rel, string(filepath.Separator))[0]
+	switch strings.ToLower(first) {
+	case "documents", "desktop", "downloads":
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Scanner) defaultPath(override string, parts ...string) string {
 	return orDefault(override, func() string {
 		home := s.homeDir()
@@ -206,6 +237,70 @@ type agyProjectRecord struct {
 	paths []string
 }
 
+// tccPolicy skips default discovery of TCC-protected home folders while
+// keeping paths the user explicitly saved in workspace bindings discoverable.
+// explicitRoots is normalized lexically only, before any filesystem access.
+type tccPolicy struct {
+	scanner       *Scanner
+	explicitRoots map[string]struct{}
+}
+
+func newTCCPolicy(s *Scanner, bindings []protocol.WorkspaceBinding) *tccPolicy {
+	roots := make(map[string]struct{})
+	for _, binding := range bindings {
+		rawPaths := make([]string, 0, 1+len(binding.ExtraPaths))
+		rawPaths = append(rawPaths, binding.PrimaryPath)
+		rawPaths = append(rawPaths, binding.ExtraPaths...)
+		for _, raw := range rawPaths {
+			value := strings.TrimSpace(raw)
+			if value == "" {
+				continue
+			}
+			roots[filepath.Clean(value)] = struct{}{}
+		}
+	}
+	return &tccPolicy{scanner: s, explicitRoots: roots}
+}
+
+func (p *tccPolicy) isExplicitlyBound(raw string) bool {
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		return false
+	}
+	clean := filepath.Clean(value)
+	if _, ok := p.explicitRoots[clean]; ok {
+		return true
+	}
+	for root := range p.explicitRoots {
+		if pathIsWithin(root, clean) {
+			return true
+		}
+	}
+	return false
+}
+
+// skipPath prunes a candidate project path inside a protected folder unless
+// the user explicitly bound that path (or one of its parents).
+func (p *tccPolicy) skipPath(raw string) bool {
+	return p.scanner.isTCCProtectedPath(raw) && !p.isExplicitlyBound(raw)
+}
+
+// skipTraversal also allows descending through a protected folder when an
+// explicit binding lives below it, so DSH bucket resolution can still reach
+// the bound workspace without reading unrelated protected directories.
+func (p *tccPolicy) skipTraversal(raw string) bool {
+	if !p.scanner.isTCCProtectedPath(raw) || p.isExplicitlyBound(raw) {
+		return false
+	}
+	clean := filepath.Clean(strings.TrimSpace(raw))
+	for root := range p.explicitRoots {
+		if pathIsWithin(clean, root) {
+			return false
+		}
+	}
+	return true
+}
+
 // DiscoverProjects scans the four local Harness stores read-only and returns
 // one merged, canonicalized project per existing directory. Missing stores
 // degrade to an empty contribution from that provider.
@@ -216,17 +311,18 @@ func (s *Scanner) DiscoverProjects(ctx context.Context, bindings []protocol.Work
 	scanCtx, cancel := context.WithTimeout(ctx, discoveryTimeout)
 	defer cancel()
 
+	policy := newTCCPolicy(s, bindings)
 	hits := make([]projectHit, 0, 32)
-	agyHits, agyProjects := s.collectAgyProjects(scanCtx)
+	agyHits, agyProjects := s.collectAgyProjects(scanCtx, policy)
 	hits = append(hits, agyHits...)
-	hits = append(hits, s.collectAgySummaries(scanCtx, agyProjects)...)
-	hits = append(hits, s.collectCodexProjects(scanCtx)...)
-	hits = append(hits, s.collectDSHProjects(scanCtx)...)
-	hits = append(hits, s.collectMCodeProjects(scanCtx)...)
-	return s.mergeDiscoveredProjects(hits, bindings), nil
+	hits = append(hits, s.collectAgySummaries(scanCtx, agyProjects, policy)...)
+	hits = append(hits, s.collectCodexProjects(scanCtx, policy)...)
+	hits = append(hits, s.collectDSHProjects(scanCtx, policy)...)
+	hits = append(hits, s.collectMCodeProjects(scanCtx, policy)...)
+	return s.mergeDiscoveredProjects(hits, bindings, policy), nil
 }
 
-func (s *Scanner) collectAgyProjects(ctx context.Context) ([]projectHit, map[string]agyProjectRecord) {
+func (s *Scanner) collectAgyProjects(ctx context.Context, policy *tccPolicy) ([]projectHit, map[string]agyProjectRecord) {
 	root := s.defaultPath(s.options.AgyProjectsDir, ".gemini", "config", "projects")
 	records := make(map[string]agyProjectRecord)
 	if root == "" {
@@ -284,12 +380,15 @@ func (s *Scanner) collectAgyProjects(ctx context.Context) ([]projectHit, map[str
 			if raw == "" && item.GitFolder != nil {
 				raw = strings.TrimSpace(item.GitFolder.FolderURI)
 			}
-			path, ok := fileURIToPath(raw)
+			rawPath, ok := fileURIToPath(raw)
 			if !ok {
 				continue
 			}
-			path = canonicalPath(path)
-			if path == "" {
+			if policy.skipPath(rawPath) {
+				continue
+			}
+			path := canonicalPath(rawPath)
+			if path == "" || policy.skipPath(path) {
 				continue
 			}
 			if _, seen := seenPaths[path]; seen {
@@ -313,7 +412,7 @@ func (s *Scanner) collectAgyProjects(ctx context.Context) ([]projectHit, map[str
 	return hits, records
 }
 
-func (s *Scanner) collectAgySummaries(ctx context.Context, projects map[string]agyProjectRecord) []projectHit {
+func (s *Scanner) collectAgySummaries(ctx context.Context, projects map[string]agyProjectRecord, policy *tccPolicy) []projectHit {
 	paths := []string{
 		s.defaultPath(s.options.AgySQLitePath, ".gemini", "antigravity", "conversation_summaries.db"),
 		s.defaultPath(s.options.AgyCLISQLitePath, ".gemini", "antigravity-cli", "conversation_summaries.db"),
@@ -328,12 +427,12 @@ func (s *Scanner) collectAgySummaries(ctx context.Context, projects map[string]a
 			continue
 		}
 		seen[path] = struct{}{}
-		hits = append(hits, s.scanAgySummaries(ctx, path, projects)...)
+		hits = append(hits, s.scanAgySummaries(ctx, path, projects, policy)...)
 	}
 	return hits
 }
 
-func (s *Scanner) scanAgySummaries(ctx context.Context, path string, projects map[string]agyProjectRecord) []projectHit {
+func (s *Scanner) scanAgySummaries(ctx context.Context, path string, projects map[string]agyProjectRecord, policy *tccPolicy) []projectHit {
 	if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
 		return nil
 	}
@@ -394,6 +493,9 @@ func (s *Scanner) scanAgySummaries(ctx context.Context, path string, projects ma
 			hints["agy"] = id
 		}
 		for _, candidate := range candidates {
+			if policy.skipPath(candidate) {
+				continue
+			}
 			hits = append(hits, projectHit{
 				path: candidate, name: name, nameRank: projectNameRankAgy,
 				providers: []string{"agy"}, sessions: 1, lastActive: mod, hints: hints,
@@ -410,7 +512,7 @@ type codexProjectAccumulator struct {
 	lastActive time.Time
 }
 
-func (s *Scanner) collectCodexProjects(ctx context.Context) []projectHit {
+func (s *Scanner) collectCodexProjects(ctx context.Context, policy *tccPolicy) []projectHit {
 	path := s.defaultPath(s.options.CodexStatePath, ".codex", "state_5.sqlite")
 	if path == "" {
 		return nil
@@ -426,8 +528,11 @@ func (s *Scanner) collectCodexProjects(ctx context.Context) []projectHit {
 
 	byPath := make(map[string]*codexProjectAccumulator)
 	touch := func(raw string) *codexProjectAccumulator {
+		if policy.skipPath(raw) {
+			return nil
+		}
 		canonical := canonicalPath(raw)
-		if canonical == "" {
+		if canonical == "" || policy.skipPath(canonical) {
 			return nil
 		}
 		item := byPath[canonical]
@@ -531,7 +636,7 @@ func (s *Scanner) collectCodexProjects(ctx context.Context) []projectHit {
 	return hits
 }
 
-func (s *Scanner) collectDSHProjects(ctx context.Context) []projectHit {
+func (s *Scanner) collectDSHProjects(ctx context.Context, policy *tccPolicy) []projectHit {
 	root := s.defaultPath(s.options.DSHSessionsDir, ".dsh", "sessions")
 	if root == "" {
 		return nil
@@ -548,8 +653,8 @@ func (s *Scanner) collectDSHProjects(ctx context.Context) []projectHit {
 		if !bucket.IsDir() {
 			continue
 		}
-		path, ok := decodeDSHBucketPath(bucket.Name())
-		if !ok {
+		path, ok := decodeDSHBucketPath(bucket.Name(), policy.skipTraversal)
+		if !ok || policy.skipPath(path) {
 			continue
 		}
 		info, err := os.Stat(path)
@@ -585,7 +690,7 @@ func (s *Scanner) collectDSHProjects(ctx context.Context) []projectHit {
 	return hits
 }
 
-func decodeDSHBucketPath(bucketName string) (string, bool) {
+func decodeDSHBucketPath(bucketName string, skip func(string) bool) (string, bool) {
 	encoded := strings.TrimSpace(bucketName)
 	switch {
 	case strings.HasPrefix(encoded, "--") && strings.HasSuffix(encoded, "--"):
@@ -598,14 +703,14 @@ func decodeDSHBucketPath(bucketName string) (string, bool) {
 	if encoded == "" || strings.ContainsAny(encoded, `/\`) {
 		return "", false
 	}
-	resolved, ok := resolveEncodedDSHPath("/", encoded, 0)
+	resolved, ok := resolveEncodedDSHPath("/", encoded, 0, skip)
 	if !ok || resolved == "/" {
 		return "", false
 	}
 	return resolved, true
 }
 
-func resolveEncodedDSHPath(dir, encoded string, depth int) (string, bool) {
+func resolveEncodedDSHPath(dir, encoded string, depth int, skip func(string) bool) (string, bool) {
 	if depth > 64 {
 		return "", false
 	}
@@ -615,6 +720,9 @@ func resolveEncodedDSHPath(dir, encoded string, depth int) (string, bool) {
 	}
 	for _, entry := range entries {
 		candidate := filepath.Join(dir, entry.Name())
+		if skip != nil && skip(candidate) {
+			continue
+		}
 		isDir := entry.IsDir()
 		if !isDir && entry.Type()&os.ModeSymlink != 0 {
 			if info, err := os.Stat(candidate); err == nil && info.IsDir() {
@@ -629,7 +737,7 @@ func resolveEncodedDSHPath(dir, encoded string, depth int) (string, bool) {
 			return candidate, true
 		}
 		if strings.HasPrefix(encoded, candidateEncoded+"-") {
-			if found, ok := resolveEncodedDSHPath(candidate, encoded, depth+1); ok {
+			if found, ok := resolveEncodedDSHPath(candidate, encoded, depth+1, skip); ok {
 				return found, true
 			}
 		}
@@ -637,7 +745,7 @@ func resolveEncodedDSHPath(dir, encoded string, depth int) (string, bool) {
 	return "", false
 }
 
-func (s *Scanner) collectMCodeProjects(ctx context.Context) []projectHit {
+func (s *Scanner) collectMCodeProjects(ctx context.Context, policy *tccPolicy) []projectHit {
 	path := s.defaultPath(s.options.MCodeSQLitePath, ".minimax", "v2", "sqlite", "runtime-state.sqlite")
 	if path == "" {
 		return nil
@@ -686,6 +794,9 @@ func (s *Scanner) collectMCodeProjects(ctx context.Context) []projectHit {
 		if err := rows.Scan(&displayName, &workspaceDir, &sessionCount, &latestMS); err != nil {
 			continue
 		}
+		if policy.skipPath(workspaceDir.String) {
+			continue
+		}
 		hits = append(hits, projectHit{
 			path: workspaceDir.String, name: strings.TrimSpace(displayName.String),
 			nameRank: projectNameRankMCode, providers: []string{"mcode"},
@@ -695,7 +806,7 @@ func (s *Scanner) collectMCodeProjects(ctx context.Context) []projectHit {
 	return hits
 }
 
-func (s *Scanner) mergeDiscoveredProjects(hits []projectHit, bindings []protocol.WorkspaceBinding) []protocol.DiscoveredProject {
+func (s *Scanner) mergeDiscoveredProjects(hits []projectHit, bindings []protocol.WorkspaceBinding, policy *tccPolicy) []protocol.DiscoveredProject {
 	home := canonicalPath(s.homeDir())
 	bound := make(map[string]string)
 	for _, binding := range bindings {
@@ -724,8 +835,11 @@ func (s *Scanner) mergeDiscoveredProjects(hits []projectHit, bindings []protocol
 	}
 	byPath := make(map[string]*accumulator)
 	for _, hit := range hits {
+		if policy.skipPath(hit.path) {
+			continue
+		}
 		canonical := canonicalPath(hit.path)
-		if canonical == "" {
+		if canonical == "" || policy.skipPath(canonical) {
 			continue
 		}
 		info, err := os.Stat(canonical)
