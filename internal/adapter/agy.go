@@ -79,7 +79,12 @@ func (r *AgyRunner) prepare(ctx context.Context, spec DispatchSpec) ([]string, a
 		if summary := r.desktopContextSummary(spec.NativeSessionID); summary != "" {
 			original := strings.TrimSpace(spec.Prompt)
 			if original != "" {
-				spec.Prompt = agyDesktopContextHeader + summary + agyDesktopCurrentPromptHeader + original
+				if strings.HasPrefix(original, siblingContextHeader) &&
+					strings.Contains(original, currentInstructionHeader) {
+					spec.Prompt = agyDesktopContextHeader + summary + "\n\n" + original
+				} else {
+					spec.Prompt = agyDesktopContextHeader + summary + agyDesktopCurrentPromptHeader + original
+				}
 			}
 		}
 	}

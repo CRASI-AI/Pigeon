@@ -51,19 +51,19 @@ func TestRecentSiblingContextFiltersProgressOwnMessagesAndPreservesOrder(t *test
 	}
 	for _, present := range []string{
 		"观察者：", "【外部会话同步】", "观察结论：编号从 5 开始",
-		"device:human：", "人工决策：保留旧接口兼容", "reviewer-x：", "未登记角色的结论",
+		"用户：人工决策：保留旧接口兼容", "reviewer-x：", "未登记角色的结论",
 	} {
 		if !strings.Contains(got, present) {
 			t.Fatalf("sibling context missing %q: %q", present, got)
 		}
 	}
-	for _, absent := range []string{"自己的旧结论", "过程噪音", "自己的群聊"} {
+	for _, absent := range []string{"自己的旧结论", "过程噪音", "自己的群聊", "device:human"} {
 		if strings.Contains(got, absent) {
 			t.Fatalf("sibling context leaked %q: %q", absent, got)
 		}
 	}
 	first := strings.Index(got, "观察者：")
-	second := strings.Index(got, "device:human：")
+	second := strings.Index(got, "用户：")
 	third := strings.Index(got, "reviewer-x：")
 	if first < 0 || second < 0 || third < 0 || !(first < second && second < third) {
 		t.Fatalf("sibling context is not chronological: %q", got)
@@ -160,7 +160,7 @@ func TestRecentSiblingContextIsBoundedAndUTF8Safe(t *testing.T) {
 	}
 }
 
-func TestFindRunningWorkspaceSessionFiltersArchivedIdleAndOwnSlot(t *testing.T) {
+func TestListRunningWorkspaceSessionsFiltersArchivedIdleAndOwnSlot(t *testing.T) {
 	env := newTestEnv(t, nil, nil)
 	ctx := context.Background()
 	if err := env.h.EnsureDefaultRoles(ctx, []protocol.RoleProfile{
@@ -211,21 +211,21 @@ func TestFindRunningWorkspaceSessionFiltersArchivedIdleAndOwnSlot(t *testing.T) 
 	insertSession("ses_archived_running", missionArchived, "builder", "running", true, 102)
 	insertSession("ses_other_running", missionOther, "builder", "running", true, 103)
 
-	running, found, err := env.h.FindRunningWorkspaceSession(ctx, sharedKey, "mis_current", "builder")
+	running, err := env.h.ListRunningWorkspaceSessions(ctx, sharedKey, "mis_current", "builder")
 	if err != nil {
-		t.Fatalf("FindRunningWorkspaceSession: %v", err)
+		t.Fatalf("ListRunningWorkspaceSessions: %v", err)
 	}
-	if !found || running.MissionID != missionA || running.MissionTitle != "议题甲" ||
-		running.Slot != "observer" || running.DisplayName != "观察者" ||
-		running.SessionID != "ses_running_observer" || running.State != "running" {
-		t.Fatalf("running workspace session = %+v found=%v", running, found)
+	if len(running) != 1 || running[0].MissionID != missionA || running[0].MissionTitle != "议题甲" ||
+		running[0].Slot != "observer" || running[0].DisplayName != "观察者" ||
+		running[0].SessionID != "ses_running_observer" || running[0].State != "running" {
+		t.Fatalf("running workspace sessions = %+v", running)
 	}
 
-	excluded, found, err := env.h.FindRunningWorkspaceSession(ctx, sharedKey, missionA, "observer")
+	excluded, err := env.h.ListRunningWorkspaceSessions(ctx, sharedKey, missionA, "observer")
 	if err != nil {
-		t.Fatalf("FindRunningWorkspaceSession excluded: %v", err)
+		t.Fatalf("ListRunningWorkspaceSessions excluded: %v", err)
 	}
-	if found {
+	if len(excluded) != 0 {
 		t.Fatalf("excluded own slot was reported as running: %+v", excluded)
 	}
 
@@ -240,11 +240,11 @@ func TestFindRunningWorkspaceSessionFiltersArchivedIdleAndOwnSlot(t *testing.T) 
 	}); err != nil {
 		t.Fatalf("mark session idle: %v", err)
 	}
-	idleResult, found, err := env.h.FindRunningWorkspaceSession(ctx, sharedKey, "mis_current", "builder")
+	idleResult, err := env.h.ListRunningWorkspaceSessions(ctx, sharedKey, "mis_current", "builder")
 	if err != nil {
-		t.Fatalf("FindRunningWorkspaceSession idle: %v", err)
+		t.Fatalf("ListRunningWorkspaceSessions idle: %v", err)
 	}
-	if found {
+	if len(idleResult) != 0 {
 		t.Fatalf("idle/archived/other-workspace sessions were reported as running: %+v", idleResult)
 	}
 }

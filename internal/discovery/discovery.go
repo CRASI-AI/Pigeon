@@ -2061,8 +2061,11 @@ func scanAgySummariesDatabase(ctx context.Context, path string, match workspaceM
 }
 
 func agySessionOriginForDatabase(appDataDir, source string, fromCLI bool) (resumable bool, origin string) {
-	if fromCLI && strings.TrimSpace(appDataDir) == "" && strings.TrimSpace(source) == "" {
-		return true, "cli"
+	if fromCLI {
+		dir := strings.ToLower(strings.TrimSpace(appDataDir))
+		if dir == "" || dir == "antigravity-cli" {
+			return true, "cli"
+		}
 	}
 	return agySessionOrigin(appDataDir, source)
 }

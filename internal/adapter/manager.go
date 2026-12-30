@@ -63,7 +63,7 @@ type siblingContextProvider interface {
 // external session already running in the same workspace. Narrow fake Hubs are
 // not required to implement it.
 type runningWorkspaceSessionFinder interface {
-	FindRunningWorkspaceSession(ctx context.Context, workspaceKey, excludeMissionID, excludeSlot string) (protocol.RunningWorkspaceSession, bool, error)
+	ListRunningWorkspaceSessions(ctx context.Context, workspaceKey, excludeMissionID, excludeSlot string) ([]protocol.RunningWorkspaceSession, error)
 }
 
 func imageExtension(mediaType string) string {
@@ -314,6 +314,28 @@ func (m *Manager) HasActiveDispatch(missionID, slot string) bool {
 	return false
 }
 
+// isManagedReadOnly reports whether the manager currently owns an active
+// execution for this mission seat and every such execution is read-only.
+func (m *Manager) isManagedReadOnly(missionID, slot string) bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	found := false
+	for _, handle := range m.runs {
+		if handle.job.MissionID != missionID || handle.job.Slot != slot {
+			continue
+		}
+		permission, ok := validPermissionTier(handle.job.Permission)
+		if !ok || permission != PermissionReadOnly {
+			return false
+		}
+		found = true
+	}
+	return found
+}
+
 func (m *Manager) fireDispatchFinished(missionID, slot, nativeRef string) {
 	m.mu.Lock()
 	fn := m.dispatchFinishedHook
@@ -428,7 +450,7 @@ func (m *Manager) execute(ctx context.Context, handle *runHandle, job protocol.D
 	}
 	if permission == PermissionWorkspace || permission == PermissionElevatedOnce {
 		if finder, ok := m.hub.(runningWorkspaceSessionFinder); ok {
-			running, found, findErr := finder.FindRunningWorkspaceSession(ctx,
+			runningSessions, findErr := finder.ListRunningWorkspaceSessions(ctx,
 				job.WorkspaceKey, job.MissionID, job.Slot)
 			if findErr != nil {
 				code, detail := protocolFailure(findErr, "WORKSPACE_STATUS_UNAVAILABLE",
@@ -436,7 +458,10 @@ func (m *Manager) execute(ctx context.Context, handle *runHandle, job protocol.D
 				m.reportFailure(job, "", code, detail)
 				return
 			}
-			if found {
+			for _, running := range runningSessions {
+				if m.isManagedReadOnly(running.MissionID, running.Slot) {
+					continue
+				}
 				name := strings.TrimSpace(running.DisplayName)
 				if name == "" {
 					name = strings.TrimSpace(running.Slot)

@@ -195,3 +195,48 @@ func TestDiscoverAgyDegradesWhenOneDatabaseIsMissingOrBroken(t *testing.T) {
 		})
 	}
 }
+
+func TestDiscoverAgyCLIDatabaseCascadeSourceRemainsResumable(t *testing.T) {
+	base := t.TempDir()
+	workspace := filepath.Join(base, "workspace")
+	if err := os.MkdirAll(workspace, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cliDB := filepath.Join(base, "cli", "conversation_summaries.db")
+	if err := os.MkdirAll(filepath.Dir(cliDB), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	uris, _ := json.Marshal([]string{(&url.URL{Scheme: "file", Path: workspace}).String()})
+	now := time.Date(2026, 12, 30, 14, 0, 0, 0, time.UTC)
+	const schema = `CREATE TABLE conversation_summaries (
+		conversation_id TEXT, title TEXT, preview TEXT, last_modified_time TEXT,
+		workspace_uris TEXT, project_id TEXT, app_data_dir TEXT, source TEXT,
+		parent_conversation_id TEXT
+	)`
+	id := "66666666-ffff-4666-8666-666666666666"
+	createDiscoveryDB(t, cliDB, schema,
+		fmt.Sprintf(`INSERT INTO conversation_summaries VALUES ('%s','Cascade 会话','','%s','%s','','','CORTEX_TRAJECTORY_SOURCE_CASCADE_CLIENT',NULL)`,
+			id, now.Format("2006-01-02 15:04:05+00:00"), strings.ReplaceAll(string(uris), "'", "''")),
+	)
+	scanner := NewScanner(Options{
+		CodexSessionsDir: filepath.Join(base, "missing-codex"),
+		DSHSessionsDir:   filepath.Join(base, "missing-dsh"),
+		MCodeSQLitePath:  filepath.Join(base, "missing-mcode.sqlite"),
+		AgySQLitePath:    filepath.Join(base, "missing-desktop", "conversation_summaries.db"),
+		AgyCLISQLitePath: cliDB,
+		HomeDir:          filepath.Join(base, "home"),
+	})
+	list, err := scanner.Discover(context.Background(), protocol.WorkspaceBinding{
+		WorkspaceKey: "repo:wave5o-cascade", PrimaryPath: workspace,
+	})
+	if err != nil {
+		t.Fatalf("Discover: %v", err)
+	}
+	if len(list.Sessions) != 1 {
+		t.Fatalf("sessions = %+v, want one CLI cascade session", list.Sessions)
+	}
+	ref := list.Sessions[0]
+	if ref.SessionID != id || !ref.Resumable || ref.Origin != "cli" {
+		t.Fatalf("session = %+v, want resumable cli origin", ref)
+	}
+}

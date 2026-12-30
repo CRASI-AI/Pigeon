@@ -65,6 +65,8 @@ func (h *Hub) RecentSiblingContext(ctx context.Context, missionID, excludeSlot s
 		label := author
 		if name := strings.TrimSpace(names[author]); name != "" {
 			label = name
+		} else if strings.TrimSpace(msg.Kind) == "chat.human" || strings.HasPrefix(author, "device:") {
+			label = "用户"
 		}
 		if label == "" {
 			label = "未知角色"
@@ -159,19 +161,17 @@ func formatSiblingEntry(label, body string, maxBytes int) string {
 	return strings.TrimSpace(truncatedUTF8(prefix+body, maxBytes))
 }
 
-// FindRunningWorkspaceSession reports one other active session that is running
-// in the same workspace. Archived missions, idle sessions and the excluded
-// (mission, slot) pair itself are ignored. The returned identity is path-free.
-func (h *Hub) FindRunningWorkspaceSession(ctx context.Context, workspaceKey, excludeMissionID, excludeSlot string) (protocol.RunningWorkspaceSession, bool, error) {
+// ListRunningWorkspaceSessions reports every other active session that is
+// running in the same workspace. Archived missions, idle sessions and the
+// excluded (mission, slot) pair itself are ignored. Returned identities are
+// path-free.
+func (h *Hub) ListRunningWorkspaceSessions(ctx context.Context, workspaceKey, excludeMissionID, excludeSlot string) ([]protocol.RunningWorkspaceSession, error) {
 	if !protocol.ValidWorkspaceKey(workspaceKey) {
-		return protocol.RunningWorkspaceSession{}, false, protocol.E(protocol.CodeInvalidArgument, "workspace_key is invalid")
+		return nil, protocol.E(protocol.CodeInvalidArgument, "workspace_key is invalid")
 	}
 	excludeMission := strings.TrimSpace(excludeMissionID)
 	exclude := strings.TrimSpace(excludeSlot)
-	var (
-		out   protocol.RunningWorkspaceSession
-		found bool
-	)
+	var out []protocol.RunningWorkspaceSession
 	err := h.st.Read(ctx, func(q *store.Queries) error {
 		missions, err := q.ListMissions(ctx)
 		if err != nil {
@@ -202,16 +202,14 @@ func (h *Hub) FindRunningWorkspaceSession(ctx context.Context, workspaceKey, exc
 				} else if !errors.Is(roleErr, store.ErrNotFound) {
 					return roleErr
 				}
-				out = protocol.RunningWorkspaceSession{
+				out = append(out, protocol.RunningWorkspaceSession{
 					MissionID:    mission.ID,
 					MissionTitle: strings.TrimSpace(mission.Title),
 					Slot:         slot,
 					DisplayName:  display,
 					SessionID:    sess.ID,
 					State:        sess.State,
-				}
-				found = true
-				return nil
+				})
 			}
 		}
 		return nil
@@ -219,9 +217,9 @@ func (h *Hub) FindRunningWorkspaceSession(ctx context.Context, workspaceKey, exc
 	if err != nil {
 		var pe *protocol.Error
 		if errors.As(err, &pe) {
-			return protocol.RunningWorkspaceSession{}, false, pe
+			return nil, pe
 		}
-		return protocol.RunningWorkspaceSession{}, false, protocol.E(protocol.CodeUnavailable, "running workspace session lookup unavailable")
+		return nil, protocol.E(protocol.CodeUnavailable, "running workspace session lookup unavailable")
 	}
-	return out, found, nil
+	return out, nil
 }

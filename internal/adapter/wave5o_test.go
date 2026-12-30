@@ -23,8 +23,7 @@ type wave5oHub struct {
 	siblingErr     error
 	siblingCalls   int
 
-	running      protocol.RunningWorkspaceSession
-	runningFound bool
+	running      []protocol.RunningWorkspaceSession
 	runningErr   error
 	runningCalls int
 
@@ -38,11 +37,11 @@ func (h *wave5oHub) RecentSiblingContext(_ context.Context, _, _ string) (string
 	return h.siblingSummary, h.siblingErr
 }
 
-func (h *wave5oHub) FindRunningWorkspaceSession(_ context.Context, _, _, _ string) (protocol.RunningWorkspaceSession, bool, error) {
+func (h *wave5oHub) ListRunningWorkspaceSessions(_ context.Context, _, _, _ string) ([]protocol.RunningWorkspaceSession, error) {
 	h.waveMu.Lock()
 	defer h.waveMu.Unlock()
 	h.runningCalls++
-	return h.running, h.runningFound, h.runningErr
+	return append([]protocol.RunningWorkspaceSession(nil), h.running...), h.runningErr
 }
 
 func (h *wave5oHub) ProposeElevatedRetryGate(_ context.Context, req protocol.ElevatedRetryProposal) (string, error) {
@@ -144,14 +143,24 @@ printf '%s\n' '{"event":"result","result":{"conversation_id":"conv-compose","sta
 		t.Fatalf("Run: %v", err)
 	}
 	recorded := readTestFile(t, filepath.Join(workspace, "prompt.txt"))
-	for _, needle := range []string{
+	if count := strings.Count(recorded, "【当前新指令】"); count != 1 {
+		t.Fatalf("composed prompt has %d current instruction headers, want 1: %q", count, recorded)
+	}
+	ordered := []string{
 		agyDesktopContextHeader, "桌面历史问题", "桌面历史回复",
 		siblingContextHeader, "乙角色：同议题结论",
 		currentInstructionHeader + "当前新指令",
-	} {
-		if !strings.Contains(recorded, needle) {
+	}
+	last := -1
+	for _, needle := range ordered {
+		index := strings.Index(recorded, needle)
+		if index < 0 {
 			t.Fatalf("composed prompt missing %q: %q", needle, recorded)
 		}
+		if index <= last {
+			t.Fatalf("composed prompt out of order at %q: %q", needle, recorded)
+		}
+		last = index
 	}
 }
 
@@ -164,11 +173,10 @@ func TestManagerBlocksWriteDispatchWhenWorkspaceSessionRunning(t *testing.T) {
 			})
 			hub := &wave5oHub{
 				fakeHub: base,
-				running: protocol.RunningWorkspaceSession{
+				running: []protocol.RunningWorkspaceSession{{
 					MissionID: "mis_observer", MissionTitle: "观察任务",
 					Slot: "observer", DisplayName: "观察者", SessionID: "ses_observer", State: "running",
-				},
-				runningFound: true,
+				}},
 			}
 			manager := NewManager(hub, ManagerOptions{ProgressEvery: time.Hour})
 			runnerCalled := false
@@ -219,10 +227,9 @@ func TestManagerAllowsReadOnlyDispatchWhileWorkspaceSessionRunning(t *testing.T)
 	})
 	hub := &wave5oHub{
 		fakeHub: base,
-		running: protocol.RunningWorkspaceSession{
+		running: []protocol.RunningWorkspaceSession{{
 			MissionID: "mis_observer", Slot: "observer", DisplayName: "观察者", State: "running",
-		},
-		runningFound: true,
+		}},
 	}
 	manager := NewManager(hub, ManagerOptions{ProgressEvery: time.Hour})
 	manager.Register(&funcRunner{kind: "engine-a", run: func(context.Context, DispatchSpec, EventSink) (RunOutcome, error) {
@@ -240,4 +247,149 @@ func TestManagerAllowsReadOnlyDispatchWhileWorkspaceSessionRunning(t *testing.T)
 	if runningCalls != 0 {
 		t.Fatalf("readonly dispatch consulted running workspace finder %d times, want 0", runningCalls)
 	}
+}
+
+func TestManagerAllowsWriteDispatchWhileManagedReadOnlyRunActive(t *testing.T) {
+	workspace := t.TempDir()
+	base := newFakeHub(protocol.WorkspaceBinding{
+		WorkspaceKey: "repo:test", PrimaryPath: workspace,
+	})
+	hub := &wave5oHub{fakeHub: base}
+	manager := NewManager(hub, ManagerOptions{ProgressEvery: time.Hour})
+	readonlyStarted := make(chan struct{})
+	releaseReadonly := make(chan struct{})
+	workspaceRan := make(chan struct{}, 1)
+	var startOnce sync.Once
+	manager.Register(&funcRunner{kind: "engine-a", run: func(_ context.Context, spec DispatchSpec, _ EventSink) (RunOutcome, error) {
+		if spec.Permission == PermissionReadOnly {
+			startOnce.Do(func() { close(readonlyStarted) })
+			<-releaseReadonly
+			return RunOutcome{Summary: "只读检查完成"}, nil
+		}
+		workspaceRan <- struct{}{}
+		return RunOutcome{Summary: "写任务完成"}, nil
+	}})
+	readonlyJob := baseJob("readonly")
+	readonlyJob.MissionID = "mis_managed"
+	readonlyJob.Slot = "observer"
+	readonlyJob.RunID = "run_managed_readonly"
+	readonlyJob.OperationID = "op_managed_readonly"
+	manager.HandleDispatch(readonlyJob)
+	select {
+	case <-readonlyStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("managed readonly run did not start")
+	}
+	hub.waveMu.Lock()
+	hub.running = []protocol.RunningWorkspaceSession{{
+		MissionID: "mis_managed", Slot: "observer", DisplayName: "内部只读",
+		SessionID: "ses_managed", State: "running",
+	}}
+	hub.waveMu.Unlock()
+	writeJob := baseJob("workspace")
+	writeJob.RunID = "run_write"
+	writeJob.OperationID = "op_write"
+	manager.HandleDispatch(writeJob)
+	select {
+	case <-workspaceRan:
+	case <-time.After(2 * time.Second):
+		t.Fatal("write dispatch was blocked by managed readonly run")
+	}
+	waitForAdapter(t, 2*time.Second, "write completion", func() bool {
+		base.mu.Lock()
+		defer base.mu.Unlock()
+		for _, done := range base.done {
+			if done.RunID == writeJob.RunID {
+				return true
+			}
+		}
+		return false
+	})
+	base.mu.Lock()
+	failed := append([]protocol.RunFailedReport(nil), base.failed...)
+	base.mu.Unlock()
+	if len(failed) != 0 {
+		t.Fatalf("write dispatch failed despite managed readonly run: %+v", failed)
+	}
+	close(releaseReadonly)
+	waitForAdapter(t, 2*time.Second, "run cleanup", func() bool {
+		return !manager.HasActiveDispatch(readonlyJob.MissionID, readonlyJob.Slot) &&
+			!manager.HasActiveDispatch(writeJob.MissionID, writeJob.Slot)
+	})
+}
+
+func TestManagerBlocksWriteDispatchWhenManagedReadOnlyAndExternalRunning(t *testing.T) {
+	workspace := t.TempDir()
+	base := newFakeHub(protocol.WorkspaceBinding{
+		WorkspaceKey: "repo:test", PrimaryPath: workspace,
+	})
+	hub := &wave5oHub{fakeHub: base}
+	manager := NewManager(hub, ManagerOptions{ProgressEvery: time.Hour})
+	readonlyStarted := make(chan struct{})
+	releaseReadonly := make(chan struct{})
+	workspaceRan := make(chan struct{}, 1)
+	var startOnce sync.Once
+	manager.Register(&funcRunner{kind: "engine-a", run: func(_ context.Context, spec DispatchSpec, _ EventSink) (RunOutcome, error) {
+		if spec.Permission == PermissionReadOnly {
+			startOnce.Do(func() { close(readonlyStarted) })
+			<-releaseReadonly
+			return RunOutcome{Summary: "只读检查完成"}, nil
+		}
+		workspaceRan <- struct{}{}
+		return RunOutcome{Summary: "写任务完成"}, nil
+	}})
+	readonlyJob := baseJob("readonly")
+	readonlyJob.MissionID = "mis_managed"
+	readonlyJob.Slot = "observer"
+	readonlyJob.RunID = "run_managed_readonly"
+	readonlyJob.OperationID = "op_managed_readonly"
+	manager.HandleDispatch(readonlyJob)
+	select {
+	case <-readonlyStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("managed readonly run did not start")
+	}
+	hub.waveMu.Lock()
+	hub.running = []protocol.RunningWorkspaceSession{
+		{
+			MissionID: "mis_managed", Slot: "observer", DisplayName: "内部只读",
+			SessionID: "ses_managed", State: "running",
+		},
+		{
+			MissionID: "mis_external", Slot: "external", DisplayName: "外部观察者",
+			SessionID: "ses_external", State: "running",
+		},
+	}
+	hub.waveMu.Unlock()
+	writeJob := baseJob("workspace")
+	writeJob.RunID = "run_write"
+	writeJob.OperationID = "op_write"
+	manager.HandleDispatch(writeJob)
+	waitForAdapter(t, 2*time.Second, "external running rejection", func() bool {
+		base.mu.Lock()
+		defer base.mu.Unlock()
+		return len(base.failed) == 1
+	})
+	base.mu.Lock()
+	failed := base.failed[0]
+	acquireCalls := base.acquireCalls
+	base.mu.Unlock()
+	select {
+	case <-workspaceRan:
+		t.Fatal("write runner started despite external running session")
+	default:
+	}
+	if acquireCalls != 0 {
+		t.Fatalf("lease acquisition calls = %d, want 0", acquireCalls)
+	}
+	if failed.Code != protocol.CodeLeaseBusy ||
+		!strings.Contains(failed.Message, "外部观察者") ||
+		strings.Contains(failed.Message, "内部只读") {
+		t.Fatalf("running workspace failure = %+v", failed)
+	}
+	close(releaseReadonly)
+	waitForAdapter(t, 2*time.Second, "run cleanup", func() bool {
+		return !manager.HasActiveDispatch(readonlyJob.MissionID, readonlyJob.Slot) &&
+			!manager.HasActiveDispatch(writeJob.MissionID, writeJob.Slot)
+	})
 }
