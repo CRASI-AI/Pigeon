@@ -68,13 +68,17 @@ struct PairingConnectionView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(pageTitle)
-                        .font(.title2.weight(.semibold))
-                    Text(isPaired
-                         ? "管理工作台配置、外观、推送与连接。"
-                         : "让这台设备安全地连接到你的 Pigeon 服务。")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+                    if isPaired {
+                        Text("管理工作台配置、外观、推送与连接。")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text(pageTitle)
+                            .font(.title2.weight(.semibold))
+                        Text("让这台设备安全地连接到你的 Pigeon 服务。")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 if store.connectionState == .revoked {
@@ -97,7 +101,9 @@ struct PairingConnectionView: View {
             }
             .padding(20)
             .frame(maxWidth: 620, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .navigationTitle(pageTitle)
         .onAppear(perform: prefill)
         #if os(macOS)
