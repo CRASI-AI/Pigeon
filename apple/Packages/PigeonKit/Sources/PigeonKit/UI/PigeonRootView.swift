@@ -123,6 +123,9 @@ private struct SidebarShellView: View {
     @State private var selection: SidebarDestination?
     @State private var showingNewMission = false
     @State private var showingArchived = false
+    #if os(macOS)
+    @State private var columnVisibility: NavigationSplitViewVisibility = .all
+    #endif
 
     var body: some View {
         Group {
@@ -133,7 +136,7 @@ private struct SidebarShellView: View {
                 detail
             }
             #else
-            NavigationSplitView {
+            NavigationSplitView(columnVisibility: $columnVisibility) {
                 sidebarColumn
                     .navigationSplitViewColumnWidth(min: 220, ideal: 260, max: 400)
             } detail: {
@@ -335,22 +338,23 @@ private struct IPadSidebarShell<Sidebar: View, Detail: View>: View {
 
                 NavigationStack {
                     detail
+                        .toolbar {
+                            ToolbarItem(placement: .topBarLeading) {
+                                Button {
+                                    withAnimation(.easeInOut(duration: 0.2)) {
+                                        sidebarCollapsed.toggle()
+                                    }
+                                } label: {
+                                    Image(systemName: "sidebar.left")
+                                }
+                                .accessibilityLabel(sidebarCollapsed ? "展开左侧栏" : "收起左侧栏")
+                                .help(sidebarCollapsed ? "展开左侧栏" : "收起左侧栏")
+                            }
+                        }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .toolbar {
-                    ToolbarItem(placement: .topBarLeading) {
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                sidebarCollapsed.toggle()
-                            }
-                        } label: {
-                            Image(systemName: "sidebar.left")
-                        }
-                        .accessibilityLabel(sidebarCollapsed ? "展开左侧栏" : "收起左侧栏")
-                        .help(sidebarCollapsed ? "展开左侧栏" : "收起左侧栏")
-                    }
-                }
             }
+            .coordinateSpace(name: "pigeon-ipad-split")
             .onAppear {
                 sidebarWidth = width
             }
@@ -370,14 +374,18 @@ private struct IPadSidebarShell<Sidebar: View, Detail: View>: View {
                 .frame(width: 0.5)
                 .frame(maxHeight: .infinity)
             Capsule()
-                .fill(Color.secondary.opacity(0.36))
+                .fill(
+                    dragStartWidth != nil
+                        ? Color.accentColor.opacity(0.65)
+                        : Color.secondary.opacity(0.36)
+                )
                 .frame(width: 4, height: 34)
         }
         .frame(width: 16)
         .frame(maxHeight: .infinity)
         .contentShape(Rectangle())
         .gesture(
-            DragGesture(minimumDistance: 2)
+            DragGesture(minimumDistance: 2, coordinateSpace: .named("pigeon-ipad-split"))
                 .onChanged { value in
                     let start = dragStartWidth ?? currentWidth
                     if dragStartWidth == nil { dragStartWidth = start }
