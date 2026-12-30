@@ -122,6 +122,26 @@ type HandoffDispatchProposal struct {
 	Title           string `json:"title,omitempty"`
 }
 
+// ElevatedRetryProposal is the neutral, engine-agnostic description of one
+// sandbox-blocked execution that should continue with a one-shot elevation
+// after human approval. The Hub persists the approval card and never starts an
+// executor until the gate is consumed.
+type ElevatedRetryProposal struct {
+	MissionID       string   `json:"mission_id"`
+	RunID           string   `json:"run_id,omitempty"`
+	OperationID     string   `json:"operation_id"`
+	Slot            string   `json:"slot"`
+	ProviderKind    string   `json:"provider_kind,omitempty"`
+	WorkspaceKey    string   `json:"workspace_key,omitempty"`
+	Prompt          string   `json:"prompt"`
+	NativeSessionID string   `json:"native_session_id,omitempty"`
+	ObjectiveRef    string   `json:"objective_ref,omitempty"`
+	Model           string   `json:"model,omitempty"`
+	ReasoningEffort string   `json:"reasoning_effort,omitempty"`
+	AttachmentIDs   []string `json:"attachment_ids,omitempty"`
+	Reason          string   `json:"reason,omitempty"`
+}
+
 // WorkspaceSessionRef is one redacted local session reference discovered for
 // a bound workspace. Title never contains a host path or transcript content.
 type WorkspaceSessionRef struct {

@@ -39,6 +39,13 @@ type Hub interface {
 	ProposeHandoffDispatch(ctx context.Context, proposal protocol.HandoffDispatchProposal) (string, error)
 }
 
+// EscalationProposer is the optional Hub capability used after a read-only or
+// workspace execution is blocked by the sandbox or filesystem permissions.
+// Narrow test Hubs are not required to implement it.
+type EscalationProposer interface {
+	ProposeElevatedRetryGate(ctx context.Context, req protocol.ElevatedRetryProposal) (string, error)
+}
+
 type attachmentResolver interface {
 	ResolveAttachmentArtifacts(ctx context.Context, missionID string, ids []string) ([]protocol.ImageAttachment, error)
 }
@@ -464,6 +471,90 @@ func (m *Manager) execute(ctx context.Context, handle *runHandle, job protocol.D
 			sink.OnDone(summary)
 		}
 	}
+	if sink.terminalReported() {
+		if reason, blocked := detectSandboxBlockReason(permission, runErr, sink.terminalSummary()); blocked {
+			if proposer, ok := m.hub.(EscalationProposer); ok {
+				nativeRef := handle.nativeRefValue()
+				if nativeRef == "" {
+					nativeRef = job.NativeSessionID
+				}
+				proposal := protocol.ElevatedRetryProposal{
+					MissionID: job.MissionID, RunID: job.RunID, OperationID: job.OperationID,
+					Slot: job.Slot, ProviderKind: job.ProviderKind, WorkspaceKey: job.WorkspaceKey,
+					Prompt: job.Prompt, NativeSessionID: nativeRef,
+					ObjectiveRef: job.ObjectiveRef, Model: job.Model,
+					ReasoningEffort: job.ReasoningEffort,
+					AttachmentIDs:   append([]string(nil), job.AttachmentIDs...),
+					Reason:          reason,
+				}
+				proposalCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_, _ = proposer.ProposeElevatedRetryGate(proposalCtx, proposal)
+				cancel()
+			}
+		}
+	}
+}
+
+func sandboxContainsAny(text string, needles ...string) bool {
+	for _, needle := range needles {
+		if strings.Contains(text, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// detectSandboxBlockReason recognizes high-precision filesystem sandbox or
+// cross-directory permission denial signals. Elevated runs are never escalated
+// again, and ordinary compile errors, failed tests, or syntax errors stay
+// untouched. The returned reason is a short, sanitized Chinese explanation.
+func detectSandboxBlockReason(permission PermissionTier, runErr error, summary string) (string, bool) {
+	if permission != PermissionReadOnly && permission != PermissionWorkspace {
+		return "", false
+	}
+	parts := make([]string, 0, 2)
+	if text := strings.TrimSpace(summary); text != "" {
+		parts = append(parts, text)
+	}
+	if runErr != nil {
+		if text := strings.TrimSpace(runErr.Error()); text != "" {
+			parts = append(parts, text)
+		}
+	}
+	if len(parts) == 0 {
+		return "", false
+	}
+	text := strings.ToLower(strings.Join(parts, "\n"))
+	reason := ""
+	switch {
+	case strings.Contains(text, "read-only file system"):
+		reason = "文件系统处于只读状态，写入被拒绝"
+	case sandboxContainsAny(text, "outside the workspace", "outside workspace", "超出工作区"):
+		reason = "目标路径超出当前工作区，写入被沙箱拦截"
+	case strings.Contains(text, "operation not permitted"):
+		reason = "系统权限禁止了本次写入或替换操作"
+	case strings.Contains(text, "user denied permission") ||
+		sandboxContainsAny(text, "权限被拒绝", "拒绝权限"):
+		reason = "系统或用户拒绝了当前写入权限"
+	case sandboxContainsAny(text, "not allowed to write", "无权写入",
+		"无法写入 /applications", "无法写入/applications", "需要单次提权", "需要提权"):
+		reason = "当前权限无法写入目标位置，需要单次提权"
+	case strings.Contains(text, "permission denied") &&
+		sandboxContainsAny(text, "write", "/applications", "sandbox", "install", "replace", "copy"):
+		reason = "系统权限或沙箱拒绝了本次写入操作"
+	case sandboxContainsAny(text, "文件系统沙箱", "沙箱阻塞", "沙箱限制", "受沙箱"):
+		reason = "执行受文件系统沙箱限制，写入被拦截"
+	case strings.Contains(text, "sandbox") &&
+		sandboxContainsAny(text, "blocked", "denied", "restrict", "prevent", "read-only", "cannot"):
+		reason = "执行受文件系统沙箱限制，写入被拦截"
+	}
+	if reason == "" {
+		return "", false
+	}
+	if utf8.RuneCountInString(reason) > 160 {
+		reason = string([]rune(reason)[:160])
+	}
+	return reason, true
 }
 
 func (m *Manager) activeConflict(currentKey string, job protocol.DispatchJob, permission PermissionTier) (string, string) {
@@ -611,6 +702,8 @@ type runSink struct {
 	progressInterval time.Duration
 	mu               sync.Mutex
 	terminal         bool
+	terminalText     string
+	reportCommitted  bool
 	artifactIDs      []string
 	lastProgress     time.Time
 	lastProgressText string
@@ -631,6 +724,30 @@ func (s *runSink) finishTerminal() bool {
 	}
 	s.terminal = true
 	return true
+}
+
+func (s *runSink) terminalSummary() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.terminalText
+}
+
+func (s *runSink) setTerminalText(text string) {
+	s.mu.Lock()
+	s.terminalText = text
+	s.mu.Unlock()
+}
+
+func (s *runSink) markReportCommitted() {
+	s.mu.Lock()
+	s.reportCommitted = true
+	s.mu.Unlock()
+}
+
+func (s *runSink) terminalReported() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.reportCommitted
 }
 
 func (s *runSink) authorID() string {
@@ -774,6 +891,7 @@ func (s *runSink) OnDone(summary string) {
 		}
 		summary = truncateUTF8Bytes(summary, keep) + note
 	}
+	s.setTerminalText(originalSummary)
 	ctx, cancel := context.WithTimeout(context.Background(), defaultReportTimeout)
 	defer cancel()
 	if err := s.hub.ReportExecutionDone(ctx, protocol.RunDoneReport{
@@ -785,6 +903,7 @@ func (s *runSink) OnDone(summary string) {
 		// execution whose result the group never received.
 		return
 	}
+	s.markReportCommitted()
 	// Extract from the full original answer, not the chat-bounded summary:
 	// a long execution can end with a proposal block that would otherwise be
 	// cut off by the 4000-byte chat limit.
@@ -822,13 +941,16 @@ func (s *runSink) OnFailed(code, message string) {
 	if len(ids) > 0 {
 		detail += fmt.Sprintf("（已生成 %d 个产物卡）", len(ids))
 	}
+	s.setTerminalText(detail)
 	ctx, cancel := context.WithTimeout(context.Background(), defaultReportTimeout)
 	defer cancel()
-	_ = s.hub.ReportExecutionFailed(ctx, protocol.RunFailedReport{
+	if err := s.hub.ReportExecutionFailed(ctx, protocol.RunFailedReport{
 		MissionID: s.job.MissionID, RunID: s.job.RunID, OperationID: s.job.OperationID,
 		SessionID: s.session.SessionID, AuthorID: s.authorID(),
 		Code: code, Message: truncateRunes(detail, 600),
-	})
+	}); err == nil {
+		s.markReportCommitted()
+	}
 }
 
 func truncateUTF8Bytes(value string, max int) string {

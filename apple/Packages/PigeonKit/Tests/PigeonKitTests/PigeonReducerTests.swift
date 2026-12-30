@@ -458,4 +458,71 @@ final class PigeonReducerTests: XCTestCase {
         XCTAssertTrue(state.gates.isEmpty)
         XCTAssertNil(state.messagesByMission["mis_alpha"])
     }
+
+    func testSameSecondProgressAndDoneKeepServerOrderAndHideCompletedSpinner() {
+        var state = seededState()
+        let progress = Fixtures.decode(MessageView.self, """
+        {"id":"msg_b3bc5e03","mission_id":"mis_alpha","session_id":"ses_1",
+         "author_id":"executor","kind":"report.progress",
+         "body":{"kind":"progress","phase":"执行","text":"正在构建"},
+         "created_at":"2026-12-30T04:00:00Z"}
+        """)
+        let done = Fixtures.decode(MessageView.self, """
+        {"id":"msg_1dfb8999","mission_id":"mis_alpha","session_id":"ses_1",
+         "author_id":"executor","kind":"report.done",
+         "body":{"kind":"done","outcome":"完成任务","artifact_ids":[]},
+         "created_at":"2026-12-30T04:00:00Z"}
+        """)
+        let list = MessageList(
+            v: "0.1", streamID: "stream-alpha", missionID: "mis_alpha", limit: 100,
+            highWater: 44, hasMore: false, messages: [progress, done]
+        )
+        _ = PigeonReducer.apply(messageList: list, to: &state)
+        XCTAssertEqual(
+            state.messagesByMission["mis_alpha"]?.map(\.id),
+            ["msg_b3bc5e03", "msg_1dfb8999"],
+            "the server's same-second millisecond order must beat lexicographic ids"
+        )
+        var visible = MessageStreamProjection.visibleMessages(
+            from: state.messagesByMission["mis_alpha"] ?? [], sessions: state.sessions
+        )
+        XCTAssertEqual(visible.map(\.id), ["msg_1dfb8999"])
+        XCTAssertFalse(visible.contains { message in
+            message.kind == PigeonMessageKind.reportProgress
+        })
+
+        // Re-upserting the later done message must not push it behind the
+        // earlier progress message within the same second.
+        let doneEvent = Fixtures.messageAppendedEvent(seq: 43, message: done)
+        _ = PigeonReducer.apply(
+            events: [doneEvent], streamID: "stream-alpha", highWater: 43, to: &state
+        )
+        XCTAssertEqual(
+            state.messagesByMission["mis_alpha"]?.map(\.id),
+            ["msg_b3bc5e03", "msg_1dfb8999"]
+        )
+        visible = MessageStreamProjection.visibleMessages(
+            from: state.messagesByMission["mis_alpha"] ?? [], sessions: state.sessions
+        )
+        XCTAssertEqual(visible.map(\.id), ["msg_1dfb8999"])
+
+        // Without a server order map, the lifecycle rank still wins over the
+        // lexicographically smaller done id.
+        var eventState = seededState()
+        let progressEvent = Fixtures.messageAppendedEvent(seq: 43, message: progress)
+        let doneEvent44 = Fixtures.messageAppendedEvent(seq: 44, message: done)
+        _ = PigeonReducer.apply(
+            events: [doneEvent44, progressEvent],
+            streamID: "stream-alpha", highWater: 44, to: &eventState
+        )
+        XCTAssertEqual(
+            eventState.messagesByMission["mis_alpha"]?.map(\.id),
+            ["msg_b3bc5e03", "msg_1dfb8999"]
+        )
+        PigeonReducer.upsertMessage(progress, into: &eventState)
+        XCTAssertEqual(
+            eventState.messagesByMission["mis_alpha"]?.map(\.id),
+            ["msg_b3bc5e03", "msg_1dfb8999"]
+        )
+    }
 }

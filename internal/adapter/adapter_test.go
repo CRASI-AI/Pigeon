@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"pigeon/internal/protocol"
 )
@@ -2847,4 +2848,191 @@ func TestManagerSkipsProposalsWhenDoneReportFailsOrProposalIsRejected(t *testing
 			t.Fatalf("done=%d proposals=%d", len(hub.done), len(hub.proposals))
 		}
 	})
+}
+
+func TestDetectSandboxBlockReasonPrecisionAndOneShotGuard(t *testing.T) {
+	cases := []struct {
+		name       string
+		permission PermissionTier
+		runErr     error
+		summary    string
+		want       bool
+	}{
+		{
+			name: "mac replacement blocked by filesystem sandbox", permission: PermissionWorkspace,
+			summary: "Mac 端替换仍受文件系统沙箱阻塞", want: true,
+		},
+		{
+			name: "operation not permitted", permission: PermissionWorkspace,
+			runErr: errors.New("cp: /Applications/Pigeon.app: Operation not permitted"), want: true,
+		},
+		{
+			name: "read-only file system", permission: PermissionReadOnly,
+			summary: "mkdir: Read-only file system", want: true,
+		},
+		{
+			name: "permission denied with write context", permission: PermissionWorkspace,
+			runErr: errors.New("permission denied: cannot write replace file"), want: true,
+		},
+		{
+			name: "sandbox denied", permission: PermissionReadOnly,
+			summary: "sandbox denied install outside workspace", want: true,
+		},
+		{
+			name: "applications write denied", permission: PermissionWorkspace,
+			summary: "无法写入 /Applications/Pigeon.app", want: true,
+		},
+		{
+			name: "explicit single elevation", permission: PermissionWorkspace,
+			summary: "当前操作需要单次提权", want: true,
+		},
+		{
+			name: "compile error", permission: PermissionWorkspace,
+			runErr: errors.New("main.go:10:2: undefined: foo"), want: false,
+		},
+		{
+			name: "go test failure", permission: PermissionWorkspace,
+			summary: "--- FAIL: TestThing (0.00s)\nwant 1 got 2", want: false,
+		},
+		{
+			name: "syntax error", permission: PermissionReadOnly,
+			runErr: errors.New("syntax error: unexpected EOF"), want: false,
+		},
+		{
+			name: "permission denied without write context", permission: PermissionWorkspace,
+			runErr: errors.New("permission denied"), want: false,
+		},
+		{
+			name: "benign sandbox test output", permission: PermissionWorkspace,
+			summary: "sandbox test completed successfully", want: false,
+		},
+		{
+			name: "elevated once never re-escalates", permission: PermissionElevatedOnce,
+			runErr: errors.New("operation not permitted: read-only file system"), want: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reason, got := detectSandboxBlockReason(tc.permission, tc.runErr, tc.summary)
+			if got != tc.want {
+				t.Fatalf("detectSandboxBlockReason = (%q, %v), want match=%v", reason, got, tc.want)
+			}
+			if !got {
+				if reason != "" {
+					t.Fatalf("non-match returned reason %q", reason)
+				}
+				return
+			}
+			if strings.TrimSpace(reason) == "" {
+				t.Fatal("matched sandbox reason is empty")
+			}
+			if utf8.RuneCountInString(reason) > 160 {
+				t.Fatalf("sandbox reason too long: %d runes", utf8.RuneCountInString(reason))
+			}
+			if strings.Contains(reason, "/Applications") || strings.Contains(reason, "\n") {
+				t.Fatalf("sandbox reason leaked host detail: %q", reason)
+			}
+			hasChinese := false
+			for _, r := range reason {
+				if r >= 0x4e00 && r <= 0x9fff {
+					hasChinese = true
+					break
+				}
+			}
+			if !hasChinese {
+				t.Fatalf("sandbox reason is not Chinese: %q", reason)
+			}
+		})
+	}
+}
+
+type escalationFakeHub struct {
+	*fakeHub
+	proposalMu            sync.Mutex
+	escalations           []protocol.ElevatedRetryProposal
+	reportedBeforePropose bool
+}
+
+func (h *escalationFakeHub) ProposeElevatedRetryGate(_ context.Context, req protocol.ElevatedRetryProposal) (string, error) {
+	h.fakeHub.mu.Lock()
+	reported := len(h.fakeHub.failed) > 0 || len(h.fakeHub.done) > 0
+	h.fakeHub.mu.Unlock()
+	h.proposalMu.Lock()
+	h.reportedBeforePropose = h.reportedBeforePropose || reported
+	h.escalations = append(h.escalations, req)
+	h.proposalMu.Unlock()
+	return "gate_elevated_retry", nil
+}
+
+func TestManagerEscalatesWorkspaceSandboxFailureWithLatestNativeRef(t *testing.T) {
+	workspace := t.TempDir()
+	baseHub := newFakeHub(protocol.WorkspaceBinding{
+		WorkspaceKey: "repo:test", PrimaryPath: workspace,
+	})
+	hub := &escalationFakeHub{fakeHub: baseHub}
+	manager := NewManager(hub, ManagerOptions{ProgressEvery: time.Hour})
+	manager.Register(&funcRunner{kind: "engine-a", run: func(context.Context, DispatchSpec, EventSink) (RunOutcome, error) {
+		return RunOutcome{SessionID: "native-latest-7788"},
+			errors.New("cp: /Applications/Pigeon.app: Operation not permitted")
+	}})
+	job := baseJob("workspace")
+	job.NativeSessionID = "native-old-1122"
+	job.Model = "model-a"
+	job.ReasoningEffort = "high"
+	job.ObjectiveRef = "objective:replace-app"
+	manager.HandleDispatch(job)
+	waitForAdapter(t, 3*time.Second, "elevated retry proposal", func() bool {
+		hub.proposalMu.Lock()
+		defer hub.proposalMu.Unlock()
+		return len(hub.escalations) == 1
+	})
+	hub.proposalMu.Lock()
+	proposal := hub.escalations[0]
+	reportedFirst := hub.reportedBeforePropose
+	hub.proposalMu.Unlock()
+	if !reportedFirst {
+		t.Fatal("retry proposal was opened before the original failure report was committed")
+	}
+	if proposal.MissionID != job.MissionID || proposal.RunID != job.RunID ||
+		proposal.OperationID != job.OperationID || proposal.Slot != job.Slot ||
+		proposal.ProviderKind != job.ProviderKind || proposal.WorkspaceKey != job.WorkspaceKey ||
+		proposal.Prompt != job.Prompt || proposal.ObjectiveRef != job.ObjectiveRef ||
+		proposal.Model != job.Model || proposal.ReasoningEffort != job.ReasoningEffort {
+		t.Fatalf("escalation proposal lost job fields: %+v", proposal)
+	}
+	if proposal.NativeSessionID != "native-latest-7788" {
+		t.Fatalf("escalation proposal native ref = %q, want latest persisted ref", proposal.NativeSessionID)
+	}
+	if !strings.Contains(proposal.Reason, "权限") && !strings.Contains(proposal.Reason, "写入") {
+		t.Fatalf("escalation proposal reason = %q", proposal.Reason)
+	}
+	waitForAdapter(t, 2*time.Second, "sandbox failure cleanup", func() bool {
+		baseHub.mu.Lock()
+		defer baseHub.mu.Unlock()
+		return !manager.HasActiveDispatch(job.MissionID, job.Slot) &&
+			len(baseHub.failed) == 1 && len(baseHub.finished) == 1
+	})
+
+	// An already elevated run with the same blocker never opens another card.
+	elevatedBase := newFakeHub(protocol.WorkspaceBinding{
+		WorkspaceKey: "repo:test", PrimaryPath: t.TempDir(),
+	})
+	elevatedHub := &escalationFakeHub{fakeHub: elevatedBase}
+	elevatedManager := NewManager(elevatedHub, ManagerOptions{ProgressEvery: time.Hour})
+	elevatedManager.Register(&funcRunner{kind: "engine-a", run: func(context.Context, DispatchSpec, EventSink) (RunOutcome, error) {
+		return RunOutcome{}, errors.New("operation not permitted")
+	}})
+	elevatedManager.HandleDispatch(baseJob("elevated_once"))
+	waitForAdapter(t, 2*time.Second, "elevated failure cleanup", func() bool {
+		elevatedBase.mu.Lock()
+		defer elevatedBase.mu.Unlock()
+		return !elevatedManager.HasActiveDispatch("mis_test", "executor") &&
+			len(elevatedBase.failed) == 1
+	})
+	time.Sleep(100 * time.Millisecond)
+	elevatedHub.proposalMu.Lock()
+	defer elevatedHub.proposalMu.Unlock()
+	if len(elevatedHub.escalations) != 0 {
+		t.Fatalf("elevated_once run opened another escalation: %+v", elevatedHub.escalations)
+	}
 }

@@ -2016,3 +2016,173 @@ func TestDispatchPassesModelEffortAndImagesAndElevatedGatePreservesThem(t *testi
 		requireProtocolCode(t, err, protocol.CodeInvalidArgument)
 	}
 }
+
+func TestElevatedRetryProposalCreatesIdempotentRiskGateAndConsumesOnce(t *testing.T) {
+	e := newTestEnv(t, nil, nil)
+	ctx := context.Background()
+	seedHandoffRoles(t, e)
+	dev, _ := pairTestDevice(t, e, "mac", "macos")
+	if _, err := e.h.HandleDeviceCommand(ctx, dev.ID, protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "cmd_retry_bind_workspace", Action: protocol.CommandUpsertWorkspace,
+		ExpectedRev: 0, WorkspaceKey: e.mission.WorkspaceKey,
+		WorkspacePrimaryPath:       t.TempDir(),
+		WorkspaceDefaultPermission: protocol.WorkspacePermissionWorkspace,
+	}); err != nil {
+		t.Fatalf("bind workspace: %v", err)
+	}
+	jobs := make(chan protocol.DispatchJob, 4)
+	e.h.SetDispatchHook(func(job protocol.DispatchJob) { jobs <- job })
+	pushes := make(chan protocol.EventView, 4)
+	e.h.SetPushEventHook(func(evt protocol.EventView) { pushes <- evt })
+
+	attachmentID := "art_" + strings.Repeat("1", 32)
+	req := protocol.ElevatedRetryProposal{
+		MissionID: e.mission.ID, RunID: e.run.ID, OperationID: "op_source_retry_1",
+		Slot: "executor", ProviderKind: "engine-a", WorkspaceKey: e.mission.WorkspaceKey,
+		Prompt: "替换 Mac 端应用并重新安装", NativeSessionID: "native-session-1234",
+		ObjectiveRef: "objective:replace-app", Model: "model-a", ReasoningEffort: "high",
+		AttachmentIDs: []string{attachmentID},
+		Reason:        "Mac 端替换仍受文件系统沙箱阻塞",
+	}
+	gateID, err := e.h.ProposeElevatedRetryGate(ctx, req)
+	if err != nil {
+		t.Fatalf("ProposeElevatedRetryGate: %v", err)
+	}
+	gate := e.gate(gateID)
+	if gate.Kind != "risk" || gate.State != "pending_human" ||
+		gate.IntentKey != "elevated_retry:"+req.OperationID || gate.RunID != e.run.ID {
+		t.Fatalf("elevated retry gate = %+v", gate)
+	}
+	var payload elevatedDispatchPayload
+	if err := json.Unmarshal([]byte(gate.PayloadJSON), &payload); err != nil {
+		t.Fatalf("decode elevated retry payload: %v", err)
+	}
+	if payload.DispatchKind != "elevated_dispatch" || payload.PermissionTier != "elevated_once" ||
+		payload.TargetSlot != "executor" || payload.Job.Permission != "elevated_once" ||
+		payload.Job.GateID != gateID || payload.Job.OperationID == req.OperationID ||
+		payload.Job.RunID != req.RunID || payload.Job.Model != "model-a" ||
+		payload.Job.ReasoningEffort != "high" ||
+		len(payload.Job.AttachmentIDs) != 1 || payload.Job.AttachmentIDs[0] != attachmentID ||
+		payload.Job.NativeSessionID != req.NativeSessionID ||
+		payload.Job.ObjectiveRef != req.ObjectiveRef ||
+		!strings.Contains(payload.Job.Prompt, req.Prompt) ||
+		!strings.Contains(payload.Job.Prompt, "用户已批准本次单次提权授权") {
+		t.Fatalf("elevated retry payload = %+v", payload)
+	}
+	if payload.Question != "「执行官」执行受沙箱限制，是否批准单次提权并继续完成？" {
+		t.Fatalf("elevated retry question = %q", payload.Question)
+	}
+	if !strings.Contains(payload.Reason, req.Reason) || !strings.Contains(payload.Reason, "立即释放") {
+		t.Fatalf("elevated retry reason = %q", payload.Reason)
+	}
+	if strings.Contains(payload.SessionRef, "native-session-1234") || payload.SessionRef == "" {
+		t.Fatalf("elevated retry session ref = %q", payload.SessionRef)
+	}
+	var retryOp store.Operation
+	if err := e.st.Read(ctx, func(q *store.Queries) error {
+		var ge error
+		retryOp, ge = q.GetOperationByID(ctx, payload.Job.OperationID)
+		return ge
+	}); err != nil {
+		t.Fatalf("load retry operation: %v", err)
+	}
+	if retryOp.Kind != "dispatch" || retryOp.State != "pending_human" ||
+		retryOp.RunID != e.run.ID || retryOp.ID != payload.Job.OperationID {
+		t.Fatalf("retry operation = %+v", retryOp)
+	}
+
+	// Repeating the same blocked operation reuses the pending gate and never
+	// inserts a second card or operation.
+	againGateID, err := e.h.ProposeElevatedRetryGate(ctx, req)
+	if err != nil || againGateID != gateID {
+		t.Fatalf("repeated proposal = %q err=%v, want %q", againGateID, err, gateID)
+	}
+	gateCards := 0
+	for _, msg := range e.messages() {
+		if msg.Kind == "gate.card" && msg.EntityRef == gateID {
+			gateCards++
+		}
+	}
+	if gateCards != 1 {
+		t.Fatalf("gate.card count = %d, want 1", gateCards)
+	}
+	if got := len(e.gates()); got != 1 {
+		t.Fatalf("gate count = %d, want 1", got)
+	}
+	select {
+	case evt := <-pushes:
+		if evt.Kind != "gate.created" || evt.EntityRef != gateID ||
+			evt.MissionID != e.mission.ID || evt.Projection != nil {
+			t.Fatalf("elevated retry push event = %+v", evt)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("elevated retry gate.created push was not fired")
+	}
+	select {
+	case job := <-jobs:
+		t.Fatalf("elevated retry job ran before approval: %+v", job)
+	case <-time.After(120 * time.Millisecond):
+	}
+
+	decide := handoffDecideCommand(gate, "cmd_retry_approve", "approve")
+	resp, err := e.h.HandleDeviceCommand(ctx, dev.ID, decide)
+	if err != nil {
+		t.Fatalf("approve elevated retry gate: %v", err)
+	}
+	var gateView protocol.GateSnapshot
+	if err := json.Unmarshal(resp.Result, &gateView); err != nil || gateView.State != "consumed" {
+		t.Fatalf("approve result = %s err=%v", resp.Result, err)
+	}
+	select {
+	case job := <-jobs:
+		if job.Permission != "elevated_once" || job.GateID != gateID ||
+			job.OperationID != payload.Job.OperationID ||
+			job.NativeSessionID != req.NativeSessionID || job.Model != "model-a" ||
+			job.ReasoningEffort != "high" ||
+			len(job.AttachmentIDs) != 1 || job.AttachmentIDs[0] != attachmentID ||
+			!strings.Contains(job.Prompt, req.Prompt) {
+			t.Fatalf("approved elevated retry job = %+v", job)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("approved elevated retry job did not fire")
+	}
+	// Replaying the same decision (and a fresh approval attempt) must never
+	// fire the retry job a second time.
+	replay, err := e.h.HandleDeviceCommand(ctx, dev.ID, decide)
+	if err != nil || !replay.Replay {
+		t.Fatalf("approve replay = %+v err=%v", replay, err)
+	}
+	if _, err := e.h.HandleDeviceCommand(ctx, dev.ID, protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "cmd_retry_approve_again", Action: protocol.CommandDecide,
+		GateID: gate.ID, ExpectedRev: gate.Rev + 1, Subject: gate.SubjectHash, Decision: "approve",
+	}); err == nil {
+		t.Fatal("approving an already consumed gate was accepted")
+	}
+	select {
+	case job := <-jobs:
+		t.Fatalf("approval replayed and fired duplicate job: %+v", job)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	// A sandbox failure before any native session exists keeps the original
+	// prompt verbatim and uses the default one-shot explanation.
+	noSession := req
+	noSession.OperationID = "op_source_retry_2"
+	noSession.Prompt = "直接执行这个任务"
+	noSession.NativeSessionID = ""
+	noSession.Reason = ""
+	noSessionGateID, err := e.h.ProposeElevatedRetryGate(ctx, noSession)
+	if err != nil {
+		t.Fatalf("ProposeElevatedRetryGate without native session: %v", err)
+	}
+	noSessionGate := e.gate(noSessionGateID)
+	var noSessionPayload elevatedDispatchPayload
+	if err := json.Unmarshal([]byte(noSessionGate.PayloadJSON), &noSessionPayload); err != nil {
+		t.Fatalf("decode no-session payload: %v", err)
+	}
+	if noSessionPayload.Job.Prompt != noSession.Prompt ||
+		noSessionPayload.Job.NativeSessionID != "" || noSessionPayload.SessionRef != "new" ||
+		!strings.Contains(noSessionPayload.Reason, "立即释放") {
+		t.Fatalf("no-session retry payload = %+v", noSessionPayload)
+	}
+}

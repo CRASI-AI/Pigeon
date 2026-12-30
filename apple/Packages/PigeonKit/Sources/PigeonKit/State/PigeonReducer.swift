@@ -16,6 +16,10 @@ public struct PigeonState: Equatable, Sendable {
     public var roles: [RoleProfile] = []
     public var workspaceBindings: [WorkspaceBinding] = []
     public var messagesByMission: [String: [MessageView]] = [:]
+    /// Server-authoritative message order captured from the latest history
+    /// window of each mission. The wire timestamp has second resolution, so
+    /// millisecond ordering inside one second must come from the server array.
+    var serverMessageOrder: [String: [String: Int]] = [:]
     /// Exact-seq dedup; late/out-of-order events are still applied at most once.
     public var appliedSeqs: Set<Int64> = []
 
@@ -83,7 +87,14 @@ public enum PigeonReducer {
         state.highWater = max(state.highWater, messageList.highWater)
 
         // Keep any already-known messages (union by id) while replacing bodies
-        // with the server's newest window, then order by (created_at, id).
+        // with the server's newest window. The server returns messages ordered
+        // by millisecond created_at, which the wire's second-resolution
+        // created_at cannot express; keep that authoritative order per id.
+        var serverOrder: [String: Int] = [:]
+        for (index, message) in messageList.messages.enumerated() {
+            serverOrder[message.id] = index
+        }
+        state.serverMessageOrder[messageList.missionID] = serverOrder
         var byID: [String: MessageView] = [:]
         for message in state.messagesByMission[messageList.missionID] ?? [] {
             byID[message.id] = message
@@ -91,7 +102,9 @@ public enum PigeonReducer {
         for message in messageList.messages {
             byID[message.id] = message
         }
-        state.messagesByMission[messageList.missionID] = sorted(Array(byID.values))
+        state.messagesByMission[messageList.missionID] = sorted(
+            Array(byID.values), serverOrder: serverOrder
+        )
 
         // Gate cards carry a GateView body; once a gate has moved on (snapshot
         // or later gate.changed), never let an older history body overwrite it.
@@ -338,6 +351,7 @@ public enum PigeonReducer {
         state.sessions.removeAll { session in session.missionID == missionID }
         state.gates = state.gates.filter { entry in entry.value.missionID != missionID }
         state.messagesByMission.removeValue(forKey: missionID)
+        state.serverMessageOrder.removeValue(forKey: missionID)
     }
 
     public static func apply(deletedMission result: MissionDeletedResult, to state: inout PigeonState) {
@@ -442,10 +456,36 @@ public enum PigeonReducer {
 
     // MARK: Upserts
 
-    private static func sorted(_ messages: [MessageView]) -> [MessageView] {
+    static func sorted(
+        _ messages: [MessageView], serverOrder: [String: Int] = [:]
+    ) -> [MessageView] {
         messages.sorted { lhs, rhs in
             if lhs.createdAt != rhs.createdAt { return lhs.createdAt < rhs.createdAt }
+            if let lhsOrder = serverOrder[lhs.id], let rhsOrder = serverOrder[rhs.id],
+               lhsOrder != rhsOrder {
+                return lhsOrder < rhsOrder
+            }
+            let lhsRank = messageKindRank(lhs.kind)
+            let rhsRank = messageKindRank(rhs.kind)
+            if lhsRank != rhsRank { return lhsRank < rhsRank }
             return lhs.id < rhs.id
+        }
+    }
+
+    private static func messageKindRank(_ kind: String) -> Int {
+        switch kind {
+        case PigeonMessageKind.commandDispatch:
+            return 0
+        case PigeonMessageKind.reportProgress:
+            return 2
+        case PigeonMessageKind.reportArtifact, PigeonMessageKind.reportReady:
+            return 3
+        case PigeonMessageKind.reportDone:
+            return 4
+        case PigeonMessageKind.gateCard:
+            return 5
+        default:
+            return 1
         }
     }
 
@@ -460,14 +500,16 @@ public enum PigeonReducer {
         bindings.sorted { lhs, rhs in lhs.workspaceKey < rhs.workspaceKey }
     }
 
-    private static func upsertMessage(_ message: MessageView, into state: inout PigeonState) {
+    static func upsertMessage(_ message: MessageView, into state: inout PigeonState) {
         var list = state.messagesByMission[message.missionID] ?? []
         if let index = list.firstIndex(where: { existing in existing.id == message.id }) {
             list[index] = message
         } else {
             list.append(message)
         }
-        state.messagesByMission[message.missionID] = sorted(list)
+        state.messagesByMission[message.missionID] = sorted(
+            list, serverOrder: state.serverMessageOrder[message.missionID] ?? [:]
+        )
     }
 
     private static func upsertGate(_ gate: GateSnapshot, into state: inout PigeonState) {
