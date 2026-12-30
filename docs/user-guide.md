@@ -87,7 +87,7 @@ iPhone/iPad 客户端不包含本机签发或撤销入口。明文配对码只�
 `$PIGEON_ADMIN_BIN` → `$HOME/.pigeon/bin/pigeond` → PATH 中的 `pigeond` 查找二进制，socket
 默认 `${PIGEON_SOCKET:-$HOME/.pigeon/pigeond.sock}`；平台默认 `ios`，有效期默认 `180` 秒并
 校验 `1..180`。它会尝试从 `tailscale serve status` 提取服务端地址一并打印；macOS 上默认用
-`pbcopy` 只复制配对码本体（加 `--no-copy` 可关闭），并打印有效期与过期时间。`--list` 以表格
+`pbcopy` 只复制配对码本体（加 `--no-copy` 可关闭），并打印剩余有效期与过期时间。`--list` 以表格
 打印设备 ID、名称、平台、活跃/已撤销状态与最后在线时间。
 
 也可以直接使用底层管理命令：
@@ -100,6 +100,17 @@ pigeond admin pair --socket ~/.pigeon/pigeond.sock \
 把只出现一次的配对码填进 App；Mac 用 `--platform macos` 再签一次。配对码有有效期且只保存
 哈希；设备凭据只进系统 Keychain。被撤销或一直 401 时，让管理员重新签发配对码即可，App
 会自动清掉旧凭据并回到配对页。
+
+### 2.4 外观与暗黑模式
+
+Mac、iPhone 与 iPad 都可以在「配对与连接」页顶部的「外观」分段里选择：
+
+- **跟随系统**：跟随设备当前的浅色/暗黑外观自动切换；
+- **浅色**：始终使用浅色界面；
+- **暗黑**：始终使用暗黑界面。
+
+选择后会立即应用到整个 App，并保存在本机（重启 App、解除本地连接或重新配对后仍会保留）。
+外观偏好不涉及任何凭据或配对码。
 
 ## 3. 绑定工作区，选四家已有项目
 

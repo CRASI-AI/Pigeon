@@ -390,6 +390,21 @@ if mode == "pair":
     print("配对码: " + code)
     expiry_text = format_time(expires_at)
     print("有效期: " + str(ttl_seconds) + " 秒")
+    remaining = None
+    try:
+        normalized = expires_at.replace("Z", "+00:00")
+        parsed = datetime.datetime.fromisoformat(normalized)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=datetime.timezone.utc)
+        remaining = max(
+            0,
+            int((parsed - datetime.datetime.now(datetime.timezone.utc)).total_seconds().real),
+        )
+    except Exception:
+        remaining = None
+    if remaining is None:
+        remaining = ttl_seconds
+    print("剩余有效期: " + str(remaining) + " 秒")
     print("过期时间: " + expiry_text)
     if copied:
         print("已复制配对码到剪贴板（加 --no-copy 可关闭）")

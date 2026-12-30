@@ -295,3 +295,62 @@ final class LocalPairingAdminClientTests: XCTestCase {
     }
 }
 #endif
+
+final class AppearancePreferenceTests: XCTestCase {
+    func testAppearancePreferenceCasesAndLabels() {
+        XCTAssertEqual(
+            PigeonAppearancePreference.allCases.map(\.rawValue),
+            ["system", "light", "dark"]
+        )
+        XCTAssertEqual(PigeonAppearancePreference.system.displayName, "跟随系统")
+        XCTAssertEqual(PigeonAppearancePreference.light.displayName, "浅色")
+        XCTAssertEqual(PigeonAppearancePreference.dark.displayName, "暗黑")
+        XCTAssertNil(PigeonAppearancePreference.system.colorScheme)
+        XCTAssertEqual(PigeonAppearancePreference.light.colorScheme, .light)
+        XCTAssertEqual(PigeonAppearancePreference.dark.colorScheme, .dark)
+        XCTAssertEqual(PigeonAppearancePreference.dark.id, "dark")
+    }
+
+    func testInMemoryProfileStorePersistsAppearance() {
+        let profiles = InMemoryProfileStore()
+        XCTAssertEqual(profiles.loadAppearance(), .system)
+        profiles.saveAppearance(.dark)
+        XCTAssertEqual(profiles.loadAppearance(), .dark)
+        profiles.saveAppearance(.light)
+        XCTAssertEqual(profiles.loadAppearance(), .light)
+    }
+
+    func testUserDefaultsProfileStorePersistsAppearance() throws {
+        let suiteName = "pigeon-appearance-tests-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let first = UserDefaultsProfileStore(defaults: defaults)
+        XCTAssertEqual(first.loadAppearance(), .system)
+        first.saveAppearance(.dark)
+
+        let second = UserDefaultsProfileStore(defaults: defaults)
+        XCTAssertEqual(second.loadAppearance(), .dark)
+    }
+
+    @MainActor
+    func testPigeonStoreLoadsAndPersistsAppearance() {
+        let profiles = InMemoryProfileStore(appearance: .light)
+        let store = PigeonStore(
+            tokenStore: InMemoryTokenStore(),
+            profileStore: profiles
+        )
+        XCTAssertEqual(store.appearancePreference, .light)
+        XCTAssertEqual(store.appearance, .light)
+
+        store.setAppearance(.dark)
+        XCTAssertEqual(store.appearancePreference, .dark)
+        XCTAssertEqual(profiles.loadAppearance(), .dark)
+
+        let restored = PigeonStore(
+            tokenStore: InMemoryTokenStore(),
+            profileStore: profiles
+        )
+        XCTAssertEqual(restored.appearancePreference, .dark)
+    }
+}

@@ -22,8 +22,9 @@
 - **Wave 5e 新增**：鉴权只读工作区文件预览 `GET /v0/missions/{id}/files`；客户端拦截
   Markdown 里的 `file://` 文档/代码链接并按 Markdown/代码/文本格式渲染。
 - **Wave 5f 新增**：Mac 本机配对管理（方案 A：`LocalPairingAdmin.swift` 与 Mac 客户端
-  本机签发/设备卡片；方案 B：`scripts/pigeon-pair.sh`）；只走本机 `pigeond admin` 私有
-  UDS，远程 HTTP `/v0/*` 路由数不变（仍为 20 条）。
+  本机签发/设备卡片；方案 B：`scripts/pigeon-pair.sh`），只走本机 `pigeond admin` 私有
+  UDS，远程 HTTP `/v0/*` 路由数不变（仍为 20 条）；全端支持「跟随系统 / 浅色 / 暗黑」
+  外观切换并持久化在本机。
 
 ```text
 四家 Harness（MCP 上行 / CLI 下行 / 本地只读存储）
@@ -236,11 +237,11 @@ Capability Token 由 `pigeond admin attach-observe` 签发（默认 300 秒，`-
 | 目录 | 文件 | 职责 |
 |---|---|---|
 | `Models/` | `JSONValue.swift`、`MessageSemantics.swift`、`PigeonModels.swift`、`PigeonWSFrame.swift` | 冻结协议模型（含 `WorkspaceFilePreview`、`WorkspaceBinding`、`EngineCatalog`、`SessionHistoryList`、图片附件回执）与消息语义解析 |
-| `State/` | `ComposerRouting.swift`、`HumanPresentation.swift`、`PigeonReducer.swift`、`PigeonStore.swift`、`QuotaPresentation.swift` | 事件归并器、`@MainActor` Store、`@角色` 解析、输入栏路由、人类化文案与额度状态映射 |
+| `State/` | `ComposerRouting.swift`、`HumanPresentation.swift`、`PigeonReducer.swift`、`PigeonStore.swift`、`QuotaPresentation.swift` | 事件归并器、`@MainActor` Store（含外观偏好状态）、`@角色` 解析、输入栏路由、人类化文案与额度状态映射 |
 | `Transport/` | `PigeonHTTPClient.swift`、`PigeonWSClient.swift` | 鉴权 HTTP 客户端（含 `fetchWorkspaceFile`、图片上传、同步/历史/目录读取）与 WebSocket 流 |
-| `Storage/` | `ConnectionProfileStore.swift`、`LocalPairingAdmin.swift`、`TokenStore.swift` | 非秘密连接元数据（UserDefaults）、本机配对管理模型/解析器与仅 macOS 的 `pigeond admin` 客户端（明文配对码只在内存/剪贴板）、Keychain Bearer Token（`ThisDeviceOnly`、按 Bundle ID 派生 service） |
-| `UI/` | `ArtifactPreviewSheet.swift`、`BindSessionSheet.swift`、`Components.swift`、`DispatchSheet.swift`、`GateCardView.swift`、`HandoffDispatchGateCardView.swift`、`MarkdownMessageView.swift`、`MissionChatView.swift`、`MissionListView.swift`、`PairingConnectionView.swift`、`PigeonRootView.swift`、`QuotaView.swift`、`RoleManagementView.swift`、`SessionHistorySheet.swift`、`WorkspaceBindingView.swift`、`WorkspaceFilePreviewSheet.swift` | 共享 SwiftUI 界面：群聊、Markdown 嵌套渲染、工作区绑定/发现、会话绑定与多轮历史、审批卡、产物/图片/文件预览、模型与推理胶囊、角色与额度管理、配对与连接 |
-| `Tests/PigeonKitTests/` | 12 个测试文件（含 `LocalPairingAdminTests.swift`、`MarkdownMessageTests.swift`、`WorkspaceDispatchTests.swift`） | 协议解码、归并器、Store、集成、遥测/额度、Markdown/链接解析、代码高亮、工作区派发与本机配对管理 |
+| `Storage/` | `ConnectionProfileStore.swift`、`LocalPairingAdmin.swift`、`TokenStore.swift` | 非秘密连接元数据与外观偏好（UserDefaults）、本机配对管理模型/解析器与仅 macOS 的 `pigeond admin` 客户端（明文配对码只在内存/剪贴板）、Keychain Bearer Token（`ThisDeviceOnly`、按 Bundle ID 派生 service） |
+| `UI/` | `ArtifactPreviewSheet.swift`、`BindSessionSheet.swift`、`Components.swift`、`DispatchSheet.swift`、`GateCardView.swift`、`HandoffDispatchGateCardView.swift`、`MarkdownMessageView.swift`、`MissionChatView.swift`、`MissionListView.swift`、`PairingConnectionView.swift`、`PigeonRootView.swift`、`QuotaView.swift`、`RoleManagementView.swift`、`SessionHistorySheet.swift`、`WorkspaceBindingView.swift`、`WorkspaceFilePreviewSheet.swift` | 共享 SwiftUI 界面：群聊、Markdown 嵌套渲染、工作区绑定/发现、会话绑定与多轮历史、审批卡、产物/图片/文件预览、模型与推理胶囊、角色与额度管理、配对与连接、外观切换 |
+| `Tests/PigeonKitTests/` | 12 个测试文件（含 `LocalPairingAdminTests.swift`、`MarkdownMessageTests.swift`、`WorkspaceDispatchTests.swift`） | 协议解码、归并器、Store、集成、遥测/额度、Markdown/链接解析、代码高亮、工作区派发、本机配对管理与外观偏好 |
 
 ### 6.2 双端能力
 
@@ -248,6 +249,7 @@ Capability Token 由 `pigeond admin attach-observe` 签发（默认 300 秒，`-
 |---|---|
 | 配对与凭据 | 一次性配对码 → `POST /v0/pair/complete`；Bearer 存 Keychain，不同步 iCloud；任何 401 清除令牌并回配对页 |
 | Mac 本机配对管理 | Mac 客户端「配对与连接」仅在本机检测到 `pigeond` 与私有 socket 时显示「添加其他设备（本机签发配对码）」与「已配对设备」卡片；终端 `scripts/pigeon-pair.sh` 默认签发 180 秒 `ios` 码，支持 `--list` / `--revoke`；明文码只在内存/剪贴板，过期或离开页面清空 |
+| 外观与暗黑模式 | 共享「配对与连接」页提供「跟随系统 / 浅色 / 暗黑」分段选择；Mac / iPhone / iPad 立即生效，保存到本机 UserDefaults，重启或重新配对后保留 |
 | 同步 | 启动按 `snapshot → 每群 messages → WS after=cursor`；回前台或断线恢复先 `GET /v0/events?after=` 补读；离线禁止排队写 |
 | 工作区与发现 | 「项目工作区绑定」可选择四家已发现项目自动带入，也可手动填写主目录/附加目录；macOS 支持文件夹选择器，iOS 手输 Mac 绝对路径；绑定 `workspace_default_permission` 与 `provider_hints` |
 | 群聊与角色 | 按 `workspace_key` 分组；动态角色管理（名称/描述/色标/引擎/排序/启停/删除）；顶部角色状态与急停按钮；归档/解散删除 |
@@ -400,13 +402,33 @@ Capability Token 由 `pigeond admin attach-observe` 签发（默认 300 秒，`-
   `--bin`、`--no-copy`、`--list`、`--revoke <device-id>`、`-h|--help`。调用
   `pigeond admin` 后通过 stdin 交给 `python3` 解析 JSON（不把配对码放进子进程命令行参数），
   尝试从 `tailscale serve status` 提取 `https://*.ts.net` 地址；macOS 上默认用 `pbcopy`
-  只复制配对码本体（`--no-copy` 关闭）并打印有效期与过期时间；`--list` 输出设备 ID、名称、
+  只复制配对码本体（`--no-copy` 关闭）并打印剩余有效期与过期时间；`--list` 输出设备 ID、名称、
   平台、活跃/已撤销状态、最后在线时间表格；`--revoke` 撤销设备并打印结果。
 - **测试（`LocalPairingAdminTests.swift`）**：覆盖 `pair` / `devices` / `revoke-device`
   成功与错误 JSON 解码、`tailscale serve status` URL 提取、TTL 边界校验，以及 macOS 下
-  用临时可执行脚本验证 `LocalPairingAdminClient` 的端到端进程调用与错误传递。
+  用临时可执行脚本验证 `LocalPairingAdminClient` 的端到端进程调用与错误传递；同时覆盖
+  外观枚举与偏好持久化。
 
-## 11. 当前边界与未做事项（不要提前当成功能）
+## 11. 全端外观与暗黑模式（Wave 5f 细节）
+
+- **偏好模型**：`ConnectionProfileStore.swift` 新增公开枚举
+  `PigeonAppearancePreference: String, CaseIterable, Identifiable, Sendable`，包含
+  `system`（跟随系统）、`light`（浅色）、`dark`（暗黑），`id` 为 `rawValue`；提供中文
+  `displayName`（以及 `label` 别名）和 `colorScheme`（分别为 `nil` / `.light` / `.dark`）。
+- **持久化**：`ConnectionProfileStore` 增加 `loadAppearance()` / `saveAppearance(_:)`，
+  并提供默认实现保持旧的自定义实现兼容；`InMemoryProfileStore` 保存内存值，
+  `UserDefaultsProfileStore` 以 `pigeon.appearance.preference` 保存原始值，缺失或无法识别
+  时回退为 `system`。外观偏好不是凭据，解除本地连接、401 撤销或重新配对都不会清空。
+- **Store 与应用**：`PigeonStore` 在初始化时读取持久化偏好，暴露
+  `appearancePreference`（及 `appearance` 别名）与 `setAppearance(_:)`（及
+  `setAppearancePreference(_:)`），变更立即写入 profile store；`PigeonRootView` 在根视图应用
+  `.preferredColorScheme(store.appearancePreference.colorScheme)`，覆盖配对页与主界面。
+- **UI**：共享的 `PairingConnectionView` 在页面顶部提供「外观」分段选择器（跟随系统 /
+  浅色 / 暗黑），Mac / iPhone / iPad 使用同一入口；选择后立即生效并持久化。
+- **测试（`LocalPairingAdminTests.swift`）**：覆盖枚举用例/文案/`colorScheme`、内存与
+  UserDefaults 持久化往返，以及 `PigeonStore` 初始化加载与设置写回。
+
+## 12. 当前边界与未做事项（不要提前当成功能）
 
 1. **文件预览只读**：不提供远程写入、下载原文件、目录浏览或任意宿主机路径读取；只开放
    群聊已绑定工作区根内的常规文本文件，敏感名/符号链接逃逸/二进制/超限均按上述规则拒绝或截断。
@@ -426,6 +448,8 @@ Capability Token 由 `pigeond admin attach-observe` 签发（默认 300 秒，`-
 9. **本机配对管理仅 macOS 本机**：Mac 客户端卡片只在 macOS 且本机存在 `pigeond` 与私有
    socket 时出现；iOS/iPadOS 不包含签发或撤销入口，远程 HTTP 不开放相关路由；签发与撤销仍
    要求本机私有 UDS 权限。
+10. **外观偏好仅本机保存**：跟随系统 / 浅色 / 暗黑保存在该设备 UserDefaults 中，不通过
+    服务端同步到其它设备，也不随配对凭据清除。
 
 口径来源：`internal/store/schema.go`、`internal/api/server.go`、`internal/protocol/*`、
 `internal/core/*`、`internal/adapter/*`、`internal/discovery/*`、`internal/observer/*`、

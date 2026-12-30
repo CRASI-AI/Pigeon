@@ -61,6 +61,8 @@ struct PairingConnectionView: View {
                         .foregroundStyle(.secondary)
                 }
 
+                appearanceSection
+
                 if store.connectionState == .revoked {
                     Label("这台设备的连接已失效，请重新配对。", systemImage: "exclamationmark.triangle.fill")
                         .font(.callout)
@@ -103,6 +105,33 @@ struct PairingConnectionView: View {
             clearGeneratedPairing(expired: false)
         }
         #endif
+    }
+
+    private var appearanceSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("外观", systemImage: "circle.lefthalf.filled")
+                .font(.headline)
+            Picker(
+                "外观",
+                selection: Binding(
+                    get: { store.appearancePreference },
+                    set: { preference in store.setAppearance(preference) }
+                )
+            ) {
+                ForEach(PigeonAppearancePreference.allCases) { preference in
+                    Text(preference.displayName).tag(preference)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            Text("选择会立即应用到当前设备的整个 App，并保存在这台设备本机（不跨设备同步）。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.secondary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
     }
 
     private var pairingForm: some View {

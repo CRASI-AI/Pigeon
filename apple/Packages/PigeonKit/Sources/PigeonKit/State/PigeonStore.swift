@@ -82,6 +82,7 @@ public final class PigeonStore: ObservableObject {
     @Published public private(set) var isSyncingExternalSessions = false
     @Published public private(set) var notificationPermission: NotificationPermissionState = .notDetermined
     @Published public private(set) var pendingNavigationMissionID: String?
+    @Published public private(set) var appearancePreference: PigeonAppearancePreference = .system
 
     /// APNs device token material lives in memory only. It is never written
     /// to UserDefaults, the Keychain, a log line, an error message or the UI.
@@ -120,6 +121,7 @@ public final class PigeonStore: ObservableObject {
         self.apnsTokenTransportFactory = apnsTokenTransportFactory ?? { url, token in
             PigeonHTTPClient(baseURL: url, bearerToken: token)
         }
+        self.appearancePreference = profileStore.loadAppearance()
     }
 
     /// Production wiring: Keychain for the bearer token, UserDefaults only for
@@ -218,6 +220,27 @@ public final class PigeonStore: ObservableObject {
         case .offline: return "离线 · 最后同步 \(lastSyncedText)"
         case .revoked: return "设备已撤销"
         }
+    }
+
+    /// Current appearance choice. Kept as an alias for callers that read the
+    /// preference without the full enum name; changes still publish through
+    /// `appearancePreference`.
+    public var appearance: PigeonAppearancePreference { appearancePreference }
+
+    /// Applies the appearance across every surface and persists it locally.
+    /// Unpairing or revocation never resets this device-level preference.
+    public func setAppearance(_ preference: PigeonAppearancePreference) {
+        guard appearancePreference != preference else { return }
+        appearancePreference = preference
+        profileStore.saveAppearance(preference)
+    }
+
+    public func setAppearancePreference(_ preference: PigeonAppearancePreference) {
+        setAppearance(preference)
+    }
+
+    public func updateAppearance(_ preference: PigeonAppearancePreference) {
+        setAppearance(preference)
     }
 
     // MARK: Session lifecycle

@@ -26,6 +26,7 @@ public struct PigeonRootView: View {
                 #endif
             }
         }
+        .preferredColorScheme(store.appearancePreference.colorScheme)
         .task {
             guard !didStart else { return }
             didStart = true

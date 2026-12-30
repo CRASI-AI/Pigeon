@@ -476,12 +476,24 @@ public struct LocalPairingAdminClient: Sendable {
             candidates.append(URL(fileURLWithPath: expandPath(override)))
         }
         candidates.append(homeDirectory.appendingPathComponent(".pigeon/bin/pigeond"))
+        if let path = environment["PATH"], !path.isEmpty {
+            for directory in path.split(separator: ":") {
+                candidates.append(
+                    URL(fileURLWithPath: String(directory)).appendingPathComponent("pigeond")
+                )
+            }
+        }
         candidates.append(URL(fileURLWithPath: "/usr/local/bin/pigeond"))
         candidates.append(URL(fileURLWithPath: "/opt/homebrew/bin/pigeond"))
         let fm = FileManager.default
-        return candidates.first { candidate in
-            fm.isExecutableFile(atPath: candidate.path)
+        var seen: Set<String> = []
+        for candidate in candidates {
+            guard seen.insert(candidate.path).inserted else { continue }
+            if fm.isExecutableFile(atPath: candidate.path) {
+                return candidate
+            }
         }
+        return nil
     }
 
     private static func expandPath(_ raw: String) -> String {
