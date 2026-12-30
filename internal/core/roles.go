@@ -30,10 +30,13 @@ var roleColorTokens = map[string]struct{}{
 type RoleProfile = protocol.RoleProfile
 
 type roleFields struct {
-	DisplayName  string
-	Description  string
-	ColorToken   string
-	ProviderKind string
+	DisplayName            string
+	Description            string
+	ColorToken             string
+	ProviderKind           string
+	DefaultModel           string
+	DefaultReasoningEffort string
+	DefaultPermission      string
 }
 
 func normalizedRoleFields(cmd protocol.DeviceCommand) (roleFields, *protocol.Error) {
@@ -61,8 +64,26 @@ func normalizedRoleFields(cmd protocol.DeviceCommand) (roleFields, *protocol.Err
 		return roleFields{}, protocol.E(protocol.CodeInvalidArgument,
 			"provider_kind must be empty or match ^[a-z0-9._-]{1,32}$")
 	}
+	model := strings.TrimSpace(cmd.DefaultModel)
+	if model != "" && !protocol.IsSafeRef(model, 256) {
+		return roleFields{}, protocol.E(protocol.CodeInvalidArgument,
+			"default_model must be empty or a safe reference of at most 256 bytes")
+	}
+	effort := strings.TrimSpace(cmd.DefaultReasoningEffort)
+	if effort != "" && !protocol.IsSafeRef(effort, 64) {
+		return roleFields{}, protocol.E(protocol.CodeInvalidArgument,
+			"default_reasoning_effort must be empty or a safe reference of at most 64 bytes")
+	}
+	permission := strings.ToLower(strings.TrimSpace(cmd.DefaultPermission))
+	switch permission {
+	case "", "readonly", "workspace", "elevated_once":
+	default:
+		return roleFields{}, protocol.E(protocol.CodeInvalidArgument,
+			"default_permission must be empty, readonly, workspace, or elevated_once")
+	}
 	return roleFields{
 		DisplayName: name, Description: description, ColorToken: color, ProviderKind: engine,
+		DefaultModel: model, DefaultReasoningEffort: effort, DefaultPermission: permission,
 	}, nil
 }
 
@@ -70,7 +91,10 @@ func roleProfileView(r store.RoleProfile) protocol.RoleProfile {
 	return protocol.RoleProfile{
 		Slot: r.Slot, DisplayName: r.DisplayName, Description: r.Description,
 		ColorToken: r.ColorToken, ProviderKind: r.ProviderKind, SortOrder: r.SortOrder,
-		Enabled: r.Enabled, Rev: r.Rev, CreatedAt: nowRFC(r.CreatedAt), UpdatedAt: nowRFC(r.UpdatedAt),
+		DefaultModel: r.DefaultModel, DefaultReasoningEffort: r.DefaultReasoningEffort,
+		DefaultPermission: r.DefaultPermission,
+		Enabled:           r.Enabled, Rev: r.Rev,
+		CreatedAt: nowRFC(r.CreatedAt), UpdatedAt: nowRFC(r.UpdatedAt),
 	}
 }
 
@@ -134,6 +158,9 @@ func (h *Hub) commandUpsertRole(ctx context.Context, deviceID string, cmd protoc
 			row.Description = fields.Description
 			row.ColorToken = fields.ColorToken
 			row.ProviderKind = fields.ProviderKind
+			row.DefaultModel = fields.DefaultModel
+			row.DefaultReasoningEffort = fields.DefaultReasoningEffort
+			row.DefaultPermission = fields.DefaultPermission
 			if cmd.SortOrder != nil {
 				row.SortOrder = *cmd.SortOrder
 			}
@@ -160,7 +187,9 @@ func (h *Hub) commandUpsertRole(ctx context.Context, deviceID string, cmd protoc
 			row = store.RoleProfile{
 				Slot: cmd.Slot, DisplayName: fields.DisplayName, Description: fields.Description,
 				ColorToken: fields.ColorToken, ProviderKind: fields.ProviderKind,
-				SortOrder: sortOrder, Enabled: enabled, Rev: 1, CreatedAt: now, UpdatedAt: now,
+				DefaultModel: fields.DefaultModel, DefaultReasoningEffort: fields.DefaultReasoningEffort,
+				DefaultPermission: fields.DefaultPermission,
+				SortOrder:         sortOrder, Enabled: enabled, Rev: 1, CreatedAt: now, UpdatedAt: now,
 			}
 			if err := q.InsertRole(ctx, row); err != nil {
 				return err
@@ -274,6 +303,8 @@ func (h *Hub) EnsureDefaultRoles(ctx context.Context, seeds []RoleProfile) error
 		fields, pe := normalizedRoleFields(protocol.DeviceCommand{
 			Slot: seed.Slot, DisplayName: seed.DisplayName, Description: seed.Description,
 			ColorToken: seed.ColorToken, ProviderKind: seed.ProviderKind,
+			DefaultModel: seed.DefaultModel, DefaultReasoningEffort: seed.DefaultReasoningEffort,
+			DefaultPermission: seed.DefaultPermission,
 		})
 		if pe != nil {
 			return pe
@@ -285,7 +316,9 @@ func (h *Hub) EnsureDefaultRoles(ctx context.Context, seeds []RoleProfile) error
 		prepared = append(prepared, store.RoleProfile{
 			Slot: seed.Slot, DisplayName: fields.DisplayName, Description: fields.Description,
 			ColorToken: fields.ColorToken, ProviderKind: fields.ProviderKind,
-			SortOrder: seed.SortOrder, Enabled: seed.Enabled, Rev: 1,
+			DefaultModel: fields.DefaultModel, DefaultReasoningEffort: fields.DefaultReasoningEffort,
+			DefaultPermission: fields.DefaultPermission,
+			SortOrder:         seed.SortOrder, Enabled: seed.Enabled, Rev: 1,
 		})
 	}
 

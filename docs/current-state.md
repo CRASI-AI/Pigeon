@@ -1,6 +1,6 @@
-# Pigeon 当前系统权威现状（schema v4）
+# Pigeon 当前系统权威现状（schema v5）
 
-> 口径日期：**2026-12-30** · 分支 `develop` · Wave 5g 收口。
+> 口径日期：**2026-12-30** · 分支 `develop` · Wave 5j 收口。
 > 本文逐项对照当前源码，是当前系统现状的**单一权威入口**。
 > 历史设计定稿 [architecture-baseline-v1.md](architecture-baseline-v1.md) 仍有价值，但其中
 > 命令集、路由数、schema 版本与部分 Wave 4 衔接项已被后续波次取代，**冲突时以本文为准**。
@@ -9,7 +9,7 @@
 
 - **进程**：`pigeond serve` 单实例 Hub（实例锁 + SQLite WAL）；`pigeond mcp` 是无状态 stdio
   MCP 代理；`pigeond admin` 是本机 UDS 管理入口。
-- **协议**：`v = "0.1"`；**SQLite schema `user_version = 4`**；HTTP/WS 默认完全不监听。
+- **协议**：`v = "0.1"`；**SQLite schema `user_version = 5`**；HTTP/WS 默认完全不监听。
 - **默认数据**：`~/.pigeon/` 下 `pigeond.db`（WAL）、`pigeond.sock`（0600）、`staging/` 与
   `objects/`（私有，0700）。
 - **三端**：`PigeonKit`（macOS 14+ / iOS 17+，零第三方 Swift 依赖）与 `PigeonApp`
@@ -30,6 +30,11 @@ iPad 常规宽度与 Mac 共用 `SidebarShellView` 双栏侧边栏（按 `worksp
 与已归档折叠组，全局区固定为全局额度 / 工作区 / 角色管理 / 设置）；原「配对与连接」页
 升级为「设置」页并集中外观、连接、推送与设备管理；全端用户可见文案统一使用「议题」，
 底层协议字段与 Swift 类型名保持不变。
+- **Wave 5j 新增**：角色管理清理过时引擎文案并统一展示四家引擎；每个角色可配置系统默认
+模型、默认推理层级与默认授权档位。SQLite schema v5 仅对 `role_profiles` 追加三列并向前
+无损迁移；角色默认值随 `Snapshot.Roles`、`role.upserted` 事件与 `upsert_role` 命令全端
+同步。议题输入栏按 `(missionID, slot)` 在本机记住最近一次选择的模型、推理层级与授权
+档位，未单独设置时自动沿用角色默认值（授权档位再回退到工作区默认）。
 
 ```text
 四家 Harness（MCP 上行 / CLI 下行 / 本地只读存储）
@@ -39,7 +44,7 @@ iPad 常规宽度与 Mac 共用 `SidebarShellView` 双栏侧边栏（按 `worksp
         └─ discovery / telemetry / observer ─────────┤
                                                      ▼
 SwiftUI Mac/iPad/iPhone ◄── HTTPS/WSS（Tailscale Serve，仅 tailnet）──► pigeond serve
-                                                                 ├─ SQLite WAL（schema v4）
+                                                                 ├─ SQLite WAL（schema v5）
 pigeond admin / 本机 CLI ── UDS ─────────────────────────────────┤─ core / quota / APNs
                                                                  └─ adapter / observer 进程内桥接
 ```
@@ -66,7 +71,7 @@ pigeond admin / 本机 CLI ── UDS ──────────────
 | # | 包 | 职责与边界 |
 |---:|---|---|
 | 1 | `internal/core` | 领域内核：议题/角色/会话/门禁/账本/租约/事件/工作区绑定/只读文件预览；INV-1 中立，只依赖 protocol 与 store |
-| 2 | `internal/store` | SQLite schema v4、向前迁移、短事务 DAO 与幂等事件/操作存储 |
+| 2 | `internal/store` | SQLite schema v5、向前迁移、短事务 DAO 与幂等事件/操作存储 |
 | 3 | `internal/protocol` | 冻结 v0.1 JSON 信封、同步/历史/工作区模型、错误码、健康分档与图片/额度协议类型 |
 | 4 | `internal/api` | 唯一 TCP/WebSocket 监听面：20 条 `/v0/*` 路由、设备 Bearer 鉴权、配对与只读查询 |
 | 5 | `internal/mcp` | 无状态 4 工具 stdio MCP 代理；不碰 SQLite、不监听网络、只经 UDS 转发 |
@@ -82,10 +87,11 @@ pigeond admin / 本机 CLI ── UDS ──────────────
 补充：`internal/uds/client` 供 `pigeond admin` 与 `pigeond mcp` 连接本机 UDS；
 `cmd/pigeond` 组合上述包并承载 `serve` / `mcp` / `admin` 三个子命令。
 
-## 2. SQLite schema v4 全表（15 张业务表）
+## 2. SQLite schema v5 全表（15 张业务表）
 
-`PRAGMA user_version = 4`。v1 基线 DDL 不改写；v2 增加 `pairings`；v3 增加
-`role_profiles` 与索引；v4 仅新增 `workspace_bindings`。SQLite 自带的 `sqlite_sequence`
+`PRAGMA user_version = 5`。v1 基线 DDL 不改写；v2 增加 `pairings`；v3 增加
+`role_profiles` 与索引；v4 仅新增 `workspace_bindings`；v5 仅用 `ALTER TABLE` 为
+`role_profiles` 增加默认执行配置三列，不新增表也不改写历史 DDL。SQLite 自带的 `sqlite_sequence`
 不属于业务表。
 
 | # | 表 | 关键列 / 约束 | 职责 |
@@ -103,7 +109,7 @@ pigeond admin / 本机 CLI ── UDS ──────────────
 | 11 | `leases` | `workspace_key PK`, `fence`, `owner_session`, `turn_id`, `epoch`, `expires_at`, `state`, `rev` | 按工作区键的单写租约；fence 只增不减 |
 | 12 | `devices` | `id PK`, `name`, `platform`, `token_hash UNIQUE`, `apns_token`, `revoked_at`, `last_seen_at` | 已配对设备；只存 Bearer 的 SHA-256，不存明文 |
 | 13 | `pairings` | `code_hash PK`, `expires_at`, `name`, `platform`, `used_at`, `created_at` | 一次性、短时配对码的 SHA-256 |
-| 14 | `role_profiles` | `slot PK`, `display_name`, `description`, `color_token`, `provider_kind`, `sort_order`, `enabled`, `rev`, `created_at`, `updated_at` | 动态角色（展示名、色标、绑定引擎/额度源、排序） |
+| 14 | `role_profiles` | `slot PK`, `display_name`, `description`, `color_token`, `provider_kind`, `default_model`, `default_reasoning_effort`, `default_permission∈{'',readonly,workspace,elevated_once}`, `sort_order`, `enabled`, `rev`, `created_at`, `updated_at` | 动态角色（展示名、色标、绑定引擎/额度源、系统默认执行配置、排序） |
 | 15 | `workspace_bindings` | `workspace_key PK`, `primary_path`, `extra_paths_json`, `provider_hints_json`, `default_permission∈{readonly,workspace}`, `rev`, `created_at`, `updated_at` | 议题工作区目录绑定；仅在本地数据库与已鉴权控制面可见 |
 
 关键部分唯一索引与约束：
@@ -118,6 +124,8 @@ pigeond admin / 本机 CLI ── UDS ──────────────
   `ix_events_mission_seq`、`ix_events_entity`、`ix_pairings_expires`、`ix_role_profiles_order`。
 - `role_profiles` 首次种子只在“角色表为空且历史上从未出现 `role.upserted` / `role.deleted`”
   时写入，删空后重启不会复活。
+- schema v5 从 v4 升级时保留全部历史表与行数据；三个新列默认空字符串，已有角色因此继续
+  沿用原引擎/工作区默认，不需要数据回填。
 - `workspace_bindings` 的路径只在服务端用于发现、派发和只读预览；不会进入推送载荷或公开卡片。
 
 ## 3. HTTP / WebSocket API 全路由（20 条）
@@ -190,7 +198,7 @@ WebSocket 帧只有三类：`hello`（新连接的游标与高水位）、`event
 | `rearm` | `expected_epoch`（必填，当前 epoch） | 当前 `control_state.rev` | 显式清 `stopped` 并写 `control.rearmed`；**不复活**旧 gate / lease / capability token |
 | `archive_mission` | `mission_id` | 当前 `missions.rev` | `state=archived`；作废未决 gate、结束活动 session、释放租约；提交后吊销该议题能力令牌；历史与只读预览仍可用，写操作被拒 |
 | `delete_mission` | `mission_id` | 当前 `missions.rev` | 永久删除议题及其 Pigeon 记录（gates/messages/artifacts/sessions/runs/ledger_entries/missions）；保留全局事件与幂等回执；提交后仅删除该议题独占产物对象；不可恢复 |
-| `upsert_role` | `slot`, `display_name`（≤64）, `description`（≤240）, `color_token`（7 色之一）, `provider_kind`（空或 ≤32 合规代号）, 可选 `sort_order`/`enabled` | 新角色 0；已存在为当前 `role_profiles.rev` | 写 `role.upserted`；提交后触发热重建额度与遥测 Provider |
+| `upsert_role` | `slot`, `display_name`（≤64）, `description`（≤240）, `color_token`（7 色之一）, `provider_kind`（空或 ≤32 合规代号）, 可选 `default_model`（空或安全引用 ≤256 字节）、`default_reasoning_effort`（空或安全引用 ≤64 字节）、`default_permission`（空/`readonly`/`workspace`/`elevated_once`）、`sort_order`/`enabled` | 新角色 0；已存在为当前 `role_profiles.rev` | 校验并写入 `role_profiles`；写 `role.upserted`（投影含三个默认字段）；提交后触发热重建额度与遥测 Provider |
 | `delete_role` | `slot` | 当前 `role_profiles.rev` | 只删 `role_profiles` 行；历史消息/会话不动；写 `role.deleted`；触发热重建 |
 | `upsert_workspace` | `workspace_key`, `workspace_primary_path`（必填，存在目录的绝对路径）, 可选 `workspace_extra_paths`, `workspace_provider_hints`, `workspace_default_permission` | 新建 0；更新当前 `workspace_bindings.rev` | 校验目录存在且为绝对路径，写 `workspace.upserted`；不改动目录内容 |
 | `delete_workspace` | `workspace_key` | 当前 `workspace_bindings.rev` | 只删除 Pigeon 中的绑定行并写 `workspace.deleted`；不触碰项目文件或原始会话 |
@@ -257,8 +265,8 @@ Capability Token 由 `pigeond admin attach-observe` 签发（默认 300 秒，`-
 | 外观与暗黑模式 | 共享「设置」页提供「跟随系统 / 浅色 / 暗黑」分段选择；Mac / iPad / iPhone 立即生效，保存到本机 UserDefaults，重启或重新配对后保留 |
 | 同步 | 启动按 `snapshot → 每议题 messages → WS after=cursor`；回前台或断线恢复先 `GET /v0/events?after=` 补读；离线禁止排队写 |
 | 工作区与发现 | 「项目工作区绑定」可选择四家已发现项目自动带入，也可手动填写主目录/附加目录；macOS 支持文件夹选择器，iOS 手输 Mac 绝对路径；绑定 `workspace_default_permission` 与 `provider_hints` |
-| 议题与角色 | 按 `workspace_key` 分组；动态角色管理（名称/描述/色标/引擎/排序/启停/删除）；顶部角色状态与急停按钮；归档/删除 |
-| 输入栏 | 议题备忘（不唤醒 AI）与 `@角色` 派发；可续接已绑定会话或新开会话；权限档位只读/读写/单次提权；模型与推理强度胶囊随目录动态显示；图片最多 4 张（相册/文件/剪贴板/拖拽） |
+| 议题与角色 | 按 `workspace_key` 分组；动态角色管理（名称/描述/色标/引擎/排序/启停/删除，以及系统默认模型/推理层级/授权档位）；四家引擎在角色管理中统一展示；顶部角色状态与急停按钮；归档/删除 |
+| 输入栏 | 议题备忘（不唤醒 AI）与 `@角色` 派发；可续接已绑定会话或新开会话；权限档位只读/读写/单次提权；模型与推理强度胶囊随目录动态显示；每个议题按 `(missionID, slot)` 记住最近选择，未设置时沿用角色系统默认值；图片最多 4 张（相册/文件/剪贴板/拖拽） |
 | 审批与派发 | 普通门禁、单次提权风险卡、跨角色派发审批卡；批准/拒绝/补充回复；服务端回执与事件为权威；已结门禁用 |
 | Markdown | 标题、引用、嵌套列表、表格、代码块；`markdown`/`md` 围栏代码块可渲染/原文切换并限制嵌套深度；代码块复制/「转派给…」；内联 `file://` 链接交给预览 |
 | 工作区文件预览 | `WorkspaceFileLinkParser` 解析 `file://`、百分号中文路径与 `#L123`/`#L123-L145`/`#L123-145`；`WorkspaceFilePreviewSheet` 按 kind 渲染 Markdown（渲染/原文切换、嵌套文件链接继续跳转、代码块转派后关闭并填输入栏）、代码（行号 + 零依赖 Swift 着色 + 横向滚动 + 自动滚动到行号锚点 + 区间底色高亮）、文本（等宽 + 行号 + 复制）；截断提示 128 KiB；服务端中文错误直出 |
@@ -456,6 +464,9 @@ Capability Token 由 `pigeond admin attach-observe` 签发（默认 300 秒，`-
    要求本机私有 UDS 权限。
 10. **外观偏好仅本机保存**：跟随系统 / 浅色 / 暗黑保存在该设备 UserDefaults 中，不通过
     服务端同步到其它设备，也不随配对凭据清除。
+11. **议题内角色最近选择仅本机保存**：模型、推理层级与授权档位按 `(missionID, slot)` 存在
+    该设备 UserDefaults 中，不跨设备同步；角色系统默认值才通过 SQLite schema v5 与同步快照/
+    事件全端同步。删除议题时会清理该议题对应的本地选择。
 
 ## 13. 三端导航重构（Wave 5g 细节）
 
@@ -486,6 +497,27 @@ Capability Token 由 `pigeond admin attach-observe` 签发（默认 300 秒，`-
 - **统一命名**：用户可见文案统一使用「议题」（含新建、重命名、归档、删除、备忘、空态、
   错误提示、菜单与无障碍标签）；协议字段（`mission_id`、`create_mission` 等）与 Swift
   类型名（`MissionChatView` 等）保持不变。
+
+## 14. 角色默认执行配置与议题内记忆（Wave 5j 细节）
+
+- **存储（schema v5）**：`role_profiles` 追加 `default_model`、`default_reasoning_effort` 与
+  `default_permission`；`default_permission` 的 CHECK 允许空字符串、`readonly`、`workspace`
+  与 `elevated_once`。迁移只做缺失列补齐，兼容已存在 v4 数据与迁移测试夹具。
+- **协议与领域**：`protocol.RoleProfile` 与 `DeviceCommand` 新增同名 snake_case 可选字段
+  （`omitempty`）；`UpsertRole` 校验模型/推理为安全引用（分别 ≤256/≤64 字节）与授权档位
+  白名单，写入表并在回执、`role.upserted` 投影与 `Snapshot.Roles` 完整返回；`EnsureDefaultRoles`
+  种子同样保留这些默认值。
+- **客户端角色管理**：`RoleManagementView` 统一显示 Antigravity / Codex / DSF / MiniMax，
+  移除过时的额度提示文案；编辑表单提供默认模型、默认推理层级与默认授权档位选择（目录缺失
+  时可用文本输入），角色卡片展示当前默认摘要。
+- **议题内记忆与回退**：`MissionRoleExecutionPreference` 以 `(missionID, slot)` 为键保存在
+  `ConnectionProfileStore`（生产为 UserDefaults，非机密）；`PigeonStore` 提供读写与
+  `resolvedRoleExecution`。解析顺序为：议题内最近设置 → 角色系统默认值；
+  授权档位再回退到工作区默认权限；模型/推理为空时继续沿用引擎默认。模型与推理目录校验
+  只影响胶囊里的可选菜单；已存的最近选择与角色默认值仍会随派发下发。
+- **验收**：Go 覆盖 v4→v5 无损迁移、角色默认读写/校验/事件投影/Snapshot；Swift 覆盖旧
+  角色载荷解码默认空值、新字段往返、`upsert_role` 命令下发、议题级隔离/重载、角色默认回退、
+  UserDefaults 持久化与命令字段编码。
 
 口径来源：`internal/store/schema.go`、`internal/api/server.go`、`internal/protocol/*`、
 `internal/core/*`、`internal/adapter/*`、`internal/discovery/*`、`internal/observer/*`、

@@ -1,8 +1,8 @@
 # Pigeon（信鸽）
 
 > 个人 Mac 上的议题式 AI 研发指挥台，Mac + iPad + iPhone 原生三端。
-> 当前口径：**2026-12-30** · 分支 `develop` · SQLite **schema v4** · **Wave 5g**
-> （含 Wave 4a/4b 与 Wave 5a–5g 收口）。
+> 当前口径：**2026-12-30** · 分支 `develop` · SQLite **schema v5** · **Wave 5j**
+> （含 Wave 4a/4b 与 Wave 5a–5j 收口）。
 > 权威字段、路由与边界见 [docs/current-state.md](docs/current-state.md)；日常用法见
 > [docs/user-guide.md](docs/user-guide.md)。
 
@@ -37,7 +37,7 @@ MCP 汇报进度、提交只读产物、发起需要你拍板的门禁；你也�
    └─ 只读发现/遥测/历史 ─► discovery / telemetry / observer ─┤
                                                              ▼
  Mac / iPad / iPhone  ◄── HTTPS/WSS（Tailscale Serve，仅 tailnet）──►  pigeond serve
- SwiftUI + PigeonKit       设备 Bearer Token（Keychain）        ├─ SQLite WAL（schema v4）
+ SwiftUI + PigeonKit       设备 Bearer Token（Keychain）        ├─ SQLite WAL（schema v5）
                                                                ├─ core：议题 / 门禁 / 账本 / 租约 / 事件 / 文件预览
  pigeond admin / 本机 CLI ── 本机 UDS ──────────────────────────┤
                                                                ├─ 四家额度只读缓存 + 遥测缓存
@@ -48,7 +48,7 @@ MCP 汇报进度、提交只读产物、发起需要你拍板的门禁；你也�
 `0.0.0.0` / `::`。UDS 是本机管理面；HTTP/WS 是双端同步面；下行执行与只读观察都在本机
 运行，远程客户端不直接读宿主机任意路径。
 
-## Wave 4a/4b + Wave 5a–5g 能力一览
+## Wave 4a/4b + Wave 5a–5j 能力一览
 
 | 能力 | 当前状态 |
 |---|---|
@@ -63,11 +63,12 @@ MCP 汇报进度、提交只读产物、发起需要你拍板的门禁；你也�
 | 代码块转派 | ✅ 助手回复与富文本 Markdown 预览里的代码块「复制 / 转派给…」；转派只填入输入栏，不自动发送 |
 | 工作区 Markdown/代码预览 | ✅ 点击 `file://` 链接或 `#L123` 行号锚点打开只读预览；Markdown 渲染/原文切换、代码行号与行号区间高亮、文本行号与复制、128 KB 截断提示 |
 | 图片输入 | ✅ 双端相册/文件/剪贴板/拖拽发图，单条最多 4 张；服务端校验图片类型与 10 MiB 上限，并随派发传给执行器 |
-| 模型与推理选择 | ✅ `GET /v0/engines/catalog` 只读汇总四家本地模型目录；输入栏按角色显示模型与推理强度胶囊，随派发命令下发 |
+| 模型与推理选择 | ✅ `GET /v0/engines/catalog` 只读汇总四家本地模型目录；输入栏按角色显示模型与推理强度胶囊，随派发命令下发；议题内按 `(missionID, slot)` 记住最近选择 |
+| 角色默认执行配置 | ✅ 角色管理统一展示四家引擎，可配置每个角色的系统默认模型、默认推理层级与默认授权档位；SQLite schema v5 向前无损迁移并随快照/事件全端同步；议题未单独设置时自动沿用角色默认值 |
 | Mac 本机配对工具 | ✅ Mac 客户端「设置」→「设备配对管理（本机）」内置「添加其他设备 / 已配对设备」（仅本机私有 UDS；明文码只在内存/剪贴板，过期或离开页面清空）；终端 `scripts/pigeon-pair.sh` 支持一键签发、`--list` 与 `--revoke` |
 | 全端外观与暗黑模式 | ✅ Mac / iPad / iPhone 在「设置」页切换「跟随系统 / 浅色 / 暗黑」，立即全局生效并持久化在本机 |
 | 三端导航 | ✅ iPhone 三个底部 Tab（议题 / 额度 / 设置）；iPad 常规宽度与 Mac 共用双栏侧边栏（按项目分组的活跃议题、已归档折叠组、全局额度 / 工作区 / 角色管理 / 设置）；iPhone「设置」提供工作台配置入口，未配对或 401 失效时回到「连接与配对」页；全端统一使用「议题」文案 |
-| 议题与审批 | ✅ 议题归档/删除、角色管理、全局急停与显式恢复、只读产物预览、APNs 脱敏推送 |
+| 议题与审批 | ✅ 议题归档/删除、角色管理（含系统默认执行配置）、全局急停与显式恢复、只读产物预览、APNs 脱敏推送 |
 | 常驻与远程 | ✅ LaunchAgent 常驻 + Tailscale Serve（仅 tailnet）+ 5G 手机远程使用；Mac 防休眠是远程可用性关键 |
 
 ## 仓库结构
@@ -76,7 +77,7 @@ MCP 汇报进度、提交只读产物、发起需要你拍板的门禁；你也�
 |---|---|
 | `cmd/pigeond/` | 单一 Go 二进制入口：`serve`（Hub）、`mcp`（stdio 代理）、`admin`（本机 UDS 管理） |
 | `internal/core/` | 领域内核：议题 / 角色 / 会话 / 门禁 / 账本 / 租约 / 事件 / 工作区绑定 / 只读文件预览 |
-| `internal/store/` | SQLite schema v4、增量迁移、短事务 DAO |
+| `internal/store/` | SQLite schema v5、增量迁移、短事务 DAO |
 | `internal/protocol/` | 冻结的 v0.1 JSON 信封、同步快照、事件、错误码与能力模型 |
 | `internal/api/` | 默认关闭的 HTTP/WS 双端同步面、设备鉴权、配对与只读查询 |
 | `internal/mcp/` | 无状态 4 工具 stdio MCP 代理（不碰 SQLite、不监听网络） |

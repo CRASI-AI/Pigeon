@@ -83,6 +83,7 @@ public final class PigeonStore: ObservableObject {
     @Published public private(set) var notificationPermission: NotificationPermissionState = .notDetermined
     @Published public private(set) var pendingNavigationMissionID: String?
     @Published public private(set) var appearancePreference: PigeonAppearancePreference = .system
+    @Published public private(set) var missionRolePreferences: [String: MissionRoleExecutionPreference] = [:]
     @Published public private(set) var loadedMessageMissionIDs: Set<String> = []
     public private(set) var isBootstrapping = false
 
@@ -125,6 +126,7 @@ public final class PigeonStore: ObservableObject {
             PigeonHTTPClient(baseURL: url, bearerToken: token)
         }
         self.appearancePreference = profileStore.loadAppearance()
+        self.missionRolePreferences = profileStore.loadMissionRolePreferences()
     }
 
     /// Production wiring: Keychain for the bearer token, UserDefaults only for
@@ -252,6 +254,99 @@ public final class PigeonStore: ObservableObject {
 
     public func updateAppearance(_ preference: PigeonAppearancePreference) {
         setAppearance(preference)
+    }
+
+    // MARK: Per-mission role execution preferences
+
+    /// Last composer choices for one role inside one mission. Missing values
+    /// mean "not overridden here", so role system defaults apply.
+    public func missionRolePreference(
+        missionID: String,
+        slot: String
+    ) -> MissionRoleExecutionPreference? {
+        missionRolePreferences[
+            MissionRoleExecutionPreference.storageKey(missionID: missionID, slot: slot)
+        ]
+    }
+
+    /// Resolve one role's effective model, reasoning effort and permission for
+    /// a mission: mission-level override, then role system default, then the
+    /// workspace default permission.
+    public func resolvedRoleExecution(
+        missionID: String,
+        slot: String,
+        role: RoleProfile,
+        workspaceDefaultPermission: WorkspacePermissionTier
+    ) -> ResolvedRoleExecution {
+        role.resolvedExecution(
+            preference: missionRolePreference(missionID: missionID, slot: slot),
+            workspaceDefaultPermission: workspaceDefaultPermission
+        )
+    }
+
+    @discardableResult
+    public func setMissionRolePreference(
+        _ preference: MissionRoleExecutionPreference?,
+        missionID: String,
+        slot: String
+    ) -> MissionRoleExecutionPreference? {
+        let mission = missionID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSlot = slot.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !mission.isEmpty, !cleanSlot.isEmpty else { return nil }
+        let key = MissionRoleExecutionPreference.storageKey(
+            missionID: mission, slot: cleanSlot
+        )
+        var updated = missionRolePreferences
+        if let preference {
+            let normalized = preference.normalized
+            if normalized.isEmpty {
+                updated.removeValue(forKey: key)
+            } else {
+                updated[key] = normalized
+            }
+        } else {
+            updated.removeValue(forKey: key)
+        }
+        missionRolePreferences = updated
+        profileStore.saveMissionRolePreferences(updated)
+        return updated[key]
+    }
+
+    @discardableResult
+    public func setMissionRoleModel(
+        missionID: String,
+        slot: String,
+        model: String?
+    ) -> MissionRoleExecutionPreference? {
+        var preference = missionRolePreference(missionID: missionID, slot: slot)
+            ?? MissionRoleExecutionPreference()
+        preference.model = model?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return setMissionRolePreference(preference, missionID: missionID, slot: slot)
+    }
+
+    @discardableResult
+    public func setMissionRoleReasoningEffort(
+        missionID: String,
+        slot: String,
+        reasoningEffort: String?
+    ) -> MissionRoleExecutionPreference? {
+        var preference = missionRolePreference(missionID: missionID, slot: slot)
+            ?? MissionRoleExecutionPreference()
+        preference.reasoningEffort = (reasoningEffort ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return setMissionRolePreference(preference, missionID: missionID, slot: slot)
+    }
+
+    @discardableResult
+    public func setMissionRolePermission(
+        missionID: String,
+        slot: String,
+        permission: WorkspacePermissionTier?
+    ) -> MissionRoleExecutionPreference? {
+        var preference = missionRolePreference(missionID: missionID, slot: slot)
+            ?? MissionRoleExecutionPreference()
+        preference.permission = permission?.rawValue ?? ""
+        return setMissionRolePreference(preference, missionID: missionID, slot: slot)
     }
 
     // MARK: Session lifecycle
@@ -995,6 +1090,18 @@ public final class PigeonStore: ObservableObject {
                 entry.value.missionID != deletedID
             }
             missionTelemetryByMission.removeValue(forKey: deletedID)
+            let preferencePrefix = deletedID + "|"
+            let stalePreferenceKeys = missionRolePreferences.keys.filter { key in
+                key.hasPrefix(preferencePrefix)
+            }
+            if !stalePreferenceKeys.isEmpty {
+                var updated = missionRolePreferences
+                for key in stalePreferenceKeys {
+                    updated.removeValue(forKey: key)
+                }
+                missionRolePreferences = updated
+                profileStore.saveMissionRolePreferences(updated)
+            }
             loadedMessageMissionIDs.remove(deletedID)
             if pendingNavigationMissionID == deletedID {
                 pendingNavigationMissionID = nil
@@ -1100,7 +1207,10 @@ public final class PigeonStore: ObservableObject {
         providerKind: String = "",
         sortOrder: Int = 0,
         enabled: Bool = true,
-        expectedRev: Int64? = nil
+        expectedRev: Int64? = nil,
+        defaultModel: String = "",
+        defaultReasoningEffort: String = "",
+        defaultPermission: String = ""
     ) async -> Bool {
         lastCommandErrorMessage = nil
         do {
@@ -1111,13 +1221,22 @@ public final class PigeonStore: ObservableObject {
         }
         guard !isMutatingRole else { return false }
         let rev = expectedRev ?? state.roles.first(where: { role in role.slot == slot })?.rev ?? 0
+        let trimmedDefaultModel = defaultModel
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedDefaultEffort = defaultReasoningEffort
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedDefaultPermission = defaultPermission
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         isMutatingRole = true
         defer { isMutatingRole = false }
         let command = DeviceCommand(
             msgID: newMessageID("cmd"), action: CommandAction.upsertRole, expectedRev: rev,
             slot: slot, displayName: displayName, description: description,
             colorToken: colorToken, providerKind: providerKind,
-            sortOrder: sortOrder, enabled: enabled
+            sortOrder: sortOrder, enabled: enabled,
+            defaultModel: trimmedDefaultModel.isEmpty ? nil : trimmedDefaultModel,
+            defaultReasoningEffort: trimmedDefaultEffort.isEmpty ? nil : trimmedDefaultEffort,
+            defaultPermission: trimmedDefaultPermission.isEmpty ? nil : trimmedDefaultPermission
         )
         do {
             let response = try await http.command(command)

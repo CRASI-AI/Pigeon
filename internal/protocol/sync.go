@@ -34,16 +34,19 @@ type SnapshotControl struct {
 // RoleProfile is one customizable seat definition. Timestamps are RFC3339
 // strings like the rest of the client-visible protocol.
 type RoleProfile struct {
-	Slot         string `json:"slot"`
-	DisplayName  string `json:"display_name"`
-	Description  string `json:"description,omitempty"`
-	ColorToken   string `json:"color_token"`
-	ProviderKind string `json:"provider_kind,omitempty"`
-	SortOrder    int    `json:"sort_order"`
-	Enabled      bool   `json:"enabled"`
-	Rev          int64  `json:"rev"`
-	CreatedAt    string `json:"created_at"`
-	UpdatedAt    string `json:"updated_at"`
+	Slot                   string `json:"slot"`
+	DisplayName            string `json:"display_name"`
+	Description            string `json:"description,omitempty"`
+	ColorToken             string `json:"color_token"`
+	ProviderKind           string `json:"provider_kind,omitempty"`
+	DefaultModel           string `json:"default_model,omitempty"`
+	DefaultReasoningEffort string `json:"default_reasoning_effort,omitempty"`
+	DefaultPermission      string `json:"default_permission,omitempty"`
+	SortOrder              int    `json:"sort_order"`
+	Enabled                bool   `json:"enabled"`
+	Rev                    int64  `json:"rev"`
+	CreatedAt              string `json:"created_at"`
+	UpdatedAt              string `json:"updated_at"`
 }
 
 type MissionSnapshot struct {
@@ -225,6 +228,9 @@ type DeviceCommand struct {
 	Description                string            `json:"description,omitempty"`
 	ColorToken                 string            `json:"color_token,omitempty"`
 	ProviderKind               string            `json:"provider_kind,omitempty"`
+	DefaultModel               string            `json:"default_model,omitempty"`
+	DefaultReasoningEffort     string            `json:"default_reasoning_effort,omitempty"`
+	DefaultPermission          string            `json:"default_permission,omitempty"`
 	SortOrder                  *int              `json:"sort_order,omitempty"`
 	Enabled                    *bool             `json:"enabled,omitempty"`
 	PermissionTier             string            `json:"permission_tier,omitempty"`

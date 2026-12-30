@@ -30,9 +30,10 @@ public enum PigeonAppearancePreference: String, CaseIterable, Identifiable, Send
     }
 }
 
-/// Non-secret connection metadata only (server base URL and the paired device
-/// view) plus the appearance preference. Device bearer tokens are never
-/// accepted by this interface; they live exclusively in TokenStore / Keychain.
+/// Non-secret local metadata only (server base URL, paired device view,
+/// appearance preference and per-mission role execution choices). Device
+/// bearer tokens are never accepted by this interface; they live exclusively
+/// in TokenStore / Keychain.
 public protocol ConnectionProfileStore: AnyObject {
     func loadBaseURL() -> URL?
     func saveBaseURL(_ url: URL?)
@@ -40,6 +41,8 @@ public protocol ConnectionProfileStore: AnyObject {
     func saveDevice(_ device: DeviceView?)
     func loadAppearance() -> PigeonAppearancePreference
     func saveAppearance(_ appearance: PigeonAppearancePreference)
+    func loadMissionRolePreferences() -> [String: MissionRoleExecutionPreference]
+    func saveMissionRolePreferences(_ preferences: [String: MissionRoleExecutionPreference])
 }
 
 public extension ConnectionProfileStore {
@@ -49,21 +52,26 @@ public extension ConnectionProfileStore {
     func saveAppearancePreference(_ preference: PigeonAppearancePreference) {
         saveAppearance(preference)
     }
+    func loadMissionRolePreferences() -> [String: MissionRoleExecutionPreference] { [:] }
+    func saveMissionRolePreferences(_ preferences: [String: MissionRoleExecutionPreference]) {}
 }
 
 public final class InMemoryProfileStore: ConnectionProfileStore {
     private var baseURL: URL?
     private var device: DeviceView?
     private var appearance: PigeonAppearancePreference
+    private var missionRolePreferences: [String: MissionRoleExecutionPreference]
 
     public init(
         baseURL: URL? = nil,
         device: DeviceView? = nil,
-        appearance: PigeonAppearancePreference = .system
+        appearance: PigeonAppearancePreference = .system,
+        missionRolePreferences: [String: MissionRoleExecutionPreference] = [:]
     ) {
         self.baseURL = baseURL
         self.device = device
         self.appearance = appearance
+        self.missionRolePreferences = missionRolePreferences
     }
 
     public func loadBaseURL() -> URL? { baseURL }
@@ -74,15 +82,22 @@ public final class InMemoryProfileStore: ConnectionProfileStore {
     public func saveAppearance(_ appearance: PigeonAppearancePreference) {
         self.appearance = appearance
     }
+    public func loadMissionRolePreferences() -> [String: MissionRoleExecutionPreference] {
+        missionRolePreferences
+    }
+    public func saveMissionRolePreferences(_ preferences: [String: MissionRoleExecutionPreference]) {
+        missionRolePreferences = preferences
+    }
 }
 
-/// UserDefaults persistence for the server URL, device display metadata and
-/// appearance preference only.
+/// UserDefaults persistence for the server URL, device display metadata,
+/// appearance preference and non-secret per-mission role choices only.
 public final class UserDefaultsProfileStore: ConnectionProfileStore {
     private let defaults: UserDefaults
     private let baseURLKey = "pigeon.connection.base_url"
     private let deviceKey = "pigeon.connection.device"
     private let appearanceKey = "pigeon.appearance.preference"
+    private let missionRolePreferencesKey = "pigeon.mission.role_preferences"
 
     public init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -125,5 +140,22 @@ public final class UserDefaultsProfileStore: ConnectionProfileStore {
 
     public func saveAppearance(_ appearance: PigeonAppearancePreference) {
         defaults.set(appearance.rawValue, forKey: appearanceKey)
+    }
+
+    public func loadMissionRolePreferences() -> [String: MissionRoleExecutionPreference] {
+        guard let data = defaults.data(forKey: missionRolePreferencesKey),
+              let preferences = try? JSONDecoder().decode(
+                  [String: MissionRoleExecutionPreference].self, from: data
+              ) else { return [:] }
+        return preferences
+    }
+
+    public func saveMissionRolePreferences(_ preferences: [String: MissionRoleExecutionPreference]) {
+        if preferences.isEmpty {
+            defaults.removeObject(forKey: missionRolePreferencesKey)
+            return
+        }
+        guard let data = try? JSONEncoder().encode(preferences) else { return }
+        defaults.set(data, forKey: missionRolePreferencesKey)
     }
 }

@@ -8,19 +8,24 @@ private struct RoleEngineOption: Identifiable {
 }
 
 private let roleEngineOptions: [RoleEngineOption] = [
-    RoleEngineOption(value: "agy", label: "Antigravity (agy)"),
+    RoleEngineOption(value: "agy", label: "Antigravity"),
     RoleEngineOption(value: "codex", label: "Codex"),
-    RoleEngineOption(value: "dsf", label: "DSF（暂未接额度）"),
-    RoleEngineOption(value: "m4", label: "MiniMax（暂未接额度）"),
-    RoleEngineOption(value: "", label: "暂不绑定额度"),
+    RoleEngineOption(value: "dsf", label: "DSF"),
+    RoleEngineOption(value: "m4", label: "MiniMax"),
+    RoleEngineOption(value: "", label: "不绑定引擎"),
 ]
 
 private func roleEngineLabel(_ kind: String?) -> String {
     let value = (kind ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    if let option = roleEngineOptions.first(where: { option in option.value == value }) {
-        return option.label
+    if value.isEmpty { return "不绑定引擎" }
+    let known: Set<String> = [
+        "agy", "antigravity", "codex", "dsf", "dsh", "deepseek", "deepseek-flash",
+        "m4", "mcode", "minimax", "minimax-code",
+    ]
+    if known.contains(value) {
+        return HumanPresentation.quotaProviderDisplayName(value)
     }
-    return value.isEmpty ? "暂不绑定额度" : "\(value)（自定义引擎）"
+    return "\(value)（自定义引擎）"
 }
 
 @MainActor
@@ -42,6 +47,14 @@ private func roleWriteBlockedNotice(_ store: PigeonStore) -> String? {
 
 private func roleSlotIsValid(_ value: String) -> Bool {
     value.range(of: "^[a-z][a-z0-9._-]{0,63}$", options: .regularExpression) != nil
+}
+
+private func roleOptionIsSafe(_ value: String, maxBytes: Int) -> Bool {
+    guard !value.isEmpty else { return true }
+    guard value.utf8.count <= maxBytes else { return false }
+    return !value.unicodeScalars.contains { scalar in
+        scalar.value < 0x20 || scalar.value == 0x7f
+    }
 }
 
 private func roleColorName(_ tone: RoleTone) -> String {
@@ -142,9 +155,9 @@ struct RoleManagementView: View {
     private var header: some View {
         HStack(alignment: .top, spacing: 12) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("自定义每个角色的展示与额度来源")
+                Text("自定义每个角色的展示、额度来源与默认执行配置")
                     .font(.title3.weight(.semibold))
-                Text("角色名、色标和绑定引擎会同步到议题与额度页，保存后立即生效。")
+                Text("角色名、色标、绑定引擎与默认执行配置会同步到议题与额度页，保存后立即生效。")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
@@ -163,7 +176,7 @@ struct RoleManagementView: View {
         VStack(alignment: .leading, spacing: 8) {
             Label("还没有角色", systemImage: "person.2")
                 .font(.headline)
-            Text("新建一个角色，或为已有角色配置展示名称、色标与额度来源。")
+            Text("新建一个角色，或为已有角色配置展示名称、色标、绑定引擎与默认执行配置。")
                 .font(.callout)
                 .foregroundStyle(.secondary)
         }
@@ -192,7 +205,10 @@ struct RoleManagementView: View {
                 providerKind: role.providerKind ?? "",
                 sortOrder: order,
                 enabled: role.enabled,
-                expectedRev: role.rev
+                expectedRev: role.rev,
+                defaultModel: role.defaultModel,
+                defaultReasoningEffort: role.defaultReasoningEffort,
+                defaultPermission: role.defaultPermission
             )
             if !saved { return }
         }
@@ -211,6 +227,20 @@ private struct RoleManagementCard: View {
 
     private var descriptionText: String {
         (role.description ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var defaultSummary: String {
+        var parts: [String] = []
+        if let model = role.defaultModelOrNil {
+            parts.append("模型 \(model)")
+        }
+        if let effort = role.defaultReasoningEffortOrNil {
+            parts.append("推理 \(HumanPresentation.reasoningEffortDisplayName(effort))")
+        }
+        if let permission = role.defaultPermissionTier {
+            parts.append("权限 \(permission.displayName)")
+        }
+        return parts.isEmpty ? "默认执行：跟随引擎与工作区" : "默认执行：" + parts.joined(separator: " · ")
     }
 
     var body: some View {
@@ -239,6 +269,10 @@ private struct RoleManagementCard: View {
                     }
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    Text(defaultSummary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -294,6 +328,9 @@ private struct RoleEditorSheet: View {
     @State private var descriptionText: String
     @State private var colorToken: String
     @State private var providerKind: String
+    @State private var defaultModel: String
+    @State private var defaultReasoningEffort: String
+    @State private var defaultPermission: String
     @State private var enabled: Bool
     @State private var slot: String
     @State private var showAdvanced: Bool
@@ -309,6 +346,11 @@ private struct RoleEditorSheet: View {
         _descriptionText = State(initialValue: original?.description ?? "")
         _colorToken = State(initialValue: RoleTone(rawValue: token) == nil ? "blue" : token)
         _providerKind = State(initialValue: kind.lowercased() == "none" ? "" : kind)
+        _defaultModel = State(initialValue: original?.defaultModel ?? "")
+        _defaultReasoningEffort = State(initialValue: original?.defaultReasoningEffort ?? "")
+        let permission = original?.defaultPermission ?? ""
+        let validPermissions = ["", "readonly", "workspace", "elevated_once"]
+        _defaultPermission = State(initialValue: validPermissions.contains(permission) ? permission : "")
         _enabled = State(initialValue: original?.enabled ?? true)
         _slot = State(initialValue: original?.slot ?? Self.makeSlot())
         _showAdvanced = State(initialValue: false)
@@ -338,6 +380,89 @@ private struct RoleEditorSheet: View {
             options.append(RoleEngineOption(value: current, label: "\(current)（自定义引擎）"))
         }
         return options
+    }
+
+    private var selectedCatalogEntry: EngineCatalogEntry? {
+        store.engineCatalogEntry(for: providerKind)
+    }
+
+    private var selectedModelOption: EngineModelOption? {
+        let current = defaultModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !current.isEmpty, let entry = selectedCatalogEntry else { return nil }
+        return entry.models.first(where: { option in option.id == current })
+    }
+
+    private var roleModelOptions: [EngineModelOption] {
+        guard let entry = selectedCatalogEntry, entry.supportsModel else { return [] }
+        return entry.models
+    }
+
+    private var roleEffortOptions: [String] {
+        guard let entry = selectedCatalogEntry, entry.supportsEffort else { return [] }
+        if let model = selectedModelOption {
+            if let efforts = model.efforts {
+                return efforts
+            }
+            if entry.provider.lowercased() == "agy", model.defaultEffort == nil {
+                return []
+            }
+        }
+        return entry.defaultEfforts ?? []
+    }
+
+    private var showsDefaultEffortControl: Bool {
+        guard let entry = selectedCatalogEntry, entry.supportsEffort else { return false }
+        if let model = selectedModelOption {
+            if let efforts = model.efforts {
+                if efforts.isEmpty { return false }
+            } else if entry.provider.lowercased() == "agy", model.defaultEffort == nil {
+                return false
+            }
+        }
+        return !roleEffortOptions.isEmpty
+    }
+
+    @ViewBuilder
+    private var defaultModelControl: some View {
+        let models = roleModelOptions
+        let current = defaultModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if selectedCatalogEntry?.supportsModel == false {
+            Text("当前引擎沿用默认模型配置")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .accessibilityLabel("当前引擎沿用默认模型配置")
+        } else if models.isEmpty {
+            TextField("默认模型", text: $defaultModel, prompt: Text("留空跟随引擎默认"))
+                .accessibilityLabel("默认模型")
+        } else {
+            Picker("默认模型", selection: $defaultModel) {
+                Text("跟随引擎默认").tag("")
+                ForEach(models) { option in
+                    Text(option.displayName).tag(option.id)
+                }
+                if !current.isEmpty, !models.contains(where: { option in option.id == current }) {
+                    Text("\(current)（当前值）").tag(current)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var defaultEffortControl: some View {
+        let efforts = roleEffortOptions
+        let current = defaultReasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines)
+        if showsDefaultEffortControl, !efforts.isEmpty {
+            Picker("默认推理层级", selection: $defaultReasoningEffort) {
+                Text("跟随模型/引擎默认").tag("")
+                ForEach(efforts, id: \.self) { effort in
+                    Text(HumanPresentation.reasoningEffortDisplayName(effort)).tag(effort)
+                }
+                if !current.isEmpty, !efforts.contains(current) {
+                    Text("\(HumanPresentation.reasoningEffortDisplayName(current))（当前值）")
+                        .tag(current)
+                }
+            }
+        }
     }
 
     private var content: some View {
@@ -388,6 +513,22 @@ private struct RoleEditorSheet: View {
                         .foregroundStyle(.secondary)
                 }
 
+                Section("默认执行配置") {
+                    defaultModelControl
+                    if showsDefaultEffortControl {
+                        defaultEffortControl
+                    }
+                    Picker("默认授权档位", selection: $defaultPermission) {
+                        Text("跟随工作区默认").tag("")
+                        Text(WorkspacePermissionTier.readonly.displayName).tag("readonly")
+                        Text(WorkspacePermissionTier.workspace.displayName).tag("workspace")
+                        Text(WorkspacePermissionTier.elevatedOnce.displayName).tag("elevated_once")
+                    }
+                    Text("角色默认值会用于该角色在所有议题中的派发；在议题输入栏单独选择后会按议题记住，未单独选择时自动沿用这里的默认值。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
                 Section {
                     DisclosureGroup("高级标识", isExpanded: $showAdvanced) {
                         if let original {
@@ -412,6 +553,26 @@ private struct RoleEditorSheet: View {
                 }
             }
             .formStyle(.grouped)
+            .onAppear {
+                if selectedCatalogEntry != nil, !showsDefaultEffortControl {
+                    defaultReasoningEffort = ""
+                }
+            }
+            .onChange(of: showsDefaultEffortControl) { _, visible in
+                if !visible {
+                    defaultReasoningEffort = ""
+                }
+            }
+            .onChange(of: providerKind) { _, _ in
+                if !showsDefaultEffortControl {
+                    defaultReasoningEffort = ""
+                }
+            }
+            .onChange(of: defaultModel) { _, _ in
+                if !showsDefaultEffortControl {
+                    defaultReasoningEffort = ""
+                }
+            }
 
             Divider()
             HStack(alignment: .center, spacing: 12) {
@@ -480,6 +641,16 @@ private struct RoleEditorSheet: View {
         if name.count > 64 { return "角色名称最多 64 个字符。" }
         let detail = descriptionText.trimmingCharacters(in: .whitespacesAndNewlines)
         if detail.count > 240 { return "职责说明最多 240 个字符。" }
+        let model = defaultModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !roleOptionIsSafe(model, maxBytes: 256) {
+            return "默认模型需为不超过 256 字节的安全引用。"
+        }
+        let effort = showsDefaultEffortControl
+            ? defaultReasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines)
+            : ""
+        if showsDefaultEffortControl, !roleOptionIsSafe(effort, maxBytes: 64) {
+            return "默认推理层级需为不超过 64 字节的安全引用。"
+        }
         if original == nil {
             let candidate = slot.trimmingCharacters(in: .whitespacesAndNewlines)
             if !roleSlotIsValid(candidate) {
@@ -507,6 +678,10 @@ private struct RoleEditorSheet: View {
         saving = true
         let name = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
         let detail = descriptionText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = defaultModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effort = showsDefaultEffortControl
+            ? defaultReasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines)
+            : ""
         let resolvedSlot = original?.slot ?? slot.trimmingCharacters(in: .whitespacesAndNewlines)
         let order = original?.sortOrder ?? ((store.roles.map(\.sortOrder).max() ?? -1) + 1)
         Task {
@@ -518,7 +693,10 @@ private struct RoleEditorSheet: View {
                 providerKind: providerKind,
                 sortOrder: order,
                 enabled: enabled,
-                expectedRev: original?.rev ?? 0
+                expectedRev: original?.rev ?? 0,
+                defaultModel: model,
+                defaultReasoningEffort: effort,
+                defaultPermission: defaultPermission
             )
             saving = false
             if ok {

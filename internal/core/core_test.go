@@ -24,6 +24,130 @@ func receiptJSON(t *testing.T, r protocol.Receipt) []byte {
 	return b
 }
 
+func TestRoleDefaultExecutionConfigPersistsValidatesAndProjects(t *testing.T) {
+	e := newTestEnv(t, nil, nil)
+	ctx := context.Background()
+	dev, _ := pairTestDevice(t, e, "workstation", "macos")
+
+	create := protocol.DeviceCommand{
+		V: protocol.Version, MsgID: "role_defaults_create", Action: protocol.CommandUpsertRole,
+		ExpectedRev: 0, Slot: "alpha", DisplayName: "甲角色",
+		DefaultModel: "  model-alpha  ", DefaultReasoningEffort: " high ",
+		DefaultPermission: " WORKSPACE ",
+	}
+	resp, err := e.h.HandleDeviceCommand(ctx, dev.ID, create)
+	if err != nil {
+		t.Fatalf("create role with default execution config: %v", err)
+	}
+	var created protocol.RoleProfile
+	if err := json.Unmarshal(resp.Result, &created); err != nil {
+		t.Fatalf("decode created role: %v", err)
+	}
+	if created.DefaultModel != "model-alpha" ||
+		created.DefaultReasoningEffort != "high" ||
+		created.DefaultPermission != "workspace" {
+		t.Fatalf("created role default execution config = %+v", created)
+	}
+	upserts := roleEventsOfKind(t, e.st, "role.upserted")
+	if len(upserts) != 1 {
+		t.Fatalf("role.upserted event count = %d, want 1", len(upserts))
+	}
+	var projected protocol.RoleProfile
+	if err := json.Unmarshal([]byte(upserts[0].ProjectionJSON), &projected); err != nil {
+		t.Fatalf("decode role.upserted projection: %v", err)
+	}
+	if projected != created {
+		t.Fatalf("role.upserted projection = %+v, want %+v", projected, created)
+	}
+	snap, err := e.h.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("Snapshot with role defaults: %v", err)
+	}
+	if len(snap.Roles) != 1 || snap.Roles[0] != created {
+		t.Fatalf("snapshot roles = %+v, want %+v", snap.Roles, created)
+	}
+
+	updateAll := create
+	updateAll.MsgID = "role_defaults_update_all"
+	updateAll.ExpectedRev = 1
+	updateAll.DefaultModel = "model-beta"
+	updateAll.DefaultReasoningEffort = "low"
+	updateAll.DefaultPermission = "elevated_once"
+	updatedResp, err := e.h.HandleDeviceCommand(ctx, dev.ID, updateAll)
+	if err != nil {
+		t.Fatalf("update role default execution config: %v", err)
+	}
+	var updated protocol.RoleProfile
+	if err := json.Unmarshal(updatedResp.Result, &updated); err != nil {
+		t.Fatalf("decode updated role: %v", err)
+	}
+	if updated.Rev != 2 || updated.DefaultModel != "model-beta" ||
+		updated.DefaultReasoningEffort != "low" || updated.DefaultPermission != "elevated_once" {
+		t.Fatalf("updated role default execution config = %+v", updated)
+	}
+
+	clearDefaults := updateAll
+	clearDefaults.MsgID = "role_defaults_update_clear"
+	clearDefaults.ExpectedRev = 2
+	clearDefaults.DefaultModel = ""
+	clearDefaults.DefaultReasoningEffort = ""
+	clearDefaults.DefaultPermission = ""
+	clearedResp, err := e.h.HandleDeviceCommand(ctx, dev.ID, clearDefaults)
+	if err != nil {
+		t.Fatalf("clear role default execution config: %v", err)
+	}
+	var cleared protocol.RoleProfile
+	if err := json.Unmarshal(clearedResp.Result, &cleared); err != nil {
+		t.Fatalf("decode cleared role: %v", err)
+	}
+	if cleared.Rev != 3 || cleared.DefaultModel != "" ||
+		cleared.DefaultReasoningEffort != "" || cleared.DefaultPermission != "" {
+		t.Fatalf("cleared role default execution config = %+v", cleared)
+	}
+
+	badCases := []struct {
+		name   string
+		mutate func(*protocol.DeviceCommand)
+	}{
+		{"model too long", func(c *protocol.DeviceCommand) { c.DefaultModel = strings.Repeat("x", 257) }},
+		{"model control char", func(c *protocol.DeviceCommand) { c.DefaultModel = "model\nname" }},
+		{"effort too long", func(c *protocol.DeviceCommand) { c.DefaultReasoningEffort = strings.Repeat("x", 65) }},
+		{"effort control char", func(c *protocol.DeviceCommand) { c.DefaultReasoningEffort = "high\tlevel" }},
+		{"permission invalid", func(c *protocol.DeviceCommand) { c.DefaultPermission = "admin" }},
+	}
+	for i, tc := range badCases {
+		cmd := clearDefaults
+		cmd.MsgID = fmt.Sprintf("role_defaults_bad_%d", i)
+		cmd.ExpectedRev = 3
+		tc.mutate(&cmd)
+		if _, err := e.h.HandleDeviceCommand(ctx, dev.ID, cmd); err == nil {
+			t.Fatalf("%s: invalid role default execution config was accepted", tc.name)
+		} else {
+			requireProtocolCode(t, err, protocol.CodeInvalidArgument)
+		}
+	}
+
+	seeds := []protocol.RoleProfile{{
+		Slot: "beta", DisplayName: "乙角色", ColorToken: "green", Enabled: true,
+		DefaultModel: "model-gamma", DefaultReasoningEffort: "medium",
+		DefaultPermission: "readonly",
+	}}
+	e2 := newTestEnv(t, nil, nil)
+	if err := e2.h.EnsureDefaultRoles(ctx, seeds); err != nil {
+		t.Fatalf("EnsureDefaultRoles with defaults: %v", err)
+	}
+	seedSnapshot, err := e2.h.Snapshot(ctx)
+	if err != nil {
+		t.Fatalf("Snapshot after seeding defaults: %v", err)
+	}
+	if len(seedSnapshot.Roles) != 1 ||
+		seedSnapshot.Roles[0].DefaultModel != "model-gamma" ||
+		seedSnapshot.Roles[0].DefaultReasoningEffort != "medium" ||
+		seedSnapshot.Roles[0].DefaultPermission != "readonly" {
+		t.Fatalf("seeded role default execution config = %+v", seedSnapshot.Roles)
+	}
+}
+
 func TestReportIdempotencyConflictAndStrictJSON(t *testing.T) {
 	env := newTestEnv(t, nil, nil)
 	body := map[string]any{"kind": "progress", "phase": "build", "text": "first step"}

@@ -53,15 +53,11 @@ struct MissionChatView: View {
     @State private var sessionFeedback: String?
     @State private var selectedTarget: ComposerTarget = .noteOnly
     @State private var composerSessionPreference: ComposerSessionPreference = .resumeBound
-    @State private var selectedPermission: WorkspacePermissionTier = .readonly
     @State private var composerSubmitting = false
     @State private var composerError: String?
     @State private var engineHint: String?
     @State private var didChooseTarget = false
-    @State private var appliedPermissionContext = ""
     @State private var pendingImages: [PendingChatImage] = []
-    @State private var modelSelections: [String: String] = [:]
-    @State private var effortSelections: [String: String] = [:]
     private let bottomAnchorID = "mission-chat-bottom-anchor"
     #if os(iOS)
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
@@ -779,6 +775,28 @@ struct MissionChatView: View {
         max(0, 4 - pendingImages.count)
     }
 
+    private var workspaceDefaultPermission: WorkspacePermissionTier {
+        WorkspacePermissionTier(
+            rawValue: workspaceBinding?.defaultPermission ?? "readonly"
+        ) ?? .readonly
+    }
+
+    private func resolvedExecution(for role: RoleProfile) -> ResolvedRoleExecution {
+        store.resolvedRoleExecution(
+            missionID: missionID,
+            slot: role.slot,
+            role: role,
+            workspaceDefaultPermission: workspaceDefaultPermission
+        )
+    }
+
+    /// Effective permission for the selected surface: mission-level override,
+    /// then the role's system default, then the workspace default.
+    private var selectedPermission: WorkspacePermissionTier {
+        guard let role = selectedRole else { return workspaceDefaultPermission }
+        return resolvedExecution(for: role).permission
+    }
+
     private func catalogEntry(for role: RoleProfile) -> EngineCatalogEntry? {
         store.engineCatalogEntry(for: role.providerKind)
     }
@@ -791,10 +809,7 @@ struct MissionChatView: View {
     }
 
     private func selectedModelID(for slot: String, role: RoleProfile) -> String? {
-        guard let raw = modelSelections[slot]?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !raw.isEmpty,
-              modelOptions(for: role).contains(where: { option in option.id == raw }) else { return nil }
-        return raw
+        resolvedExecution(for: role).modelOrNil
     }
 
     func effortOptions(for role: RoleProfile, modelID: String?) -> [String] {
@@ -815,28 +830,35 @@ struct MissionChatView: View {
     }
 
     private func selectedEffort(for slot: String, role: RoleProfile) -> String? {
-        let modelID = selectedModelID(for: slot, role: role)
-        guard let raw = effortSelections[slot]?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !raw.isEmpty,
-              effortOptions(for: role, modelID: modelID).contains(raw) else { return nil }
-        return raw
+        resolvedExecution(for: role).reasoningEffortOrNil
     }
 
     private func chooseModel(_ modelID: String?, for slot: String) {
-        if let modelID, !modelID.isEmpty {
-            modelSelections[slot] = modelID
-        } else {
-            modelSelections.removeValue(forKey: slot)
+        store.setMissionRoleModel(missionID: missionID, slot: slot, model: modelID)
+        guard let role = enabledRoles.first(where: { candidate in candidate.slot == slot })
+            ?? store.roles.first(where: { candidate in candidate.slot == slot }) else { return }
+        let savedEffort = store.missionRolePreference(
+            missionID: missionID, slot: slot
+        )?.normalized.reasoningEffort ?? ""
+        guard !savedEffort.isEmpty else { return }
+        let selectedModel = store.missionRolePreference(
+            missionID: missionID, slot: slot
+        )?.normalized.model
+        let effectiveModel = (selectedModel?.isEmpty ?? true)
+            ? role.defaultModelOrNil
+            : selectedModel
+        let supportedEfforts = effortOptions(for: role, modelID: effectiveModel)
+        if supportedEfforts.isEmpty || !supportedEfforts.contains(savedEffort) {
+            store.setMissionRoleReasoningEffort(
+                missionID: missionID, slot: slot, reasoningEffort: nil
+            )
         }
-        effortSelections.removeValue(forKey: slot)
     }
 
     private func chooseEffort(_ effort: String?, for slot: String) {
-        if let effort, !effort.isEmpty {
-            effortSelections[slot] = effort
-        } else {
-            effortSelections.removeValue(forKey: slot)
-        }
+        store.setMissionRoleReasoningEffort(
+            missionID: missionID, slot: slot, reasoningEffort: effort
+        )
     }
 
     private var canPasteImage: Bool {
@@ -894,7 +916,7 @@ struct MissionChatView: View {
             bindingKey = "none"
         }
         let roleKey = store.roles.map { role in
-            "\(role.slot)#\(role.enabled)#\(role.providerKind ?? "")#\(role.sortOrder)#\(role.displayName)"
+            "\(role.slot)#\(role.enabled)#\(role.providerKind ?? "")#\(role.defaultModel)#\(role.defaultReasoningEffort)#\(role.defaultPermission)#\(role.sortOrder)#\(role.displayName)"
         }.joined(separator: "|")
         let sessionKey = store.sessions(for: missionID).map { session in
             "\(session.slot)#\(session.active)#\(session.nativeRef ?? "")"
@@ -1061,9 +1083,27 @@ struct MissionChatView: View {
     private func modelMenu(for role: RoleProfile) -> some View {
         let options = modelOptions(for: role)
         let selectedID = selectedModelID(for: role.slot, role: role)
-        let selectedName = options.first(where: { option in option.id == selectedID })?.displayName ?? "默认模型"
+        let preferenceModel = store.missionRolePreference(
+            missionID: missionID, slot: role.slot
+        )?.normalized.model ?? ""
+        let hasOverride = !preferenceModel.isEmpty
+        let selectedName: String
+        if let selectedID {
+            selectedName = options.first(where: { option in option.id == selectedID })?.displayName
+                ?? selectedID
+        } else {
+            selectedName = "默认模型"
+        }
+        let defaultTitle: String
+        if let roleDefault = role.defaultModelOrNil {
+            let display = options.first(where: { option in option.id == roleDefault })?.displayName
+                ?? roleDefault
+            defaultTitle = "跟随角色默认（\(display)）"
+        } else {
+            defaultTitle = "跟随引擎默认"
+        }
         var choices: [PigeonMenuChoice] = [
-            PigeonMenuChoice(title: "默认模型", isSelected: selectedID == nil) {
+            PigeonMenuChoice(title: defaultTitle, isSelected: !hasOverride) {
                 chooseModel(nil, for: role.slot)
             }
         ]
@@ -1071,10 +1111,21 @@ struct MissionChatView: View {
             choices.append(
                 PigeonMenuChoice(
                     title: option.displayName,
-                    isSelected: selectedID == option.id,
+                    isSelected: hasOverride && preferenceModel == option.id,
                     showsSeparatorBefore: index == 0
                 ) {
                     chooseModel(option.id, for: role.slot)
+                }
+            )
+        }
+        if hasOverride, !options.contains(where: { option in option.id == preferenceModel }) {
+            choices.append(
+                PigeonMenuChoice(
+                    title: "\(preferenceModel)（当前值）",
+                    isSelected: true,
+                    showsSeparatorBefore: true
+                ) {
+                    chooseModel(preferenceModel, for: role.slot)
                 }
             )
         }
@@ -1103,11 +1154,21 @@ struct MissionChatView: View {
         let modelID = selectedModelID(for: role.slot, role: role)
         let options = effortOptions(for: role, modelID: modelID)
         let selected = selectedEffort(for: role.slot, role: role)
+        let preferenceEffort = store.missionRolePreference(
+            missionID: missionID, slot: role.slot
+        )?.normalized.reasoningEffort ?? ""
+        let hasOverride = !preferenceEffort.isEmpty
         let selectedLabel = selected.map { effort in
             HumanPresentation.reasoningEffortDisplayName(effort)
         } ?? "默认推理"
+        let defaultTitle: String
+        if let roleDefault = role.defaultReasoningEffortOrNil {
+            defaultTitle = "跟随角色默认（\(HumanPresentation.reasoningEffortDisplayName(roleDefault))）"
+        } else {
+            defaultTitle = "跟随引擎默认"
+        }
         var choices: [PigeonMenuChoice] = [
-            PigeonMenuChoice(title: "默认推理", isSelected: selected == nil) {
+            PigeonMenuChoice(title: defaultTitle, isSelected: !hasOverride) {
                 chooseEffort(nil, for: role.slot)
             }
         ]
@@ -1115,10 +1176,21 @@ struct MissionChatView: View {
             choices.append(
                 PigeonMenuChoice(
                     title: HumanPresentation.reasoningEffortDisplayName(option),
-                    isSelected: selected == option,
+                    isSelected: hasOverride && preferenceEffort == option,
                     showsSeparatorBefore: index == 0
                 ) {
                     chooseEffort(option, for: role.slot)
+                }
+            )
+        }
+        if hasOverride, !options.contains(preferenceEffort) {
+            choices.append(
+                PigeonMenuChoice(
+                    title: "\(HumanPresentation.reasoningEffortDisplayName(preferenceEffort))（当前值）",
+                    isSelected: true,
+                    showsSeparatorBefore: true
+                ) {
+                    chooseEffort(preferenceEffort, for: role.slot)
                 }
             )
         }
@@ -1424,14 +1496,48 @@ struct MissionChatView: View {
     private var permissionCapsule: some View {
         let title = shortPermissionLabel(selectedPermission)
         let elevated = selectedPermission == .elevatedOnce
-        let choices = WorkspacePermissionTier.allCases.map { tier in
-            PigeonMenuChoice(
-                title: tier.displayName,
-                isSelected: selectedPermission == tier
-            ) {
-                selectedPermission = tier
+        let slot: String? = {
+            if case .role(let slot) = selectedTarget { return slot }
+            return nil
+        }()
+        let preference = slot.flatMap { slot in
+            store.missionRolePreference(missionID: missionID, slot: slot)
+        }
+        let overridePermission = WorkspacePermissionTier(
+            rawValue: preference?.normalized.permission ?? ""
+        )
+        let role = selectedRole
+        let defaultTitle: String
+        if let roleDefault = role?.defaultPermissionTier {
+            defaultTitle = "跟随角色默认（\(roleDefault.displayName)）"
+        } else {
+            defaultTitle = "跟随工作区默认（\(workspaceDefaultPermission.displayName)）"
+        }
+        var choices: [PigeonMenuChoice] = [
+            PigeonMenuChoice(title: defaultTitle, isSelected: overridePermission == nil) {
+                if let slot {
+                    store.setMissionRolePermission(
+                        missionID: missionID, slot: slot, permission: nil
+                    )
+                }
                 composerError = nil
             }
+        ]
+        for (index, tier) in WorkspacePermissionTier.allCases.enumerated() {
+            choices.append(
+                PigeonMenuChoice(
+                    title: tier.displayName,
+                    isSelected: overridePermission == tier,
+                    showsSeparatorBefore: index == 0
+                ) {
+                    if let slot {
+                        store.setMissionRolePermission(
+                            missionID: missionID, slot: slot, permission: tier
+                        )
+                    }
+                    composerError = nil
+                }
+            )
         }
         return PigeonCapsuleMenu(
             choices: choices,
@@ -1600,7 +1706,9 @@ struct MissionChatView: View {
     /// asks for a fresh session; no dispatch happens until the user sends.
     private func applyPreparedNewSession(slot: String, permission: WorkspacePermissionTier) {
         composerSessionPreference = .newSession
-        selectedPermission = permission
+        store.setMissionRolePermission(
+            missionID: missionID, slot: slot, permission: permission
+        )
         if let role = enabledRoles.first(where: { candidate in candidate.slot == slot }),
            ComposerRouting.isExecutionEngineReady(role.providerKind) {
             selectedTarget = .role(slot: slot)
@@ -1653,18 +1761,9 @@ struct MissionChatView: View {
             composerSubmitting = false
             composerSessionPreference = .resumeBound
             didChooseTarget = false
-            appliedPermissionContext = ""
             sessionFeedback = nil
         }
         let binding = workspaceBinding
-        let permissionContext =
-            "\(missionID)|\(binding?.workspaceKey ?? "")|\(binding?.defaultPermission ?? "")"
-        if appliedPermissionContext != permissionContext {
-            selectedPermission = WorkspacePermissionTier(
-                rawValue: binding?.defaultPermission ?? "readonly"
-            ) ?? .readonly
-            appliedPermissionContext = permissionContext
-        }
         let fallback = ComposerRouting.defaultTarget(
             for: missionID,
             sessions: store.sessions(for: missionID),

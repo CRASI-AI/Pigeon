@@ -60,6 +60,9 @@ public struct RoleProfile: Codable, Equatable, Sendable, Identifiable {
     public let description: String?
     public let colorToken: String
     public let providerKind: String?
+    public let defaultModel: String
+    public let defaultReasoningEffort: String
+    public let defaultPermission: String
     public let sortOrder: Int
     public let enabled: Bool
     public let rev: Int64
@@ -74,6 +77,9 @@ public struct RoleProfile: Codable, Equatable, Sendable, Identifiable {
         description: String? = nil,
         colorToken: String = "blue",
         providerKind: String? = nil,
+        defaultModel: String = "",
+        defaultReasoningEffort: String = "",
+        defaultPermission: String = "",
         sortOrder: Int = 0,
         enabled: Bool = true,
         rev: Int64 = 1,
@@ -85,6 +91,9 @@ public struct RoleProfile: Codable, Equatable, Sendable, Identifiable {
         self.description = description
         self.colorToken = colorToken
         self.providerKind = providerKind
+        self.defaultModel = defaultModel
+        self.defaultReasoningEffort = defaultReasoningEffort
+        self.defaultPermission = defaultPermission
         self.sortOrder = sortOrder
         self.enabled = enabled
         self.rev = rev
@@ -98,10 +107,138 @@ public struct RoleProfile: Codable, Equatable, Sendable, Identifiable {
         case description
         case colorToken = "color_token"
         case providerKind = "provider_kind"
+        case defaultModel = "default_model"
+        case defaultReasoningEffort = "default_reasoning_effort"
+        case defaultPermission = "default_permission"
         case sortOrder = "sort_order"
         case enabled, rev
         case createdAt = "created_at"
         case updatedAt = "updated_at"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        slot = try c.decode(String.self, forKey: .slot)
+        displayName = try c.decode(String.self, forKey: .displayName)
+        description = try c.decodeIfPresent(String.self, forKey: .description)
+        colorToken = try c.decodeIfPresent(String.self, forKey: .colorToken) ?? "blue"
+        providerKind = try c.decodeIfPresent(String.self, forKey: .providerKind)
+        defaultModel = try c.decodeIfPresent(String.self, forKey: .defaultModel) ?? ""
+        defaultReasoningEffort = try c.decodeIfPresent(String.self, forKey: .defaultReasoningEffort) ?? ""
+        defaultPermission = try c.decodeIfPresent(String.self, forKey: .defaultPermission) ?? ""
+        sortOrder = try c.decodeIfPresent(Int.self, forKey: .sortOrder) ?? 0
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        rev = try c.decodeIfPresent(Int64.self, forKey: .rev) ?? 1
+        createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt) ?? ""
+        updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt) ?? ""
+    }
+}
+
+/// The composer choices last made for one role inside one mission. Empty
+/// values are not overrides and fall through to the role's system defaults.
+/// The value lives in local, non-secret profile storage keyed by
+/// `(missionID, slot)` so each mission remembers its own role setup.
+public struct MissionRoleExecutionPreference: Codable, Equatable, Sendable {
+    public var model: String
+    public var reasoningEffort: String
+    public var permission: String
+
+    public init(model: String = "", reasoningEffort: String = "", permission: String = "") {
+        self.model = model
+        self.reasoningEffort = reasoningEffort
+        self.permission = permission
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case model, reasoningEffort, permission
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        model = try c.decodeIfPresent(String.self, forKey: .model) ?? ""
+        reasoningEffort = try c.decodeIfPresent(String.self, forKey: .reasoningEffort) ?? ""
+        permission = try c.decodeIfPresent(String.self, forKey: .permission) ?? ""
+    }
+
+    public var isEmpty: Bool {
+        model.isEmpty && reasoningEffort.isEmpty && permission.isEmpty
+    }
+
+    public var normalized: MissionRoleExecutionPreference {
+        MissionRoleExecutionPreference(
+            model: model.trimmingCharacters(in: .whitespacesAndNewlines),
+            reasoningEffort: reasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines),
+            permission: permission.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        )
+    }
+
+    public static func storageKey(missionID: String, slot: String) -> String {
+        missionID + "|" + slot
+    }
+}
+
+/// Fully resolved execution choice for one mission role: a mission-level
+/// override wins, then the role's system default, then the workspace default
+/// permission for permission specifically.
+public struct ResolvedRoleExecution: Equatable, Sendable {
+    public let model: String
+    public let reasoningEffort: String
+    public let permission: WorkspacePermissionTier
+
+    public init(
+        model: String = "",
+        reasoningEffort: String = "",
+        permission: WorkspacePermissionTier = .readonly
+    ) {
+        self.model = model
+        self.reasoningEffort = reasoningEffort
+        self.permission = permission
+    }
+
+    public var modelOrNil: String? { model.isEmpty ? nil : model }
+    public var reasoningEffortOrNil: String? { reasoningEffort.isEmpty ? nil : reasoningEffort }
+}
+
+public extension RoleProfile {
+    var defaultModelOrNil: String? {
+        let value = defaultModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? nil : value
+    }
+
+    var defaultReasoningEffortOrNil: String? {
+        let value = defaultReasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? nil : value
+    }
+
+    var defaultPermissionTier: WorkspacePermissionTier? {
+        let value = defaultPermission.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return WorkspacePermissionTier(rawValue: value)
+    }
+
+    func resolvedExecution(
+        preference: MissionRoleExecutionPreference?,
+        workspaceDefaultPermission: WorkspacePermissionTier
+    ) -> ResolvedRoleExecution {
+        let override = preference?.normalized
+        let overrideModel = override?.model ?? ""
+        let overrideEffort = override?.reasoningEffort ?? ""
+        let overridePermission = WorkspacePermissionTier(
+            rawValue: override?.permission ?? ""
+        )
+        let model = overrideModel.isEmpty
+            ? (defaultModelOrNil ?? "")
+            : overrideModel
+        let effort = overrideEffort.isEmpty
+            ? (defaultReasoningEffortOrNil ?? "")
+            : overrideEffort
+        let permission = overridePermission
+            ?? defaultPermissionTier
+            ?? workspaceDefaultPermission
+        return ResolvedRoleExecution(
+            model: model,
+            reasoningEffort: effort,
+            permission: permission
+        )
     }
 }
 
@@ -1052,6 +1189,9 @@ public struct DeviceCommand: Codable, Equatable, Sendable {
     public var description: String?
     public var colorToken: String?
     public var providerKind: String?
+    public var defaultModel: String?
+    public var defaultReasoningEffort: String?
+    public var defaultPermission: String?
     public var sortOrder: Int?
     public var enabled: Bool?
     public var permissionTier: String?
@@ -1080,7 +1220,10 @@ public struct DeviceCommand: Codable, Equatable, Sendable {
         workspacePrimaryPath: String? = nil,
         workspaceExtraPaths: [String]? = nil,
         workspaceProviderHints: [String: String]? = nil,
-        workspaceDefaultPermission: String? = nil
+        workspaceDefaultPermission: String? = nil,
+        defaultModel: String? = nil,
+        defaultReasoningEffort: String? = nil,
+        defaultPermission: String? = nil
     ) {
         self.v = v
         self.msgID = msgID
@@ -1114,6 +1257,9 @@ public struct DeviceCommand: Codable, Equatable, Sendable {
         self.workspaceExtraPaths = workspaceExtraPaths
         self.workspaceProviderHints = workspaceProviderHints
         self.workspaceDefaultPermission = workspaceDefaultPermission
+        self.defaultModel = defaultModel
+        self.defaultReasoningEffort = defaultReasoningEffort
+        self.defaultPermission = defaultPermission
     }
 
     enum CodingKeys: String, CodingKey {
@@ -1146,6 +1292,9 @@ public struct DeviceCommand: Codable, Equatable, Sendable {
         case workspaceExtraPaths = "workspace_extra_paths"
         case workspaceProviderHints = "workspace_provider_hints"
         case workspaceDefaultPermission = "workspace_default_permission"
+        case defaultModel = "default_model"
+        case defaultReasoningEffort = "default_reasoning_effort"
+        case defaultPermission = "default_permission"
     }
 }
 

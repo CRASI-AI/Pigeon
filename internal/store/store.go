@@ -160,6 +160,11 @@ func (s *Store) migrate(ctx context.Context) error {
 			}
 		}
 	}
+	if version < 5 {
+		if err := applySchemaV5(ctx, tx); err != nil {
+			return fmt.Errorf("store: apply schema v5: %w", err)
+		}
+	}
 	if _, err := tx.ExecContext(ctx, "PRAGMA user_version = "+strconv.Itoa(currentSchemaVersion)); err != nil {
 		return fmt.Errorf("store: set schema version: %w", err)
 	}
@@ -167,6 +172,51 @@ func (s *Store) migrate(ctx context.Context) error {
 		return fmt.Errorf("store: commit migration: %w", err)
 	}
 	return nil
+}
+
+// applySchemaV5 adds only missing columns. Real v4 databases lack all three;
+// if a database was created by a newer schema and then had its user_version
+// reset by a migration fixture, the already-present columns are skipped so
+// the forward-only migration stays replay-safe.
+func applySchemaV5(ctx context.Context, tx *sql.Tx) error {
+	columns := []string{"default_model", "default_reasoning_effort", "default_permission"}
+	statements := splitStatements(schemaV5)
+	if len(statements) != len(columns) {
+		return fmt.Errorf("schema v5 has %d statements, want %d", len(statements), len(columns))
+	}
+	for i, stmt := range statements {
+		exists, err := sqliteTableHasColumn(ctx, tx, "role_profiles", columns[i])
+		if err != nil {
+			return err
+		}
+		if exists {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func sqliteTableHasColumn(ctx context.Context, tx *sql.Tx, table, column string) (bool, error) {
+	rows, err := tx.QueryContext(ctx, "PRAGMA table_info("+table+")")
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid, notNull, primaryKey int
+		var name, columnType string
+		var defaultValue sql.NullString
+		if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &primaryKey); err != nil {
+			return false, err
+		}
+		if name == column {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 func splitStatements(script string) []string {

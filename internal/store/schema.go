@@ -3,7 +3,7 @@ package store
 // currentSchemaVersion is stored in SQLite's PRAGMA user_version. Wave 1 ships
 // one additive baseline schema; future waves bump this constant and append
 // migrations rather than editing historical DDL in place.
-const currentSchemaVersion = 4
+const currentSchemaVersion = 5
 
 const schemaV1 = `
 CREATE TABLE IF NOT EXISTS control_state (
@@ -252,4 +252,15 @@ CREATE TABLE IF NOT EXISTS workspace_bindings (
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
+`
+
+// schemaV5 adds engine-neutral default execution settings to each durable
+// role profile. The historical schemaV1 through schemaV4 DDL stays untouched;
+// existing v4 databases keep every table and row while gaining the new
+// columns with empty defaults.
+const schemaV5 = `
+ALTER TABLE role_profiles ADD COLUMN default_model TEXT NOT NULL DEFAULT '';
+ALTER TABLE role_profiles ADD COLUMN default_reasoning_effort TEXT NOT NULL DEFAULT '';
+ALTER TABLE role_profiles ADD COLUMN default_permission TEXT NOT NULL DEFAULT ''
+  CHECK (default_permission IN ('', 'readonly', 'workspace', 'elevated_once'));
 `

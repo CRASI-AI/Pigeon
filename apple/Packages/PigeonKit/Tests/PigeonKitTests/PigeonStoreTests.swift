@@ -42,6 +42,9 @@ final class PigeonStoreTests: XCTestCase {
         description: String? = "检查质量",
         colorToken: String = "pink",
         providerKind: String? = "provider-a",
+        defaultModel: String = "",
+        defaultReasoningEffort: String = "",
+        defaultPermission: String = "",
         sortOrder: Int = 2,
         enabled: Bool = true,
         rev: Int64 = 1
@@ -49,6 +52,9 @@ final class PigeonStoreTests: XCTestCase {
         RoleProfile(
             slot: slot, displayName: displayName, description: description,
             colorToken: colorToken, providerKind: providerKind,
+            defaultModel: defaultModel,
+            defaultReasoningEffort: defaultReasoningEffort,
+            defaultPermission: defaultPermission,
             sortOrder: sortOrder, enabled: enabled, rev: rev,
             createdAt: "2026-12-25T08:00:00Z", updatedAt: "2026-12-25T08:00:00Z"
         )
@@ -416,7 +422,11 @@ final class PigeonStoreTests: XCTestCase {
     }
 
     func testUpsertRoleSendsRoleFieldsAppliesReceiptAndRefreshesQuotas() async {
-        let created = makeRole()
+        let created = makeRole(
+            defaultModel: "model-alpha",
+            defaultReasoningEffort: "high",
+            defaultPermission: "workspace"
+        )
         let http = FakeHTTPTransport()
         http.snapshotHandler = { Fixtures.snapshot() }
         http.messagesHandler = { _, _ in Fixtures.emptyMessageList() }
@@ -434,6 +444,9 @@ final class PigeonStoreTests: XCTestCase {
             XCTAssertEqual(command.description, "检查质量")
             XCTAssertEqual(command.colorToken, "pink")
             XCTAssertEqual(command.providerKind, "provider-a")
+            XCTAssertEqual(command.defaultModel, "model-alpha")
+            XCTAssertEqual(command.defaultReasoningEffort, "high")
+            XCTAssertEqual(command.defaultPermission, "workspace")
             XCTAssertEqual(command.sortOrder, 2)
             XCTAssertEqual(command.enabled, false)
             XCTAssertFalse(command.msgID.isEmpty)
@@ -462,7 +475,9 @@ final class PigeonStoreTests: XCTestCase {
         let saved = await store.upsertRole(
             slot: "alpha", displayName: "审计员", description: "检查质量",
             colorToken: "pink", providerKind: "provider-a", sortOrder: 2,
-            enabled: false, expectedRev: 0
+            enabled: false, expectedRev: 0,
+            defaultModel: "model-alpha", defaultReasoningEffort: "high",
+            defaultPermission: "workspace"
         )
         XCTAssertTrue(saved, store.lastCommandErrorMessage ?? "")
         XCTAssertEqual(http.commandCalls.count, 1)
@@ -1158,6 +1173,187 @@ final class PigeonStoreTests: XCTestCase {
         store.unpairLocal()
         XCTAssertFalse(store.hasLoadedMessages(for: "mis_beta"))
         continuation.finish()
+    }
+
+    func testRoleProfileDecodesLegacyPayloadsAndExecutionDefaults() throws {
+        let legacyJSON = """
+        {"slot":"alpha","display_name":"甲","color_token":"blue","sort_order":1,
+         "enabled":true,"rev":2,"created_at":"2026-12-25T08:00:00Z",
+         "updated_at":"2026-12-25T08:05:00Z"}
+        """
+        let legacy = try JSONDecoder().decode(RoleProfile.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(legacy.defaultModel, "")
+        XCTAssertEqual(legacy.defaultReasoningEffort, "")
+        XCTAssertEqual(legacy.defaultPermission, "")
+
+        let modernJSON = """
+        {"slot":"alpha","display_name":"甲","color_token":"pink",
+         "provider_kind":"engine-a","default_model":"model-alpha",
+         "default_reasoning_effort":"high","default_permission":"workspace",
+         "sort_order":2,"enabled":true,"rev":3,
+         "created_at":"2026-12-25T08:00:00Z","updated_at":"2026-12-25T08:05:00Z"}
+        """
+        let modern = try JSONDecoder().decode(RoleProfile.self, from: Data(modernJSON.utf8))
+        XCTAssertEqual(modern.defaultModel, "model-alpha")
+        XCTAssertEqual(modern.defaultReasoningEffort, "high")
+        XCTAssertEqual(modern.defaultPermission, "workspace")
+        let roundTrip = try JSONDecoder().decode(
+            RoleProfile.self, from: JSONEncoder().encode(modern)
+        )
+        XCTAssertEqual(roundTrip, modern)
+    }
+
+    func testDeviceCommandEncodesRoleDefaultFieldsWithSnakeCase() throws {
+        let command = DeviceCommand(
+            msgID: "cmd-role-defaults", action: CommandAction.upsertRole, expectedRev: 0,
+            slot: "alpha", displayName: "甲",
+            defaultModel: "model-alpha", defaultReasoningEffort: "high",
+            defaultPermission: "workspace"
+        )
+        let data = try JSONEncoder().encode(command)
+        let object = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: data) as? [String: Any]
+        )
+        XCTAssertEqual(object["default_model"] as? String, "model-alpha")
+        XCTAssertEqual(object["default_reasoning_effort"] as? String, "high")
+        XCTAssertEqual(object["default_permission"] as? String, "workspace")
+        XCTAssertNil(object["defaultModel"])
+    }
+
+    func testRoleExecutionResolutionPrefersMissionOverrideThenRoleDefault() {
+        let role = RoleProfile(
+            slot: "alpha", displayName: "甲",
+            defaultModel: "role-model",
+            defaultReasoningEffort: "high",
+            defaultPermission: "workspace"
+        )
+        let defaultsOnly = role.resolvedExecution(
+            preference: nil, workspaceDefaultPermission: .readonly
+        )
+        XCTAssertEqual(defaultsOnly.model, "role-model")
+        XCTAssertEqual(defaultsOnly.reasoningEffort, "high")
+        XCTAssertEqual(defaultsOnly.permission, .workspace)
+
+        let override = role.resolvedExecution(
+            preference: MissionRoleExecutionPreference(
+                model: "mission-model", reasoningEffort: "low",
+                permission: "elevated_once"
+            ),
+            workspaceDefaultPermission: .readonly
+        )
+        XCTAssertEqual(override.model, "mission-model")
+        XCTAssertEqual(override.reasoningEffort, "low")
+        XCTAssertEqual(override.permission, .elevatedOnce)
+
+        let bareRole = RoleProfile(slot: "beta", displayName: "乙")
+        let fallback = bareRole.resolvedExecution(
+            preference: MissionRoleExecutionPreference(model: "model-beta"),
+            workspaceDefaultPermission: .workspace
+        )
+        XCTAssertEqual(fallback.model, "model-beta")
+        XCTAssertEqual(fallback.reasoningEffort, "")
+        XCTAssertEqual(fallback.permission, .workspace)
+        XCTAssertNil(fallback.reasoningEffortOrNil)
+        XCTAssertEqual(fallback.permission.rawValue, "workspace")
+    }
+
+    func testMissionRolePreferencesAreIsolatedPerMissionAndReloadFromProfileStore() {
+        let profiles = InMemoryProfileStore()
+        let store = PigeonStore(tokenStore: InMemoryTokenStore(), profileStore: profiles)
+        let role = RoleProfile(
+            slot: "alpha", displayName: "甲",
+            defaultModel: "role-model",
+            defaultReasoningEffort: "high",
+            defaultPermission: "workspace"
+        )
+
+        store.setMissionRoleModel(missionID: "mis_a", slot: "alpha", model: " mission-model ")
+        store.setMissionRoleReasoningEffort(
+            missionID: "mis_a", slot: "alpha", reasoningEffort: " low "
+        )
+        store.setMissionRolePermission(
+            missionID: "mis_a", slot: "alpha", permission: .elevatedOnce
+        )
+        let resolved = store.resolvedRoleExecution(
+            missionID: "mis_a", slot: "alpha", role: role,
+            workspaceDefaultPermission: .readonly
+        )
+        XCTAssertEqual(resolved.model, "mission-model")
+        XCTAssertEqual(resolved.reasoningEffort, "low")
+        XCTAssertEqual(resolved.permission, .elevatedOnce)
+
+        XCTAssertNil(store.missionRolePreference(missionID: "mis_b", slot: "alpha"))
+        XCTAssertNil(store.missionRolePreference(missionID: "mis_a", slot: "beta"))
+        let reloaded = PigeonStore(tokenStore: InMemoryTokenStore(), profileStore: profiles)
+        XCTAssertEqual(
+            reloaded.missionRolePreference(missionID: "mis_a", slot: "alpha"),
+            MissionRoleExecutionPreference(
+                model: "mission-model", reasoningEffort: "low",
+                permission: "elevated_once"
+            )
+        )
+
+        // Model and effort are remembered independently for the mission role.
+        store.setMissionRoleModel(
+            missionID: "mis_a", slot: "alpha", model: "mission-model-2"
+        )
+        let afterModel = store.resolvedRoleExecution(
+            missionID: "mis_a", slot: "alpha", role: role,
+            workspaceDefaultPermission: .readonly
+        )
+        XCTAssertEqual(afterModel.model, "mission-model-2")
+        XCTAssertEqual(afterModel.reasoningEffort, "low")
+        XCTAssertEqual(afterModel.permission, .elevatedOnce)
+
+        store.setMissionRolePermission(
+            missionID: "mis_a", slot: "alpha", permission: nil
+        )
+        XCTAssertEqual(
+            store.resolvedRoleExecution(
+                missionID: "mis_a", slot: "alpha", role: role,
+                workspaceDefaultPermission: .readonly
+            ).permission,
+            .workspace
+        )
+        store.setMissionRoleModel(missionID: "mis_a", slot: "alpha", model: nil)
+        let clearedModel = store.resolvedRoleExecution(
+            missionID: "mis_a", slot: "alpha", role: role,
+            workspaceDefaultPermission: .readonly
+        )
+        XCTAssertEqual(clearedModel.model, "role-model")
+        XCTAssertEqual(clearedModel.reasoningEffort, "low")
+        store.setMissionRoleReasoningEffort(
+            missionID: "mis_a", slot: "alpha", reasoningEffort: nil
+        )
+        let cleared = store.resolvedRoleExecution(
+            missionID: "mis_a", slot: "alpha", role: role,
+            workspaceDefaultPermission: .readonly
+        )
+        XCTAssertEqual(cleared.model, "role-model")
+        XCTAssertEqual(cleared.reasoningEffort, "high")
+        XCTAssertNil(store.missionRolePreference(missionID: "mis_a", slot: "alpha"))
+    }
+
+    func testUserDefaultsProfileStorePersistsMissionRolePreferences() {
+        let suite = "pigeon.tests.mission-role.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let key = MissionRoleExecutionPreference.storageKey(
+            missionID: "mis_a", slot: "alpha"
+        )
+        let preferences = [
+            key: MissionRoleExecutionPreference(
+                model: "model-a", reasoningEffort: "high", permission: "workspace"
+            )
+        ]
+        let first = UserDefaultsProfileStore(defaults: defaults)
+        first.saveMissionRolePreferences(preferences)
+        let second = UserDefaultsProfileStore(defaults: defaults)
+        XCTAssertEqual(second.loadMissionRolePreferences(), preferences)
+        second.saveMissionRolePreferences([:])
+        XCTAssertTrue(
+            UserDefaultsProfileStore(defaults: defaults).loadMissionRolePreferences().isEmpty
+        )
     }
 }
 
