@@ -103,6 +103,8 @@ public final class PigeonStore: ObservableObject {
     private var syncTask: Task<Void, Never>?
     private var generation: UInt64 = 0
     private var messageLoadCounts: [String: Int] = [:]
+    private var pendingSnapshotRefresh = false
+    private var pendingMessageRefreshMissionIDs: Set<String> = []
 
     /// Installed by the app target's APNs bridge. The store itself only holds
     /// the permission enum, so the package stays free of platform app APIs.
@@ -477,6 +479,8 @@ public final class PigeonStore: ObservableObject {
         pendingNavigationMissionID = nil
         loadedMessageMissionIDs.removeAll()
         messageLoadCounts.removeAll()
+        pendingSnapshotRefresh = false
+        pendingMessageRefreshMissionIDs.removeAll()
         isBootstrapping = false
         uploadedAPNSToken = nil
         connectionState = .unpaired
@@ -636,6 +640,7 @@ public final class PigeonStore: ObservableObject {
                 } else {
                     if connectionState == .offline { connectionState = .connecting }
                     try await loadMissingMissionMessages()
+                    try await flushPendingRefreshes()
                     try await catchUpEventsOnce()
                 }
                 if Task.isCancelled || myGeneration != generation { return }
@@ -751,10 +756,27 @@ public final class PigeonStore: ObservableObject {
 
     private func handle(_ effects: PigeonReducerEffects) async throws {
         if effects.snapshotRefresh {
-            try await refreshSnapshotKeepingCursor()
+            pendingSnapshotRefresh = true
         }
-        for missionID in effects.refreshMissionIDs.sorted() {
-            try await refreshMessages(missionID: missionID)
+        pendingMessageRefreshMissionIDs.formUnion(effects.refreshMissionIDs)
+        try await flushPendingRefreshes()
+    }
+
+    private func flushPendingRefreshes() async throws {
+        if state.control != nil {
+            let aliveMissionIDs = Set(state.missions.map(\.id))
+            pendingMessageRefreshMissionIDs = pendingMessageRefreshMissionIDs.filter { missionID in
+                aliveMissionIDs.contains(missionID)
+            }
+        }
+        if pendingSnapshotRefresh {
+            try await refreshSnapshotKeepingCursor()
+            pendingSnapshotRefresh = false
+        }
+        for missionID in prioritizedMissionIDs(Array(pendingMessageRefreshMissionIDs)) {
+            try Task.checkCancellation()
+            try await loadMessages(missionID: missionID)
+            pendingMessageRefreshMissionIDs.remove(missionID)
         }
     }
 
@@ -840,10 +862,36 @@ public final class PigeonStore: ObservableObject {
         }
     }
 
+    /// Force-refresh the newest history page for this mission even when its
+    /// initial history was already loaded. Used by pull-to-refresh and when
+    /// the app returns to the foreground. A failed read keeps the currently
+    /// visible history intact and stays pending so the next reconnect retries.
+    public func refreshMissionMessages(missionID: String) async {
+        let trimmed = missionID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        guard connectionState != .unpaired, connectionState != .revoked,
+              serverURL != nil, (http.bearerToken ?? "").isEmpty == false else { return }
+        pendingMessageRefreshMissionIDs.insert(trimmed)
+        do {
+            try await loadMessages(missionID: trimmed)
+            pendingMessageRefreshMissionIDs.remove(trimmed)
+        } catch is CancellationError {
+            return
+        } catch let error as PigeonClientError where error.isUnauthorized {
+            handleUnauthorized()
+        } catch is StreamResetSignal {
+            return
+        } catch {
+            lastErrorMessage = Self.message(for: error)
+        }
+    }
+
     private func handleStreamReset() {
         ws.cancel()
         state = PigeonState()
         loadedMessageMissionIDs.removeAll()
+        pendingSnapshotRefresh = false
+        pendingMessageRefreshMissionIDs.removeAll()
     }
 
     /// Returns true when a stream_id change requires a fresh snapshot.
@@ -908,6 +956,8 @@ public final class PigeonStore: ObservableObject {
         pendingNavigationMissionID = nil
         loadedMessageMissionIDs.removeAll()
         messageLoadCounts.removeAll()
+        pendingSnapshotRefresh = false
+        pendingMessageRefreshMissionIDs.removeAll()
         isBootstrapping = false
         uploadedAPNSToken = nil
         connectionState = .revoked
@@ -1103,6 +1153,7 @@ public final class PigeonStore: ObservableObject {
                 profileStore.saveMissionRolePreferences(updated)
             }
             loadedMessageMissionIDs.remove(deletedID)
+            pendingMessageRefreshMissionIDs.remove(deletedID)
             if pendingNavigationMissionID == deletedID {
                 pendingNavigationMissionID = nil
             }

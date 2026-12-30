@@ -1175,6 +1175,141 @@ final class PigeonStoreTests: XCTestCase {
         continuation.finish()
     }
 
+    func testForegroundResumeRetriesPendingMessageRefreshAfterCursorAdvance() async {
+        let http = FakeHTTPTransport()
+        http.snapshotHandler = { Fixtures.snapshot() }
+        let reportDoneEvent = Fixtures.decode(EventView.self, """
+        {"seq":43,"mission_id":"mis_alpha","kind":"message.appended",
+         "entity_ref":"msg_done","entity_rev":1,
+         "projection":{"message_id":"msg_done","kind":"report.done"},
+         "at":"2026-12-25T08:00:10Z"}
+        """)
+        let finalHistory = Fixtures.decode(MessageList.self, """
+        {"v":"0.1","stream_id":"stream-alpha","mission_id":"mis_alpha","limit":100,
+         "high_water":43,"has_more":false,
+         "messages":[
+           {"id":"msg_done","mission_id":"mis_alpha","author_id":"actor-executor",
+            "kind":"report.done",
+            "body":{"kind":"done","outcome":"green","artifact_ids":[]},
+            "created_at":"2026-12-25T08:00:10Z"}
+         ]}
+        """)
+        var history = Fixtures.emptyMessageList()
+        var failNextMessageFetch = false
+        var refreshFailed = false
+        http.messagesHandler = { _, _ in
+            if failNextMessageFetch {
+                failNextMessageFetch = false
+                refreshFailed = true
+                throw CancellationError()
+            }
+            return history
+        }
+        var eventsAfter: [Int64] = []
+        var deliveredReport = false
+        http.eventsHandler = { after, _ in
+            eventsAfter.append(after)
+            if !deliveredReport {
+                deliveredReport = true
+                return EventsBatch(
+                    v: "0.1", streamID: "stream-alpha", after: after,
+                    highWater: 43, hasMore: false, events: [reportDoneEvent]
+                )
+            }
+            return Fixtures.emptyEvents(after: after, highWater: 43)
+        }
+        http.quotasHandler = { Fixtures.emptyQuotaList() }
+        let ws = FakeWSStreaming()
+        ws.queued = [FakeWSStreaming.stream(frames: [helloFrame()])]
+        let store = PigeonStore(
+            http: http, ws: ws,
+            tokenStore: InMemoryTokenStore(initial: "token-pending-refresh"),
+            profileStore: InMemoryProfileStore(baseURL: baseURL, device: device())
+        )
+
+        await store.restore()
+        let initialLoaded = await waitFor {
+            store.state.control != nil && store.hasLoadedMessages(for: "mis_alpha") &&
+                http.messageCalls == 1
+        }
+        XCTAssertTrue(initialLoaded)
+        // History is already marked loaded, so only the pending refresh set
+        // can bring back the report.done card after the GET is cancelled.
+        failNextMessageFetch = true
+        history = finalHistory
+        let cursorAdvanced = await waitFor {
+            refreshFailed && store.state.cursor == 43 && http.messageCalls == 2
+        }
+        XCTAssertTrue(
+            cursorAdvanced,
+            "cursor=\(store.state.cursor) calls=\(http.messageCalls) " +
+                "events=\(eventsAfter) state=\(store.connectionState) " +
+                "error=\(store.lastErrorMessage ?? "nil")"
+        )
+        XCTAssertFalse(store.messages(for: "mis_alpha").contains { $0.id == "msg_done" })
+        XCTAssertTrue(store.hasLoadedMessages(for: "mis_alpha"))
+
+        let (resumeStream, resumeContinuation) = AsyncThrowingStream<PigeonWSFrame, Error>.makeStream()
+        resumeContinuation.yield(helloFrame())
+        ws.queued = [resumeStream]
+        await store.resumeFromForeground()
+        let recovered = await waitFor {
+            store.messages(for: "mis_alpha").contains { $0.id == "msg_done" }
+        }
+        XCTAssertTrue(recovered)
+        XCTAssertEqual(http.messageCalls, 3)
+        XCTAssertTrue(eventsAfter.contains(43))
+        XCTAssertEqual(store.state.cursor, 43)
+
+        resumeContinuation.finish()
+        store.unpairLocal()
+    }
+
+    func testRefreshMissionMessagesForcesFetchWhenHistoryAlreadyLoaded() async {
+        let http = FakeHTTPTransport()
+        http.snapshotHandler = { Fixtures.snapshot() }
+        let latestHistory = Fixtures.decode(MessageList.self, """
+        {"v":"0.1","stream_id":"stream-alpha","mission_id":"mis_alpha","limit":100,
+         "high_water":43,"has_more":false,
+         "messages":[
+           {"id":"msg_latest","mission_id":"mis_alpha","author_id":"actor-executor",
+            "kind":"report.done",
+            "body":{"kind":"done","outcome":"green","artifact_ids":[]},
+            "created_at":"2026-12-25T08:00:12Z"}
+         ]}
+        """)
+        var history = Fixtures.emptyMessageList()
+        http.messagesHandler = { _, _ in history }
+        http.eventsHandler = { after, _ in Fixtures.emptyEvents(after: after) }
+        http.quotasHandler = { Fixtures.emptyQuotaList() }
+        let ws = FakeWSStreaming()
+        let (stream, continuation) = AsyncThrowingStream<PigeonWSFrame, Error>.makeStream()
+        continuation.yield(helloFrame())
+        ws.queued = [stream]
+        let store = PigeonStore(
+            http: http, ws: ws,
+            tokenStore: InMemoryTokenStore(initial: "token-force-refresh"),
+            profileStore: InMemoryProfileStore(baseURL: baseURL, device: device())
+        )
+
+        await store.restore()
+        let loaded = await waitFor {
+            store.connectionState == .online && store.hasLoadedMessages(for: "mis_alpha")
+        }
+        XCTAssertTrue(loaded)
+        XCTAssertTrue(store.messages(for: "mis_alpha").isEmpty)
+        let callsBefore = http.messageCalls
+
+        history = latestHistory
+        await store.refreshMissionMessages(missionID: "mis_alpha")
+        XCTAssertEqual(http.messageCalls, callsBefore + 1)
+        XCTAssertTrue(store.hasLoadedMessages(for: "mis_alpha"))
+        XCTAssertEqual(store.messages(for: "mis_alpha").map(\.id), ["msg_latest"])
+
+        continuation.finish()
+        store.unpairLocal()
+    }
+
     func testRoleProfileDecodesLegacyPayloadsAndExecutionDefaults() throws {
         let legacyJSON = """
         {"slot":"alpha","display_name":"甲","color_token":"blue","sort_order":1,

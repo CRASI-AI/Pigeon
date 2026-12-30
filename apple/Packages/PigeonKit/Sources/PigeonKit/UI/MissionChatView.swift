@@ -38,6 +38,7 @@ struct MissionChatView: View {
     let missionID: String
     let isEmbeddedInSidebar: Bool
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @State private var draft = ""
     @FocusState private var composerFocused: Bool
     @State private var confirmingKill = false
@@ -299,6 +300,13 @@ struct MissionChatView: View {
         }
         .task(id: missionID) {
             await store.ensureMessagesLoaded(missionID: missionID)
+        }
+        .onChange(of: scenePhase) { _, phase in
+            guard phase == .active,
+                  store.connectionState == .online || store.connectionState == .connecting else {
+                return
+            }
+            Task { await store.refreshMissionMessages(missionID: missionID) }
         }
         .onChange(of: missionExists) { _, exists in
             if store.state.control != nil && !exists { dismissIfDeleted() }
@@ -703,6 +711,9 @@ struct MissionChatView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .refreshable {
+                    await store.refreshMissionMessages(missionID: missionID)
                 }
                 #if os(iOS)
                 .scrollDismissesKeyboard(.interactively)
