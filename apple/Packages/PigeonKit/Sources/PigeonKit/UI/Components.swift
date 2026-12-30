@@ -448,7 +448,7 @@ struct RoleAvatar: View {
 }
 
 /// Global pause banner. The server still requires an explicit confirmation
-/// before all groups can run again.
+/// before all issues can run again.
 struct StoppedBanner: View {
     @ObservedObject var store: PigeonStore
     @State private var confirmingRearm = false
@@ -461,7 +461,7 @@ struct StoppedBanner: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("全局已急停")
                         .font(.headline)
-                    Text("所有群已暂停；急停前未拍板的审批已自动作废。")
+                    Text("所有议题已暂停；急停前未拍板的审批已自动作废。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -482,7 +482,7 @@ struct StoppedBanner: View {
                     Task { await store.rearm() }
                 }
             } message: {
-                Text("恢复后，所有群可以继续运行；之前作废的审批不会重新打开。")
+                Text("恢复后，所有议题可以继续运行；之前作废的审批不会重新打开。")
             }
         }
     }

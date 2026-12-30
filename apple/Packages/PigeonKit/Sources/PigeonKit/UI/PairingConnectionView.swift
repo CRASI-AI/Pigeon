@@ -8,6 +8,7 @@ import AppKit
 /// destination the app returns to after any 401 revocation cleared the token.
 struct PairingConnectionView: View {
     @ObservedObject var store: PigeonStore
+    let showWorkspaceAndRoleNavigation: Bool
     @State private var serverURLText = ""
     @State private var code = ""
     @State private var deviceName = PairingConnectionView.defaultDeviceName
@@ -34,6 +35,11 @@ struct PairingConnectionView: View {
     @State private var countdownTask: Task<Void, Never>?
     #endif
 
+    init(store: PigeonStore, showWorkspaceAndRoleNavigation: Bool = false) {
+        self.store = store
+        self.showWorkspaceAndRoleNavigation = showWorkspaceAndRoleNavigation
+    }
+
     private static var defaultDeviceName: String {
         #if os(macOS)
         return "Mac 客户端"
@@ -50,18 +56,26 @@ struct PairingConnectionView: View {
         #endif
     }
 
+    private var isPaired: Bool {
+        store.pairedDevice != nil
+    }
+
+    private var pageTitle: String {
+        isPaired ? "设置" : "连接与配对"
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("Pigeon 配对与连接")
+                    Text(pageTitle)
                         .font(.title2.weight(.semibold))
-                    Text("让这台设备安全地连接到你的 Pigeon 服务。")
+                    Text(isPaired
+                         ? "管理工作台配置、外观、推送与连接。"
+                         : "让这台设备安全地连接到你的 Pigeon 服务。")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
-
-                appearanceSection
 
                 if store.connectionState == .revoked {
                     Label("这台设备的连接已失效，请重新配对。", systemImage: "exclamationmark.triangle.fill")
@@ -75,25 +89,16 @@ struct PairingConnectionView: View {
                 }
 
                 if let device = store.pairedDevice {
-                    pairedSection(device)
-                    notificationSection
+                    pairedContent(device)
                 } else {
                     pairingForm
+                    appearanceSection
                 }
-
-                #if os(macOS)
-                if localAdminClient.isAvailable {
-                    localPairingCard
-                    localDevicesCard
-                }
-                #endif
-
-                diagnostics
             }
             .padding(20)
             .frame(maxWidth: 620, alignment: .leading)
         }
-        .navigationTitle("配对与连接")
+        .navigationTitle(pageTitle)
         .onAppear(perform: prefill)
         #if os(macOS)
         .task {
@@ -105,6 +110,78 @@ struct PairingConnectionView: View {
             clearGeneratedPairing(expired: false)
         }
         #endif
+    }
+
+    @ViewBuilder
+    private func pairedContent(_ device: DeviceView) -> some View {
+        if showWorkspaceAndRoleNavigation {
+            workspaceAndRoleSection
+        }
+        appearanceSection
+        pairedSection(device)
+        notificationSection
+        #if os(macOS)
+        if localAdminClient.isAvailable {
+            deviceManagementSection
+        }
+        #endif
+        diagnostics
+    }
+
+    private var workspaceAndRoleSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label("工作台配置", systemImage: "slider.horizontal.3")
+                .font(.headline)
+            NavigationLink {
+                WorkspaceBindingView(store: store)
+            } label: {
+                settingsNavigationRow(
+                    title: "工作区管理",
+                    subtitle: "绑定项目工作区标签与主目录",
+                    systemImage: "folder.badge.gearshape"
+                )
+            }
+            .buttonStyle(.plain)
+            Divider()
+            NavigationLink {
+                RoleManagementView(store: store)
+            } label: {
+                settingsNavigationRow(
+                    title: "角色管理",
+                    subtitle: "调整角色名称、引擎与启用状态",
+                    systemImage: "person.2.badge.gearshape"
+                )
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.secondary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func settingsNavigationRow(
+        title: String, subtitle: String, systemImage: String
+    ) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: systemImage)
+                .font(.body.weight(.medium))
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 26)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(.primary)
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 8)
+            Image(systemName: "chevron.right")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.tertiary)
+        }
+        .padding(.vertical, 4)
+        .contentShape(Rectangle())
     }
 
     private var appearanceSection: some View {
@@ -186,12 +263,14 @@ struct PairingConnectionView: View {
 
     private func pairedSection(_ device: DeviceView) -> some View {
         VStack(alignment: .leading, spacing: 10) {
+            Label("本机连接", systemImage: "link")
+                .font(.headline)
             HStack(alignment: .top, spacing: 10) {
                 Image(systemName: "checkmark.seal.fill")
                     .foregroundStyle(store.connectionState == .online ? .green : .secondary)
                 VStack(alignment: .leading, spacing: 3) {
                     Text("已配对设备：\(device.name)")
-                        .font(.headline)
+                        .font(.subheadline.weight(.semibold))
                     HStack(spacing: 6) {
                         ConnectionLight(state: store.connectionState)
                         Text(store.connectionState == .online ? "已连接" : store.connectionLabel)
@@ -335,6 +414,15 @@ struct PairingConnectionView: View {
     }
 
     #if os(macOS)
+    private var deviceManagementSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label("设备配对管理（本机）", systemImage: "laptopcomputer.and.iphone")
+                .font(.headline)
+            localPairingCard
+            localDevicesCard
+        }
+    }
+
     private var localPairingCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             Label("添加其他设备（本机签发配对码）", systemImage: "plus.app")

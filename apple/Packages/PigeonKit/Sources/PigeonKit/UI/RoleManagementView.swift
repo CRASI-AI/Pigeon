@@ -135,7 +135,7 @@ struct RoleManagementView: View {
             }
             Button("取消", role: .cancel) { roleToDelete = nil }
         } message: { _ in
-            Text("历史消息与群聊仍会保留；该角色会从角色列表和额度页移除。")
+            Text("历史消息与议题仍会保留；该角色会从角色列表和额度页移除。")
         }
     }
 
@@ -144,7 +144,7 @@ struct RoleManagementView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("自定义每个角色的展示与额度来源")
                     .font(.title3.weight(.semibold))
-                Text("角色名、色标和绑定引擎会同步到群聊与额度页，保存后立即生效。")
+                Text("角色名、色标和绑定引擎会同步到议题与额度页，保存后立即生效。")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }

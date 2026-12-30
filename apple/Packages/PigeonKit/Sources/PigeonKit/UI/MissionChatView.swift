@@ -36,6 +36,7 @@ private struct ImageAttachmentPreviewTarget: Identifiable, Equatable {
 struct MissionChatView: View {
     @ObservedObject var store: PigeonStore
     let missionID: String
+    let isEmbeddedInSidebar: Bool
     @Environment(\.dismiss) private var dismiss
     @State private var draft = ""
     @FocusState private var composerFocused: Bool
@@ -67,6 +68,12 @@ struct MissionChatView: View {
     #elseif os(macOS)
     @State private var showingImageFileImporter = false
     #endif
+
+    init(store: PigeonStore, missionID: String, isEmbeddedInSidebar: Bool = false) {
+        self.store = store
+        self.missionID = missionID
+        self.isEmbeddedInSidebar = isEmbeddedInSidebar
+    }
 
     private var mission: MissionSnapshot? {
         store.missions.first(where: { candidate in candidate.id == missionID })
@@ -160,26 +167,26 @@ struct MissionChatView: View {
                         Task { await store.stop(reason: "client kill switch") }
                     }
                 } message: {
-                    Text("所有群会立即暂停，尚未拍板的审批将自动作废，恢复后也不会重新打开。离线时不能急停。")
+                    Text("所有议题会立即暂停，尚未拍板的审批将自动作废，恢复后也不会重新打开。离线时不能急停。")
                 }
-                .alert("确认归档群聊？", isPresented: $confirmingArchive) {
+                .alert("确认归档议题？", isPresented: $confirmingArchive) {
                     Button("取消", role: .cancel) {}
-                    Button("归档群聊") {
+                    Button("归档议题") {
                         Task { await store.archiveMission(missionID: missionID) }
                     }
                 } message: {
-                    Text("归档后，该群的活动会话与未决审批将停止；历史记录仍可只读查看，之后也可以再删除。")
+                    Text("归档后，该议题的活动会话与未决审批将停止；历史记录仍可只读查看，之后也可以再删除。")
                 }
-                .alert("确认解散并删除群聊？", isPresented: $confirmingDelete) {
+                .alert("确认删除议题？", isPresented: $confirmingDelete) {
                     Button("取消", role: .cancel) {}
-                    Button("解散并删除", role: .destructive) {
+                    Button("删除议题", role: .destructive) {
                         Task { await store.deleteMission(missionID: missionID) }
                     }
                 } message: {
-                    Text("将永久删除 Pigeon 中的群聊记录及独占产物副本，无法恢复。不会触碰代码仓库或原始 AI 会话文件。")
+                    Text("将永久删除 Pigeon 中的议题记录及独占产物副本，无法恢复。不会触碰代码仓库或原始 AI 会话文件。")
                 }
-                .alert("重命名群聊", isPresented: $showingRenameMission) {
-                    TextField("群聊名称", text: $renameMissionTitle)
+                .alert("重命名议题", isPresented: $showingRenameMission) {
+                    TextField("议题名称", text: $renameMissionTitle)
                     Button("取消", role: .cancel) {}
                     Button("保存") {
                         let title = renameMissionTitle.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -192,7 +199,7 @@ struct MissionChatView: View {
                     }
                     .disabled(renameMissionTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 } message: {
-                    Text("新名称会立即显示在群顶栏和群聊列表中。")
+                    Text("新名称会立即显示在议题顶栏和议题列表中。")
                 }
                 .sheet(isPresented: $showingBindSession) {
                     BindSessionSheet(
@@ -279,11 +286,11 @@ struct MissionChatView: View {
                 }
             } else {
                 if store.state.control == nil {
-                    ProgressView("正在加载群聊…")
+                    ProgressView("正在加载议题…")
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     ContentUnavailableView(
-                        "群不存在",
+                        "议题不存在",
                         systemImage: "bubble.left.and.exclamationmark.bubble.left"
                     )
                 }
@@ -320,6 +327,7 @@ struct MissionChatView: View {
     }
 
     private func dismissIfDeleted() {
+        guard !isEmbeddedInSidebar else { return }
         #if os(iOS)
         dismiss()
         #endif
@@ -414,7 +422,7 @@ struct MissionChatView: View {
                 renameMissionTitle = mission.title
                 showingRenameMission = true
             } label: {
-                Label("重命名群聊…", systemImage: "pencil")
+                Label("重命名议题…", systemImage: "pencil")
             }
             .disabled(mission.state == "archived" || !store.canWrite || store.isMutatingMission)
 
@@ -424,7 +432,7 @@ struct MissionChatView: View {
                 dismissKeyboard()
                 confirmingArchive = true
             } label: {
-                Label("归档群聊", systemImage: "archivebox")
+                Label("归档议题", systemImage: "archivebox")
             }
             .disabled(mission.state == "archived" || !store.canWrite || store.isMutatingMission)
 
@@ -432,14 +440,14 @@ struct MissionChatView: View {
                 dismissKeyboard()
                 confirmingDelete = true
             } label: {
-                Label("解散并删除群聊", systemImage: "trash")
+                Label("删除议题", systemImage: "trash")
             }
             .disabled(!store.canWrite || store.isMutatingMission)
         } label: {
             Image(systemName: "ellipsis.circle")
         }
-        .accessibilityLabel("群聊管理")
-        .help("群聊管理")
+        .accessibilityLabel("议题管理")
+        .help("议题管理")
     }
 
     // MARK: Thin persistent status bar
@@ -843,9 +851,9 @@ struct MissionChatView: View {
         if isArchived { return "已归档，仅可查看历史记录" }
         switch selectedTarget {
         case .noteOnly:
-            return "发群内备忘（不唤醒 AI）… 输入 @大脑 可直接派发"
+            return "发议题备忘（不唤醒 AI）… 输入 @大脑 可直接派发"
         case .role:
-            guard let role = selectedRole else { return "发消息到本群…" }
+            guard let role = selectedRole else { return "发消息到当前议题…" }
             let roleName = HumanPresentation.roleDisplayName(slot: role.slot, roles: store.roles)
             if selectedPermission == .elevatedOnce {
                 return "发给 @\(roleName)（单次提权，发送后先出红色审批卡）…"
@@ -1328,7 +1336,7 @@ struct MissionChatView: View {
                 ? "发送给 \(title)"
                 : ComposerRouting.engineNotReadyCapsuleHint
         } else {
-            helpText = "只发群内备忘，不唤醒 AI"
+            helpText = "只发议题备忘，不唤醒 AI"
         }
         return Button {
             selectTarget(target, role: role)
@@ -1486,7 +1494,7 @@ struct MissionChatView: View {
     private var unboundWorkspaceHint: some View {
         HStack(spacing: 6) {
             Image(systemName: "folder.badge.questionmark")
-            Text("当前群尚未绑定工作区，先绑定才能派发")
+            Text("当前议题尚未绑定工作区，先绑定才能派发")
                 .font(.caption)
                 .foregroundStyle(.orange)
                 .lineLimit(1)
@@ -1681,7 +1689,7 @@ struct MissionChatView: View {
                 return
             }
             guard workspaceBinding != nil else {
-                composerError = "当前群的工作区尚未绑定目录，请先点「去绑定」完成项目工作区绑定"
+                composerError = "当前议题的工作区尚未绑定目录，请先点「去绑定」完成项目工作区绑定"
                 return
             }
             guard store.canWrite, !composerSubmitting, !store.isDispatchingTask else { return }

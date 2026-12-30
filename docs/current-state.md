@@ -1,6 +1,6 @@
 # Pigeon 当前系统权威现状（schema v4）
 
-> 口径日期：**2026-12-30** · 分支 `develop` · Wave 5f 收口。
+> 口径日期：**2026-12-30** · 分支 `develop` · Wave 5g 收口。
 > 本文逐项对照当前源码，是当前系统现状的**单一权威入口**。
 > 历史设计定稿 [architecture-baseline-v1.md](architecture-baseline-v1.md) 仍有价值，但其中
 > 命令集、路由数、schema 版本与部分 Wave 4 衔接项已被后续波次取代，**冲突时以本文为准**。
@@ -12,8 +12,8 @@
 - **协议**：`v = "0.1"`；**SQLite schema `user_version = 4`**；HTTP/WS 默认完全不监听。
 - **默认数据**：`~/.pigeon/` 下 `pigeond.db`（WAL）、`pigeond.sock`（0600）、`staging/` 与
   `objects/`（私有，0700）。
-- **双端**：`PigeonKit`（macOS 14+ / iOS 17+，零第三方 Swift 依赖）与 `PigeonApp`
-  多平台工程，共享一套模型、归并器、传输、Storage 和 UI。
+- **三端**：`PigeonKit`（macOS 14+ / iOS 17+，零第三方 Swift 依赖）与 `PigeonApp`
+  多平台工程，共享一套模型、归并器、传输、Storage 和 UI，覆盖 Mac、iPad 与 iPhone。
 - **上行工具**：恰好 4 个：`report`、`ask_human`、`gate_wait`、`handoff`。
 - **设备接口**：**20 条** `/v0/*` 路由；除 `POST /v0/pair/complete` 外全部要求设备 Bearer。
 - **命令**：`POST /v0/commands` 恰好 **14 个动作**：`create_mission`、`rename_mission`、`post`、
@@ -25,6 +25,11 @@
   本机签发/设备卡片；方案 B：`scripts/pigeon-pair.sh`），只走本机 `pigeond admin` 私有
   UDS，远程 HTTP `/v0/*` 路由数不变（仍为 20 条）；全端支持「跟随系统 / 浅色 / 暗黑」
   外观切换并持久化在本机。
+- **Wave 5g 新增**：三端导航重构——iPhone 精简为「议题 / 额度 / 设置」三个底部 Tab；
+iPad 常规宽度与 Mac 共用 `SidebarShellView` 双栏侧边栏（按 `workspace_key` 分组活跃议题
+与已归档折叠组，全局区固定为全局额度 / 工作区 / 角色管理 / 设置）；原「配对与连接」页
+升级为「设置」页并集中外观、连接、推送与设备管理；全端用户可见文案统一使用「议题」，
+底层协议字段与 Swift 类型名保持不变。
 
 ```text
 四家 Harness（MCP 上行 / CLI 下行 / 本地只读存储）
@@ -33,7 +38,7 @@
         ├─ 统一执行器 adapter.Manager ───────────────┤
         └─ discovery / telemetry / observer ─────────┤
                                                      ▼
-SwiftUI Mac/iPhone ◄── HTTPS/WSS（Tailscale Serve，仅 tailnet）──► pigeond serve
+SwiftUI Mac/iPad/iPhone ◄── HTTPS/WSS（Tailscale Serve，仅 tailnet）──► pigeond serve
                                                                  ├─ SQLite WAL（schema v4）
 pigeond admin / 本机 CLI ── UDS ─────────────────────────────────┤─ core / quota / APNs
                                                                  └─ adapter / observer 进程内桥接
@@ -60,7 +65,7 @@ pigeond admin / 本机 CLI ── UDS ──────────────
 
 | # | 包 | 职责与边界 |
 |---:|---|---|
-| 1 | `internal/core` | 领域内核：群/角色/会话/门禁/账本/租约/事件/工作区绑定/只读文件预览；INV-1 中立，只依赖 protocol 与 store |
+| 1 | `internal/core` | 领域内核：议题/角色/会话/门禁/账本/租约/事件/工作区绑定/只读文件预览；INV-1 中立，只依赖 protocol 与 store |
 | 2 | `internal/store` | SQLite schema v4、向前迁移、短事务 DAO 与幂等事件/操作存储 |
 | 3 | `internal/protocol` | 冻结 v0.1 JSON 信封、同步/历史/工作区模型、错误码、健康分档与图片/额度协议类型 |
 | 4 | `internal/api` | 唯一 TCP/WebSocket 监听面：20 条 `/v0/*` 路由、设备 Bearer 鉴权、配对与只读查询 |
@@ -86,11 +91,11 @@ pigeond admin / 本机 CLI ── UDS ──────────────
 | # | 表 | 关键列 / 约束 | 职责 |
 |---:|---|---|---|
 | 1 | `control_state` | `singleton=1`, `stream_id`, `epoch>=1`, `stopped∈{0,1}`, `rev>=1` | 全局单例行：事件流标识、代次、持久化急停位 |
-| 2 | `missions` | `id PK`, `title`, `workspace_key`, `template_ref`, `ledger_rev`, `state`（`active`/`archived`）, `rev`, `created_at`, `updated_at` | 群聊（大主题） |
+| 2 | `missions` | `id PK`, `title`, `workspace_key`, `template_ref`, `ledger_rev`, `state`（`active`/`archived`）, `rev`, `created_at`, `updated_at` | 议题（大主题） |
 | 3 | `ledger_entries` | `mission_id`, `n`, `kind`, `item_key`, `body_json`, `source_ref`, `authority`, `supersedes_n`, `actor_id`, `created_at`；`PK(mission_id,n)` | 追加修订的活账本 |
 | 4 | `runs` | `id PK`, `mission_id`, `policy_ref`, `scope_ref`, `baseline_ref`, `epoch`, `limits_json`, `turns`, `handoffs`, `attempts`, `active_ms`, `state`, `rev`, `created_at` | 一次人类授权的工作链与预算 |
 | 5 | `sessions` | `id PK`, `mission_id`, `slot`, `generation`, `active`, `actor_id`, `binding_ref`, `native_ref`, `state`, `run_id`, `active_turn_id`, `rev`, `updated_at`；`U(mission_id,slot,generation)` | 角色会话代次与单回合串行锁 |
-| 6 | `messages` | `id PK`, `mission_id`, `run_id`, `session_id`, `turn_id`, `author_id`, `kind`, `body_json`, `entity_ref`, `reply_to`, `op_id`, `created_at` | 群聊正文、审批卡/产物卡/派发锚点（只追加） |
+| 6 | `messages` | `id PK`, `mission_id`, `run_id`, `session_id`, `turn_id`, `author_id`, `kind`, `body_json`, `entity_ref`, `reply_to`, `op_id`, `created_at` | 议题正文、审批卡/产物卡/派发锚点（只追加） |
 | 7 | `artifacts` | `id PK`, `mission_id`, `digest`, `bytes`, `media_type`, `object_key`, `source_path`, `baseline_ref`, `created_at`；`U(mission_id,digest)` | Hub 私有只读对象元数据（含上传图片） |
 | 8 | `gates` | `id PK`, `mission_id`, `run_id`, `owner_session`, `turn_id`, `kind`, `intent_key`, `subject_hash`, `payload_json`, `state∈{pending_human,approved,rejected,expired,invalidated,consumed}`, `expires_at`, `decider_id`, `decision_json`, `consumed_op`, `rev`, `created_at`, `updated_at` | 人类门禁与裁决（含单次提权、跨角色派发提案） |
 | 9 | `operations` | `id PK`, `principal_id`, `msg_id`, `request_hash`, `kind`, `parent_id`, `run_id`, `session_id`, `turn_id`, `depth`, `epoch`, `payload_json`, `result_json`, `state`, `attempt`, `native_ref`, `rev`, `created_at`, `updated_at`；`U(principal_id,msg_id)` | 全系统幂等回执 / 待处理操作 |
@@ -99,11 +104,11 @@ pigeond admin / 本机 CLI ── UDS ──────────────
 | 12 | `devices` | `id PK`, `name`, `platform`, `token_hash UNIQUE`, `apns_token`, `revoked_at`, `last_seen_at` | 已配对设备；只存 Bearer 的 SHA-256，不存明文 |
 | 13 | `pairings` | `code_hash PK`, `expires_at`, `name`, `platform`, `used_at`, `created_at` | 一次性、短时配对码的 SHA-256 |
 | 14 | `role_profiles` | `slot PK`, `display_name`, `description`, `color_token`, `provider_kind`, `sort_order`, `enabled`, `rev`, `created_at`, `updated_at` | 动态角色（展示名、色标、绑定引擎/额度源、排序） |
-| 15 | `workspace_bindings` | `workspace_key PK`, `primary_path`, `extra_paths_json`, `provider_hints_json`, `default_permission∈{readonly,workspace}`, `rev`, `created_at`, `updated_at` | 群聊工作区目录绑定；仅在本地数据库与已鉴权控制面可见 |
+| 15 | `workspace_bindings` | `workspace_key PK`, `primary_path`, `extra_paths_json`, `provider_hints_json`, `default_permission∈{readonly,workspace}`, `rev`, `created_at`, `updated_at` | 议题工作区目录绑定；仅在本地数据库与已鉴权控制面可见 |
 
 关键部分唯一索引与约束：
 
-- `ux_sessions_active_slot`：`sessions(mission_id, slot) WHERE active=1` — 同一群同槽至多 1 条活跃代。
+- `ux_sessions_active_slot`：`sessions(mission_id, slot) WHERE active=1` — 同一议题同槽至多 1 条活跃代。
 - `ux_sessions_native`：`sessions(actor_id, native_ref) WHERE native_ref<>''`。
 - `ux_ledger_supersedes`、`ux_gates_open_intent`（未结门 `intent_key` 唯一）、
   `ux_gates_consumed_op`（同一消费操作唯一）。
@@ -127,8 +132,8 @@ pigeond admin / 本机 CLI ── UDS ──────────────
 | `GET /v0/events` | `after`（非负，默认 0）；`limit` 1–1000，默认 200 | `EventsBatch`；按全局 `seq` 只读补读 |
 | `GET /v0/events/ws` | `after`；WebSocket 升级 | 文本帧 `hello` → 回放 `events` → 实时 `events`；每 15 秒 `heartbeat`；连接被撤销或设备失活即断 |
 | `GET /v0/missions/{id}/messages` | `limit` 1–500，默认 100 | `MessageList`：最新 `limit` 条按时间顺序返回；`has_more`、事务内 `high_water`；gate body 以当前 gate 行为准；剔除 `staged_path` |
-| `GET /v0/missions/{id}/telemetry` | 无 | `MissionTelemetryList`：只采样该群活动会话对应的原生会话，包含状态、上下文占比、压缩次数与健康等级；不回退全局缓存 |
-| `POST /v0/missions/{id}/sync-external` | 无 body | 立即只读同步该群已绑定外部会话的最新完成回复，返回 `{ok,synced}`；重复调用同一回合不重复发布 |
+| `GET /v0/missions/{id}/telemetry` | 无 | `MissionTelemetryList`：只采样该议题活动会话对应的原生会话，包含状态、上下文占比、压缩次数与健康等级；不回退全局缓存 |
+| `POST /v0/missions/{id}/sync-external` | 无 body | 立即只读同步该议题已绑定外部会话的最新完成回复，返回 `{ok,synced}`；重复调用同一回合不重复发布 |
 | `GET /v0/missions/{id}/sessions/{slot}/history` | `limit` 1–100，默认 40 | `SessionHistoryList`：按时间顺序返回最近多轮用户/助手消息，`has_more`、`total_items`、`provider`、`native_ref`；单条内容截断到 16 KiB |
 | `GET /v0/missions/{id}/files` | `path`（必填，相对主目录或已在工作区根内的绝对路径）；`start_line`/`end_line` 可选 | `WorkspaceFilePreview`：只读预览工作区根目录内的常规文本文件；按扩展名返回 `markdown`/`code`/`text` 与语言，最多 128 KiB，`truncated`/`total_lines`/`bytes`/`modified_at`；越界/敏感名/二进制有明确中文错误 |
 | `GET /v0/workspaces/{key}/sessions` | 无 | `WorkspaceSessionList`：四家本地会话只读发现结果（短引用、标题、更新时间、来源、是否可续接），不返回路径或正文 |
@@ -136,7 +141,7 @@ pigeond admin / 本机 CLI ── UDS ──────────────
 | `GET /v0/engines/catalog` | `refresh=1|true|yes` 可选 | `EngineCatalog`：四家只读模型/推理/图片能力与模型选项；默认 5 分钟内存缓存，支持后台预热与强制刷新 |
 | `GET /v0/artifacts/{id}` | `max_bytes` 正整数，默认 256 KiB，上限 1 MiB | `ArtifactPreview`：只对 `text/*` / JSON / diff 开文本预览；全对象复算 SHA-256；不返回本机路径；超限置 `truncated` |
 | `GET /v0/artifacts/{id}/raw` | 无 | 只允许 image/png、image/jpeg、image/webp、image/heic；校验对象大小与 SHA-256/类型魔数后返回图片字节，设置正确 `Content-Type` |
-| `POST /v0/missions/{id}/attachments` | 原始图片字节；`Content-Type` 为上述图片类型；单张 ≤10 MiB | `UploadedAttachment{id,media_type,bytes,digest}`；图片以内容寻址对象存入私有对象区并登记为群内产物；不入库原始路径 |
+| `POST /v0/missions/{id}/attachments` | 原始图片字节；`Content-Type` 为上述图片类型；单张 ≤10 MiB | `UploadedAttachment{id,media_type,bytes,digest}`；图片以内容寻址对象存入私有对象区并登记为议题内产物；不入库原始路径 |
 | `GET /v0/quotas` | 无 | `QuotaList`：四家 Provider 的只读内存缓存；**永不阻塞**，不触发 Provider；状态 `ok|stale|unavailable|unconfigured`，窗口为剩余百分比，DeepSeek 为余额+币种 |
 | `GET /v0/telemetry` | 可选 `workspace_key` | 无参数返回全局 `TelemetryList`；带 `workspace_key` 返回 `ScopedTelemetryList`，优先该工作区相关会话，否则显式标注 `fallback_reason` 回退全局缓存 |
 | `POST /v0/commands` | `DeviceCommand`（14 个动作） | 统一变更入口；`CommandResponse{v,msg_id,status,result,event_seq,replay}`；`msg_id` 按设备 principal 幂等 |
@@ -149,7 +154,7 @@ WebSocket 帧只有三类：`hello`（新连接的游标与高水位）、`event
 
 ### 3.1 工作区文件预览安全边界（Wave 5e）
 
-- 目标群必须存在且其 `workspace_key` 已绑定 `workspace_bindings`；允许根是 `primary_path`
+- 目标议题必须存在且其 `workspace_key` 已绑定 `workspace_bindings`；允许根是 `primary_path`
   与全部 `extra_paths`，根目录先 `filepath.Clean` + `filepath.EvalSymlinks` 校验为真实目录。
 - 相对路径只相对于主目录解析；绝对路径允许命中任一允许根。目标路径先 `Clean`，再做
   `EvalSymlinks`，然后以 `filepath.Rel` 严格确认真实物理路径位于某个允许根内；`../`
@@ -177,14 +182,14 @@ WebSocket 帧只有三类：`hello`（新连接的游标与高水位）、`event
 
 | 动作 | 关键输入 | `expected_rev` | 效果 |
 |---|---|---|---|
-| `create_mission` | `title`, `workspace_key`, 可选 `template_ref`（空则 `core/0.1`） | 必须为 0 | 新建群并写 `mission.created` |
-| `rename_mission` | `mission_id`, `title` | 当前 `missions.rev` | 修改群名并写事件；归档群拒绝 |
-| `post` | `mission_id`, `text`（≤32 KiB） | 当前 `missions.rev` | 追加人类消息 `chat.human`；archived 群返回 `DENIED` |
+| `create_mission` | `title`, `workspace_key`, 可选 `template_ref`（空则 `core/0.1`） | 必须为 0 | 创建议题并写 `mission.created` |
+| `rename_mission` | `mission_id`, `title` | 当前 `missions.rev` | 修改议题名并写事件；归档议题拒绝 |
+| `post` | `mission_id`, `text`（≤32 KiB） | 当前 `missions.rev` | 追加人类消息 `chat.human`；archived 议题返回 `DENIED` |
 | `dispatch` | `mission_id`, 可选 `slot`（默认 `executor`）、`text`（≤32 KiB）、`permission_tier`（默认 `readonly`）、`provider_kind`、`native_ref`、`model`（≤256）、`reasoning_effort`（≤64）、最多 4 个 `attachment_ids`；可选携带未保存的 workspace 字段 | `missions.rev` | 校验工作区绑定/附件/角色引擎后建 run、queued 操作与 `command.dispatch` 消息，并交给进程内 adapter 执行；`readonly` 不取写租约，`workspace` 取写租约，`elevated_once` 先建 `risk` 审批卡，批准且消费后只执行一次；仅图片无文本时自动补「请查看附图」 |
 | `decide` | `gate_id`, `subject`, `decision`（`approve`/`reject`）, 可选 `reply_text`/`selected_option` | 当前 `gates.rev` | 校验 subject、门状态与并发；批准单次提权或跨角色派发提案时同事务消费 gate 并只触发一次执行；已结门不可覆盖 |
 | `rearm` | `expected_epoch`（必填，当前 epoch） | 当前 `control_state.rev` | 显式清 `stopped` 并写 `control.rearmed`；**不复活**旧 gate / lease / capability token |
-| `archive_mission` | `mission_id` | 当前 `missions.rev` | `state=archived`；作废未决 gate、结束活动 session、释放租约；提交后吊销该群能力令牌；历史与只读预览仍可用，写操作被拒 |
-| `delete_mission` | `mission_id` | 当前 `missions.rev` | 永久删除群及其 Pigeon 记录（gates/messages/artifacts/sessions/runs/ledger_entries/missions）；保留全局事件与幂等回执；提交后仅删除该群独占产物对象；不可恢复 |
+| `archive_mission` | `mission_id` | 当前 `missions.rev` | `state=archived`；作废未决 gate、结束活动 session、释放租约；提交后吊销该议题能力令牌；历史与只读预览仍可用，写操作被拒 |
+| `delete_mission` | `mission_id` | 当前 `missions.rev` | 永久删除议题及其 Pigeon 记录（gates/messages/artifacts/sessions/runs/ledger_entries/missions）；保留全局事件与幂等回执；提交后仅删除该议题独占产物对象；不可恢复 |
 | `upsert_role` | `slot`, `display_name`（≤64）, `description`（≤240）, `color_token`（7 色之一）, `provider_kind`（空或 ≤32 合规代号）, 可选 `sort_order`/`enabled` | 新角色 0；已存在为当前 `role_profiles.rev` | 写 `role.upserted`；提交后触发热重建额度与遥测 Provider |
 | `delete_role` | `slot` | 当前 `role_profiles.rev` | 只删 `role_profiles` 行；历史消息/会话不动；写 `role.deleted`；触发热重建 |
 | `upsert_workspace` | `workspace_key`, `workspace_primary_path`（必填，存在目录的绝对路径）, 可选 `workspace_extra_paths`, `workspace_provider_hints`, `workspace_default_permission` | 新建 0；更新当前 `workspace_bindings.rev` | 校验目录存在且为绝对路径，写 `workspace.upserted`；不改动目录内容 |
@@ -194,11 +199,11 @@ WebSocket 帧只有三类：`hello`（新连接的游标与高水位）、`event
 
 归档/删除的细节：
 
-- 归档事务在同一事务内：把 mission 置 `archived` → 作废该群未决 gate → 结束 active session →
-  释放 owner 为该群 session 的 lease → 追加 `mission.archived` 事件；能力令牌吊销发生在**事务提交后**。
+- 归档事务在同一事务内：把 mission 置 `archived` → 作废该议题未决 gate → 结束 active session →
+  释放 owner 为该议题 session 的 lease → 追加 `mission.archived` 事件；能力令牌吊销发生在**事务提交后**。
 - `delete_mission` 先 `ReleaseMissionLeases`，再按外键顺序删
   `gates → messages → artifacts → sessions → runs → ledger_entries → missions`；
-  只有其他群不引用的 `object_key` 才在提交后尝试删除（严格校验单路径组件、在 `ObjectsDir` 内、
+  只有其他议题不引用的 `object_key` 才在提交后尝试删除（严格校验单路径组件、在 `ObjectsDir` 内、
   只接受普通文件）。
 - 当前**没有** `unarchive` / `restore_mission` 动作，也没有 `refresh` 动作。
 
@@ -219,12 +224,12 @@ WebSocket 帧只有三类：`hello`（新连接的游标与高水位）、`event
 
 Capability Token 由 `pigeond admin attach-observe` 签发（默认 300 秒，`--ttl-seconds` 1–3600），
 绑定 mission / run / session / generation / slot / epoch；Hub 只在内存保存哈希，不写入
-`operations` / 事件 / 交接包。全局急停会吊销全部内存令牌；归档/删除群会吊销该群令牌。
+`operations` / 事件 / 交接包。全局急停会吊销全部内存令牌；归档/删除议题会吊销该议题令牌。
 
 `pigeond admin` 子命令全集（11 个业务子命令 + `help`）：`create-mission`、`create-run`、
 `attach-observe`、`pair`、`devices`、`revoke-device`、`update-device-apns`、`decide`、`stop`、
-`rearm`、`report`。其中 `report` 是本机运维向群聊追加一条角色报告：按 `--mission-id` 或
-`--workspace-key` 选择目标（后者取最近更新的活跃未归档群），`--slot` 默认 `executor`，
+`rearm`、`report`。其中 `report` 是本机运维向议题追加一条角色报告：按 `--mission-id` 或
+`--workspace-key` 选择目标（后者取最近更新的活跃未归档议题），`--slot` 默认 `executor`，
 `--status` 支持 `done|progress|failed`（默认 `done`），`--summary` / `--summary-file` 上限
 8000 字节；不伪造 session/run，并复用与正常报告一致的中性推送钩子（仅 `done`/`failed` 摘要事件）。
 
@@ -240,7 +245,7 @@ Capability Token 由 `pigeond admin attach-observe` 签发（默认 300 秒，`-
 | `State/` | `ComposerRouting.swift`、`HumanPresentation.swift`、`PigeonReducer.swift`、`PigeonStore.swift`、`QuotaPresentation.swift` | 事件归并器、`@MainActor` Store（含外观偏好状态）、`@角色` 解析、输入栏路由、人类化文案与额度状态映射 |
 | `Transport/` | `PigeonHTTPClient.swift`、`PigeonWSClient.swift` | 鉴权 HTTP 客户端（含 `fetchWorkspaceFile`、图片上传、同步/历史/目录读取）与 WebSocket 流 |
 | `Storage/` | `ConnectionProfileStore.swift`、`LocalPairingAdmin.swift`、`TokenStore.swift` | 非秘密连接元数据与外观偏好（UserDefaults）、本机配对管理模型/解析器与仅 macOS 的 `pigeond admin` 客户端（明文配对码只在内存/剪贴板）、Keychain Bearer Token（`ThisDeviceOnly`、按 Bundle ID 派生 service） |
-| `UI/` | `ArtifactPreviewSheet.swift`、`BindSessionSheet.swift`、`Components.swift`、`DispatchSheet.swift`、`GateCardView.swift`、`HandoffDispatchGateCardView.swift`、`MarkdownMessageView.swift`、`MissionChatView.swift`、`MissionListView.swift`、`PairingConnectionView.swift`、`PigeonRootView.swift`、`QuotaView.swift`、`RoleManagementView.swift`、`SessionHistorySheet.swift`、`WorkspaceBindingView.swift`、`WorkspaceFilePreviewSheet.swift` | 共享 SwiftUI 界面：群聊、Markdown 嵌套渲染、工作区绑定/发现、会话绑定与多轮历史、审批卡、产物/图片/文件预览、模型与推理胶囊、角色与额度管理、配对与连接、外观切换 |
+| `UI/` | `ArtifactPreviewSheet.swift`、`BindSessionSheet.swift`、`Components.swift`、`DispatchSheet.swift`、`GateCardView.swift`、`HandoffDispatchGateCardView.swift`、`MarkdownMessageView.swift`、`MissionChatView.swift`、`MissionListView.swift`、`PairingConnectionView.swift`、`PigeonRootView.swift`、`QuotaView.swift`、`RoleManagementView.swift`、`SessionHistorySheet.swift`、`WorkspaceBindingView.swift`、`WorkspaceFilePreviewSheet.swift` | 共享 SwiftUI 界面：议题、Markdown 嵌套渲染、工作区绑定/发现、会话绑定与多轮历史、审批卡、产物/图片/文件预览、模型与推理胶囊、角色与额度管理、三端导航、设置页、外观切换 |
 | `Tests/PigeonKitTests/` | 12 个测试文件（含 `LocalPairingAdminTests.swift`、`MarkdownMessageTests.swift`、`WorkspaceDispatchTests.swift`） | 协议解码、归并器、Store、集成、遥测/额度、Markdown/链接解析、代码高亮、工作区派发、本机配对管理与外观偏好 |
 
 ### 6.2 双端能力
@@ -248,20 +253,20 @@ Capability Token 由 `pigeond admin attach-observe` 签发（默认 300 秒，`-
 | 能力 | 已实现 |
 |---|---|
 | 配对与凭据 | 一次性配对码 → `POST /v0/pair/complete`；Bearer 存 Keychain，不同步 iCloud；任何 401 清除令牌并回配对页 |
-| Mac 本机配对管理 | Mac 客户端「配对与连接」仅在本机检测到 `pigeond` 与私有 socket 时显示「添加其他设备（本机签发配对码）」与「已配对设备」卡片；终端 `scripts/pigeon-pair.sh` 默认签发 180 秒 `ios` 码，支持 `--list` / `--revoke`；明文码只在内存/剪贴板，过期或离开页面清空 |
-| 外观与暗黑模式 | 共享「配对与连接」页提供「跟随系统 / 浅色 / 暗黑」分段选择；Mac / iPhone / iPad 立即生效，保存到本机 UserDefaults，重启或重新配对后保留 |
-| 同步 | 启动按 `snapshot → 每群 messages → WS after=cursor`；回前台或断线恢复先 `GET /v0/events?after=` 补读；离线禁止排队写 |
+| Mac 本机配对管理 | Mac 客户端「设置」→「设备配对管理（本机）」仅在本机检测到 `pigeond` 与私有 socket 时显示「添加其他设备（本机签发配对码）」与「已配对设备」卡片；终端 `scripts/pigeon-pair.sh` 默认签发 180 秒 `ios` 码，支持 `--list` / `--revoke`；明文码只在内存/剪贴板，过期或离开页面清空 |
+| 外观与暗黑模式 | 共享「设置」页提供「跟随系统 / 浅色 / 暗黑」分段选择；Mac / iPad / iPhone 立即生效，保存到本机 UserDefaults，重启或重新配对后保留 |
+| 同步 | 启动按 `snapshot → 每议题 messages → WS after=cursor`；回前台或断线恢复先 `GET /v0/events?after=` 补读；离线禁止排队写 |
 | 工作区与发现 | 「项目工作区绑定」可选择四家已发现项目自动带入，也可手动填写主目录/附加目录；macOS 支持文件夹选择器，iOS 手输 Mac 绝对路径；绑定 `workspace_default_permission` 与 `provider_hints` |
-| 群聊与角色 | 按 `workspace_key` 分组；动态角色管理（名称/描述/色标/引擎/排序/启停/删除）；顶部角色状态与急停按钮；归档/解散删除 |
-| 输入栏 | 群内备忘（不唤醒 AI）与 `@角色` 派发；可续接已绑定会话或新开会话；权限档位只读/读写/单次提权；模型与推理强度胶囊随目录动态显示；图片最多 4 张（相册/文件/剪贴板/拖拽） |
+| 议题与角色 | 按 `workspace_key` 分组；动态角色管理（名称/描述/色标/引擎/排序/启停/删除）；顶部角色状态与急停按钮；归档/删除 |
+| 输入栏 | 议题备忘（不唤醒 AI）与 `@角色` 派发；可续接已绑定会话或新开会话；权限档位只读/读写/单次提权；模型与推理强度胶囊随目录动态显示；图片最多 4 张（相册/文件/剪贴板/拖拽） |
 | 审批与派发 | 普通门禁、单次提权风险卡、跨角色派发审批卡；批准/拒绝/补充回复；服务端回执与事件为权威；已结门禁用 |
 | Markdown | 标题、引用、嵌套列表、表格、代码块；`markdown`/`md` 围栏代码块可渲染/原文切换并限制嵌套深度；代码块复制/「转派给…」；内联 `file://` 链接交给预览 |
 | 工作区文件预览 | `WorkspaceFileLinkParser` 解析 `file://`、百分号中文路径与 `#L123`/`#L123-L145`/`#L123-145`；`WorkspaceFilePreviewSheet` 按 kind 渲染 Markdown（渲染/原文切换、嵌套文件链接继续跳转、代码块转派后关闭并填输入栏）、代码（行号 + 零依赖 Swift 着色 + 横向滚动 + 自动滚动到行号锚点 + 区间底色高亮）、文本（等宽 + 行号 + 复制）；截断提示 128 KiB；服务端中文错误直出 |
 | 外部会话 | 「关联或新建会话」按工作区发现四家会话并 `bind_session`；顶部角色胶囊可看当前会话健康度；菜单「同步各角色最新进展」；多轮历史 sheet 支持加载更早记录与代码块转派 |
 | 全局额度 | 四家卡片与人类化状态；MiniMax 显示 5 小时/每周窗口，DeepSeek 显示账户余额与币种；`unconfigured` 显示「暂未接入」，`stale` 显示缓存状态；不伪造数值 |
-| 群生命周期 | 归档只读留史；删除清 Pigeon 数据与独占产物；归档组可展开；删除后双端移除该群 |
-| 锁屏推送 | 通知权限 → 注册 APNs → `POST /v0/devices/apns` 只更新本设备；前台也展示；点击按 `mission_id` 跳群并补读 |
-| 导航 | 共享 `PigeonRootView`：macOS `NavigationSplitView`（侧栏 + 详情）；iOS `TabView` 四页（群聊 / 全局额度 / 角色 / 连接），进群聊隐藏 Tab 栏 |
+| 议题生命周期 | 归档只读留史；删除清 Pigeon 数据与独占产物；归档组可展开；删除后三端移除该议题 |
+| 锁屏推送 | 通知权限 → 注册 APNs → `POST /v0/devices/apns` 只更新本设备；前台也展示；点击按 `mission_id` 跳议题并补读 |
+| 导航 | 共享 `PigeonRootView`：macOS 始终使用 `SidebarShellView`；iPad `horizontalSizeClass == .regular` 共用同一 `SidebarShellView`（`NavigationSplitView` + `.balanced`），紧凑宽度与 iPhone 使用 `PhoneShellView` 三 Tab（议题 / 额度 / 设置）。侧栏按 `workspace_key` 分组活跃议题与已归档折叠组，工具栏「+」为「新建议题」；「全局」固定为全局额度 / 工作区 / 角色管理 / 设置；进入议题隐藏 iPhone Tab 栏 |
 
 ## 7. 四家额度、遥测、发现与执行的当前实现
 
@@ -291,7 +296,7 @@ Capability Token 由 `pigeond admin attach-observe` 签发（默认 300 秒，`-
   与 `contextWindow`；MiniMax `messages.jsonl` 的 `role=compactionSummary`、`message.usage`、
   `tokensBefore` 与配置文件里的上下文窗口。缺失/格式漂移时诚实返回不可用，不靠骤降猜测。
 - `internal/telemetry.Aggregator` 后台刷新、纯内存缓存；`GET /v0/telemetry` 全局或按
-  `workspace_key` 隔离；`GET /v0/missions/{id}/telemetry` 只按当前群活动会话精确采样。
+  `workspace_key` 隔离；`GET /v0/missions/{id}/telemetry` 只按当前议题活动会话精确采样。
 - 健康分档（`healthy` / `attention` / `recommended` / `unknown`）综合压缩次数与上下文占用，
   只是提醒，**不会自动重启、切换或终止会话**。
 
@@ -353,11 +358,11 @@ Capability Token 由 `pigeond admin attach-observe` 签发（默认 300 秒，`-
 - **拦截位置**：`MarkdownMessageView` 接受可选 `onOpenFileLink`（默认 `nil` 保持兼容），
   通过 `.environment(\.openURL, OpenURLAction)` 拦截命中链接并返回 `.handled`，未命中或
   回调为空时返回 `.systemAction`。嵌套 Markdown 富文本视图传递同一回调。
-- **入口**：群聊消息气泡与「多轮会话记录」页的 `MarkdownMessageView` 都接入；打开预览前
+- **入口**：议题消息气泡与「多轮会话记录」页的 `MarkdownMessageView` 都接入；打开预览前
   iOS 先收起键盘。预览内部点击其他 `file://` 链接压栈继续跳转，可返回上一个文件。
 - **渲染**：
   - `markdown`：顶部「渲染 / 原文」分段切换；默认 `MarkdownMessageView` 完整富文本（表格、
-    引用、嵌套列表、代码块、复制/转派给…），代码块转派会关闭预览并填入群聊输入栏；
+    引用、嵌套列表、代码块、复制/转派给…），代码块转派会关闭预览并填入议题输入栏；
   - `code`：行号列 + 纯 Swift 轻量语法着色（关键字、行/块注释、字符串、数字，系统语义色
     自适应深浅色，零第三方依赖）；横向与纵向滚动防长行折行；带 `highlight_start` 时用
     `ScrollViewReader` 自动滚动定位，并用柔和强调底色高亮整个区间；
@@ -384,8 +389,9 @@ Capability Token 由 `pigeond admin attach-observe` 签发（默认 300 秒，`-
     `createPairing(name:platform:ttlSeconds:)`、`listDevices()`、`revokeDevice(id:)` 与
     `detectTailscaleServeURL()`。明文配对码只在返回值/UI 内存与用户主动复制的剪贴板中出现，
     不写 UserDefaults、磁盘文件、日志或管理报告。
-- **Mac UI（`PairingConnectionView.swift`）**：iOS/iPadOS 页面保持不变；仅在 macOS 且
-  `LocalPairingAdminClient.isAvailable` 时显示两块卡片：
+- **Mac UI（`PairingConnectionView.swift`）**：所有平台共用「设置」页；已配对时按逻辑分组
+  展示工作台配置（仅 iPhone 3 Tab）、外观、本机连接、锁屏推送提醒、诊断与高级说明；仅在
+  macOS 且 `LocalPairingAdminClient.isAvailable` 时显示「设备配对管理（本机）」分组与两块卡片：
   - 「添加其他设备（本机签发配对码）」：设备名（可选）、平台分段（`iOS / iPadOS`、`macOS`）、
     有效期分段（`60 秒` / `180 秒`，默认 `180 秒`）与「生成一次性配对码」；结果区展示服务端
     地址（优先 `store.serverURL`，否则 `tailscale serve` 检测结果，可复制）、等宽配对码、
@@ -423,15 +429,15 @@ Capability Token 由 `pigeond admin attach-observe` 签发（默认 300 秒，`-
   `appearancePreference`（及 `appearance` 别名）与 `setAppearance(_:)`（及
   `setAppearancePreference(_:)`），变更立即写入 profile store；`PigeonRootView` 在根视图应用
   `.preferredColorScheme(store.appearancePreference.colorScheme)`，覆盖配对页与主界面。
-- **UI**：共享的 `PairingConnectionView` 在页面顶部提供「外观」分段选择器（跟随系统 /
-  浅色 / 暗黑），Mac / iPhone / iPad 使用同一入口；选择后立即生效并持久化。
+- **UI**：共享的 `PairingConnectionView` 在「设置」页的「外观」分组提供外观分段选择器
+  （跟随系统 / 浅色 / 暗黑），Mac / iPad / iPhone 使用同一入口；选择后立即生效并持久化。
 - **测试（`LocalPairingAdminTests.swift`）**：覆盖枚举用例/文案/`colorScheme`、内存与
   UserDefaults 持久化往返，以及 `PigeonStore` 初始化加载与设置写回。
 
 ## 12. 当前边界与未做事项（不要提前当成功能）
 
 1. **文件预览只读**：不提供远程写入、下载原文件、目录浏览或任意宿主机路径读取；只开放
-   群聊已绑定工作区根内的常规文本文件，敏感名/符号链接逃逸/二进制/超限均按上述规则拒绝或截断。
+   议题已绑定工作区根内的常规文本文件，敏感名/符号链接逃逸/二进制/超限均按上述规则拒绝或截断。
 2. **工作区预览不缓存正文**：客户端只在预览 sheet 内存中显示服务端返回内容，不写盘、不日志；
    重新打开会重新请求。
 3. **会话历史只读**：`SessionHistory` 只读取已绑定会话的最近窗口，不提供在 Pigeon 中编辑
@@ -450,6 +456,36 @@ Capability Token 由 `pigeond admin attach-observe` 签发（默认 300 秒，`-
    要求本机私有 UDS 权限。
 10. **外观偏好仅本机保存**：跟随系统 / 浅色 / 暗黑保存在该设备 UserDefaults 中，不通过
     服务端同步到其它设备，也不随配对凭据清除。
+
+## 13. 三端导航重构（Wave 5g 细节）
+
+- **根布局（`PigeonRootView.swift`）**：`SidebarShellView` 为跨平台双栏侧边栏；macOS 始终
+  使用；iOS 读取 `horizontalSizeClass`，`.regular`（iPad 常规宽度）使用 `SidebarShellView`，
+  其余紧凑宽度（iPhone 与极窄 Slide Over）使用 `PhoneShellView`。未配对或 401 失效落地页
+  仍为独立的「连接与配对」页。
+- **侧边栏（`SidebarShellView`）**：`NavigationSplitView` + `.navigationSplitViewStyle(.balanced)`。
+  上半部分按 `workspace_key` 分组展示活跃议题，含「已归档（N）」折叠组，工具栏 `+` 为
+  「新建议题」；下方 `Section("全局")` 固定 4 项且顺序为：全局额度（`gauge.with.needle`）、
+  工作区（`folder.badge.gearshape`）、角色管理（`person.2.badge.gearshape`）、设置
+  （`gearshape`）。详情页嵌入 `MissionChatView(isEmbeddedInSidebar: true)`。
+- **删除平滑切换**：`MissionChatView` 在 `isEmbeddedInSidebar == true` 时 `dismissIfDeleted()`
+  不调用 `dismiss()`，由 `SidebarShellView.ensureSelection` 切换到下一条活跃议题（或清空
+  选择）。`SidebarShellView` 保留 `applyPendingMissionNavigation()`，Mac 与 iPad 点击推送
+  通知均可直接切到目标议题并触发前台补读。
+- **iPhone 三 Tab（`PhoneShellView`）**：Tab 0「议题」（`text.bubble`，`NavigationStack` +
+  `MissionListView` + `MissionChatView`）；Tab 1「额度」（`gauge.with.needle`，`QuotaView`）；
+  Tab 2「设置」（`gearshape`，`PairingConnectionView(showWorkspaceAndRoleNavigation: true)`）。
+  通知点击仍跳回 Tab 0 并压入目标议题路径。
+- **设置页（`PairingConnectionView`）**：新增 `showWorkspaceAndRoleNavigation` 参数（仅 iPhone
+  3 Tab 传 `true`）。已配对时标题与顶部标题为「设置」，副标题说明管理工作台配置、外观、
+  推送与连接；iPhone 顶部展示「工作台配置」卡片（工作区管理 → `WorkspaceBindingView`、
+  角色管理 → `RoleManagementView`）；之后依次为外观、本机连接（已配对设备状态 + 解除本地
+  连接）、锁屏推送提醒、仅 macOS 本机可见的「设备配对管理（本机）」（添加其他设备 +
+  已配对设备列表与撤销）以及折叠的「诊断与高级说明」。未配对/401 失效时标题仍为
+  「连接与配对」，仅聚焦配对表单与外观切换，不显示工作台配置入口。
+- **统一命名**：用户可见文案统一使用「议题」（含新建、重命名、归档、删除、备忘、空态、
+  错误提示、菜单与无障碍标签）；协议字段（`mission_id`、`create_mission` 等）与 Swift
+  类型名（`MissionChatView` 等）保持不变。
 
 口径来源：`internal/store/schema.go`、`internal/api/server.go`、`internal/protocol/*`、
 `internal/core/*`、`internal/adapter/*`、`internal/discovery/*`、`internal/observer/*`、

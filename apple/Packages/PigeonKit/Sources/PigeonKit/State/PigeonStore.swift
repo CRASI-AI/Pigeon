@@ -721,7 +721,7 @@ public final class PigeonStore: ObservableObject {
         let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedWorkspace = workspaceKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedTitle.isEmpty, !trimmedWorkspace.isEmpty else {
-            lastCommandErrorMessage = "群名与工作区标识不能为空"
+            lastCommandErrorMessage = "议题名称与工作区标识不能为空"
             return false
         }
         do { try requireWritable() } catch { lastCommandErrorMessage = Self.message(for: error); return false }
@@ -758,7 +758,7 @@ public final class PigeonStore: ObservableObject {
         do { try requireWritable() } catch { lastCommandErrorMessage = Self.message(for: error); return false }
         guard !isPostingMessage else { return false }
         guard let mission = state.missions.first(where: { candidate in candidate.id == missionID }) else {
-            lastCommandErrorMessage = "群不存在或快照尚未加载"
+            lastCommandErrorMessage = "议题不存在或快照尚未加载"
             return false
         }
         isPostingMessage = true
@@ -791,7 +791,7 @@ public final class PigeonStore: ObservableObject {
         lastCommandErrorMessage = nil
         do { try requireWritable() } catch { lastCommandErrorMessage = Self.message(for: error); return false }
         guard let mission = state.missions.first(where: { candidate in candidate.id == missionID }) else {
-            lastCommandErrorMessage = "群不存在或快照尚未加载"
+            lastCommandErrorMessage = "议题不存在或快照尚未加载"
             return false
         }
         guard !isArchivingMission, !isDeletingMission else { return false }
@@ -826,16 +826,16 @@ public final class PigeonStore: ObservableObject {
         let trimmedMissionID = missionID.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedMissionID.isEmpty, !trimmedTitle.isEmpty else {
-            lastCommandErrorMessage = "群聊名称不能为空"
+            lastCommandErrorMessage = "议题名称不能为空"
             return false
         }
         do { try requireWritable() } catch { lastCommandErrorMessage = Self.message(for: error); return false }
         guard let mission = state.missions.first(where: { candidate in candidate.id == trimmedMissionID }) else {
-            lastCommandErrorMessage = "群不存在或快照尚未加载"
+            lastCommandErrorMessage = "议题不存在或快照尚未加载"
             return false
         }
         guard mission.state != "archived" else {
-            lastCommandErrorMessage = "已归档的群不能重命名"
+            lastCommandErrorMessage = "已归档的议题不能重命名"
             return false
         }
         guard !isRenamingMission, !isArchivingMission, !isDeletingMission else { return false }
@@ -868,7 +868,7 @@ public final class PigeonStore: ObservableObject {
         lastCommandErrorMessage = nil
         do { try requireWritable() } catch { lastCommandErrorMessage = Self.message(for: error); return false }
         guard let mission = state.missions.first(where: { candidate in candidate.id == missionID }) else {
-            lastCommandErrorMessage = "群不存在或快照尚未加载"
+            lastCommandErrorMessage = "议题不存在或快照尚未加载"
             return false
         }
         guard !isDeletingMission, !isArchivingMission else { return false }
@@ -1175,15 +1175,15 @@ public final class PigeonStore: ObservableObject {
         }
         do { try requireWritable() } catch { lastCommandErrorMessage = Self.message(for: error); return false }
         guard let mission = state.missions.first(where: { candidate in candidate.id == missionID }) else {
-            lastCommandErrorMessage = "群不存在或快照尚未加载"
+            lastCommandErrorMessage = "议题不存在或快照尚未加载"
             return false
         }
         guard mission.state != "archived" else {
-            lastCommandErrorMessage = "已归档的群不能派发任务"
+            lastCommandErrorMessage = "已归档的议题不能派发任务"
             return false
         }
         guard let binding = workspaceBinding(for: mission.workspaceKey) else {
-            lastCommandErrorMessage = "当前群的工作区尚未绑定目录，请先完成项目工作区绑定"
+            lastCommandErrorMessage = "当前议题的工作区尚未绑定目录，请先完成项目工作区绑定"
             return false
         }
         guard !isDispatchingTask else { return false }
@@ -1232,11 +1232,11 @@ public final class PigeonStore: ObservableObject {
         }
         do { try requireWritable() } catch { lastCommandErrorMessage = Self.message(for: error); return false }
         guard let mission = state.missions.first(where: { candidate in candidate.id == missionID }) else {
-            lastCommandErrorMessage = "群不存在或快照尚未加载"
+            lastCommandErrorMessage = "议题不存在或快照尚未加载"
             return false
         }
         guard mission.state != "archived" else {
-            lastCommandErrorMessage = "已归档的群不能关联会话"
+            lastCommandErrorMessage = "已归档的议题不能关联会话"
             return false
         }
         guard !isBindingSession else { return false }
@@ -1271,16 +1271,16 @@ public final class PigeonStore: ObservableObject {
         lastCommandErrorMessage = nil
         let id = missionID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !id.isEmpty else {
-            lastCommandErrorMessage = "群不存在或快照尚未加载"
+            lastCommandErrorMessage = "议题不存在或快照尚未加载"
             return nil
         }
         do { try requireWritable() } catch { lastCommandErrorMessage = Self.message(for: error); return nil }
         guard let mission = state.missions.first(where: { candidate in candidate.id == id }) else {
-            lastCommandErrorMessage = "群不存在或快照尚未加载"
+            lastCommandErrorMessage = "议题不存在或快照尚未加载"
             return nil
         }
         guard mission.state != "archived" else {
-            lastCommandErrorMessage = "已归档的群不能同步最新进展"
+            lastCommandErrorMessage = "已归档的议题不能同步最新进展"
             return nil
         }
         guard !isSyncingExternalSessions else { return nil }
@@ -1312,11 +1312,11 @@ public final class PigeonStore: ObservableObject {
         }
         do { try requireWritable() } catch { lastCommandErrorMessage = Self.message(for: error); return false }
         guard let mission = state.missions.first(where: { candidate in candidate.id == trimmedMissionID }) else {
-            lastCommandErrorMessage = "群不存在或快照尚未加载"
+            lastCommandErrorMessage = "议题不存在或快照尚未加载"
             return false
         }
         guard mission.state != "archived" else {
-            lastCommandErrorMessage = "已归档的群不能开启新会话"
+            lastCommandErrorMessage = "已归档的议题不能开启新会话"
             return false
         }
         guard !isBindingSession else { return false }
@@ -1411,7 +1411,7 @@ public final class PigeonStore: ObservableObject {
         lastCommandErrorMessage = nil
         let id = missionID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !id.isEmpty else {
-            lastCommandErrorMessage = "群聊标识不能为空"
+            lastCommandErrorMessage = "议题标识不能为空"
             return nil
         }
         guard !data.isEmpty else {
@@ -1581,7 +1581,7 @@ public final class PigeonStore: ObservableObject {
         let id = missionID.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !id.isEmpty, !trimmedPath.isEmpty else {
-            lastWorkspaceFileError = "缺少群聊或文件路径"
+            lastWorkspaceFileError = "缺少议题或文件路径"
             return nil
         }
         guard connectionState != .unpaired, connectionState != .revoked else {
@@ -1596,7 +1596,7 @@ public final class PigeonStore: ObservableObject {
                 endLine: endLine
             )
             guard preview.missionID.isEmpty || preview.missionID == id else {
-                lastWorkspaceFileError = "返回的文件预览不属于当前群聊"
+                lastWorkspaceFileError = "返回的文件预览不属于当前议题"
                 return nil
             }
             return preview
@@ -1620,7 +1620,7 @@ public final class PigeonStore: ObservableObject {
         let id = missionID.trimmingCharacters(in: .whitespacesAndNewlines)
         let targetSlot = slot.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !id.isEmpty, !targetSlot.isEmpty else {
-            sessionHistoryError = "缺少群聊或角色信息"
+            sessionHistoryError = "缺少议题或角色信息"
             return nil
         }
         guard connectionState != .unpaired, connectionState != .revoked else {
@@ -1633,7 +1633,7 @@ public final class PigeonStore: ObservableObject {
                 missionID: id, slot: targetSlot, limit: boundedLimit
             )
             guard list.missionID.isEmpty || list.missionID == id else {
-                sessionHistoryError = "返回的历史记录不属于当前群聊"
+                sessionHistoryError = "返回的历史记录不属于当前议题"
                 return nil
             }
             guard list.slot.isEmpty || list.slot == targetSlot else {

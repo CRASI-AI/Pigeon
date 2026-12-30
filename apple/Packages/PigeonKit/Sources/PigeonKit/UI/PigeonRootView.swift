@@ -5,12 +5,17 @@ import AppKit
 import UIKit
 #endif
 
-/// The single shared SwiftUI entry point. macOS uses a two-column
-/// NavigationSplitView; iOS uses a TabView with a NavigationStack per tab.
+/// The single shared SwiftUI entry point.
+/// - macOS always uses the two-column `SidebarShellView`.
+/// - iPad regular width shares the same sidebar shell.
+/// - iPhone (and narrow iPad Slide Over) uses the compact three-tab shell.
 /// scenePhase == .active triggers cursor catch-up + WS reconnect.
 public struct PigeonRootView: View {
     @ObservedObject private var store: PigeonStore
     @Environment(\.scenePhase) private var scenePhase
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+    #endif
     @State private var didStart = false
 
     public init(store: PigeonStore) {
@@ -25,9 +30,13 @@ public struct PigeonRootView: View {
                 }
             } else {
                 #if os(macOS)
-                MacShellView(store: store)
+                SidebarShellView(store: store)
                 #else
-                PhoneShellView(store: store)
+                if horizontalSizeClass == .regular {
+                    SidebarShellView(store: store)
+                } else {
+                    PhoneShellView(store: store)
+                }
                 #endif
             }
         }
@@ -85,23 +94,23 @@ public struct PigeonRootView: View {
     }
 }
 
-#if os(macOS)
-private struct MacMissionGroup: Identifiable {
+private struct SidebarMissionGroup: Identifiable {
     let id: String
     let missions: [MissionSnapshot]
 }
 
-private enum MacDestination: Hashable {
+private enum SidebarDestination: Hashable {
     case mission(String)
     case quotas
     case roles
     case workspaces
-    case connection
+    case settings
 }
 
-private struct MacShellView: View {
+/// Shared two-column shell for macOS and regular-width iPad.
+private struct SidebarShellView: View {
     @ObservedObject var store: PigeonStore
-    @State private var selection: MacDestination?
+    @State private var selection: SidebarDestination?
     @State private var showingNewMission = false
     @State private var showingArchived = false
 
@@ -112,13 +121,13 @@ private struct MacShellView: View {
                     Section(group.id) {
                         ForEach(group.missions) { mission in
                             MissionListRow(store: store, mission: mission)
-                                .tag(MacDestination.mission(mission.id))
+                                .tag(SidebarDestination.mission(mission.id))
                         }
                     }
                 }
                 if activeMissions.isEmpty {
-                    Section("群聊") {
-                        Text("没有活跃的群").font(.caption).foregroundStyle(.secondary)
+                    Section("议题") {
+                        Text("没有活跃的议题").font(.caption).foregroundStyle(.secondary)
                     }
                 }
                 if !archivedMissions.isEmpty {
@@ -126,7 +135,7 @@ private struct MacShellView: View {
                         DisclosureGroup(isExpanded: $showingArchived) {
                             ForEach(archivedMissions) { mission in
                                 MissionListRow(store: store, mission: mission)
-                                    .tag(MacDestination.mission(mission.id))
+                                    .tag(SidebarDestination.mission(mission.id))
                             }
                         } label: {
                             Label("已归档（\(archivedMissions.count)）", systemImage: "archivebox")
@@ -137,13 +146,13 @@ private struct MacShellView: View {
                 }
                 Section("全局") {
                     Label("全局额度", systemImage: "gauge.with.needle")
-                        .tag(MacDestination.quotas)
-                    Label("角色管理", systemImage: "person.2.badge.gearshape")
-                        .tag(MacDestination.roles)
+                        .tag(SidebarDestination.quotas)
                     Label("工作区", systemImage: "folder.badge.gearshape")
-                        .tag(MacDestination.workspaces)
-                    Label("配对与连接", systemImage: "link")
-                        .tag(MacDestination.connection)
+                        .tag(SidebarDestination.workspaces)
+                    Label("角色管理", systemImage: "person.2.badge.gearshape")
+                        .tag(SidebarDestination.roles)
+                    Label("设置", systemImage: "gearshape")
+                        .tag(SidebarDestination.settings)
                 }
             }
             .listStyle(.sidebar)
@@ -153,7 +162,7 @@ private struct MacShellView: View {
                     Button {
                         showingNewMission = true
                     } label: {
-                        Label("新建群", systemImage: "plus")
+                        Label("新建议题", systemImage: "plus")
                     }
                     .disabled(!store.canWrite)
                 }
@@ -186,7 +195,7 @@ private struct MacShellView: View {
         store.missions.filter { mission in mission.state == "archived" }
     }
 
-    private var missionGroups: [MacMissionGroup] {
+    private var missionGroups: [SidebarMissionGroup] {
         var order: [String] = []
         var buckets: [String: [MissionSnapshot]] = [:]
         for mission in activeMissions {
@@ -194,7 +203,7 @@ private struct MacShellView: View {
             buckets[mission.workspaceKey, default: []].append(mission)
         }
         return order.sorted().map { key in
-            MacMissionGroup(id: key, missions: buckets[key] ?? [])
+            SidebarMissionGroup(id: key, missions: buckets[key] ?? [])
         }
     }
 
@@ -202,17 +211,17 @@ private struct MacShellView: View {
     private var detail: some View {
         switch selection {
         case .mission(let id):
-            MissionChatView(store: store, missionID: id)
+            MissionChatView(store: store, missionID: id, isEmbeddedInSidebar: true)
         case .quotas:
             QuotaView(store: store)
         case .roles:
             RoleManagementView(store: store)
         case .workspaces:
             WorkspaceBindingView(store: store)
-        case .connection:
+        case .settings:
             PairingConnectionView(store: store)
         case .none:
-            Text("从左侧选择一个群聊，或打开全局额度 / 角色管理 / 工作区 / 配对与连接。")
+            Text("从左侧选择一个议题，或打开全局额度 / 工作区 / 角色管理 / 设置。")
                 .foregroundStyle(.secondary)
         }
     }
@@ -231,17 +240,17 @@ private struct MacShellView: View {
                     return
                 }
             }
-            selection = activeIDs.first.map(MacDestination.mission)
+            selection = activeIDs.first.map(SidebarDestination.mission)
             return
         }
         if selection == nil {
-            selection = activeMissions.first.map(\.id).map(MacDestination.mission)
+            selection = activeMissions.first.map(\.id).map(SidebarDestination.mission)
         }
     }
 
     /// A notification tap always replaces whatever is selected (quota, roles,
-    /// connection, or another chat) with the target mission's chat and asks
-    /// the store to catch up from the Hub.
+    /// workspaces, settings, or another mission) with the target mission and
+    /// asks the store to catch up from the Hub.
     private func applyPendingMissionNavigation() {
         guard let missionID = store.pendingNavigationMissionID else { return }
         selection = .mission(missionID)
@@ -249,7 +258,6 @@ private struct MacShellView: View {
         Task { await store.resumeFromForeground() }
     }
 }
-#endif
 
 #if os(iOS)
 private struct PhoneShellView: View {
@@ -268,7 +276,7 @@ private struct PhoneShellView: View {
                         MissionChatView(store: store, missionID: missionID)
                     }
             }
-            .tabItem { Label("群聊", systemImage: "bubble.left.and.bubble.right") }
+            .tabItem { Label("议题", systemImage: "text.bubble") }
             .tag(0)
 
             NavigationStack {
@@ -278,16 +286,10 @@ private struct PhoneShellView: View {
             .tag(1)
 
             NavigationStack {
-                RoleManagementView(store: store)
+                PairingConnectionView(store: store, showWorkspaceAndRoleNavigation: true)
             }
-            .tabItem { Label("角色", systemImage: "person.2") }
+            .tabItem { Label("设置", systemImage: "gearshape") }
             .tag(2)
-
-            NavigationStack {
-                PairingConnectionView(store: store)
-            }
-            .tabItem { Label("连接", systemImage: "link") }
-            .tag(3)
         }
         .onAppear { applyPendingMissionNavigation() }
         .onChange(of: store.pendingNavigationMissionID) { _, _ in

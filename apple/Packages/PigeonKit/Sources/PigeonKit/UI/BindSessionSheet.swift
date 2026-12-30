@@ -158,7 +158,7 @@ struct BindSessionSheet: View {
                     }
                 } else {
                     ContentUnavailableView(
-                        "群不存在", systemImage: "bubble.left.and.exclamationmark.bubble.left"
+                        "议题不存在", systemImage: "bubble.left.and.exclamationmark.bubble.left"
                     )
                 }
             }
@@ -240,10 +240,10 @@ struct BindSessionSheet: View {
     private func unboundContent(mission: MissionSnapshot) -> some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                Label("当前群的工作区尚未绑定目录", systemImage: "folder.badge.questionmark")
+                Label("当前议题的工作区尚未绑定目录", systemImage: "folder.badge.questionmark")
                     .font(.headline)
                     .foregroundStyle(.orange)
-                Text("群聊「\(mission.title)」使用工作区标签 \(mission.workspaceKey)。先绑定项目主目录，系统才能发现四家引擎在该目录下的已有会话。")
+                Text("议题「\(mission.title)」使用工作区标签 \(mission.workspaceKey)。先绑定项目主目录，系统才能发现四家引擎在该目录下的已有会话。")
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -275,7 +275,7 @@ struct BindSessionSheet: View {
                     .padding(.top, 8)
             }
             Form {
-                Section("当前群") {
+                Section("当前议题") {
                     HStack(spacing: 8) {
                         Image(systemName: "bubble.left.and.bubble.right.fill")
                             .foregroundStyle(.blue)
@@ -471,7 +471,7 @@ struct BindSessionSheet: View {
         } header: {
             Text("开启新会话")
         } footer: {
-            Text("只会解除当前角色已挂载的活跃会话，不会删除会话或派发任务；在群聊发送首条消息后按所选权限启动全新的原生会话。")
+            Text("只会解除当前角色已挂载的活跃会话，不会删除会话或派发任务；在议题发送首条消息后按所选权限启动全新的原生会话。")
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
@@ -536,7 +536,7 @@ struct BindSessionSheet: View {
                     ErrorLine(text: error)
                 }
                 if let mission, mission.state == "archived" {
-                    Text("已归档的群只能查看，不能关联或新建会话。")
+                    Text("已归档的议题只能查看，不能关联或新建会话。")
                         .font(.caption)
                         .foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)

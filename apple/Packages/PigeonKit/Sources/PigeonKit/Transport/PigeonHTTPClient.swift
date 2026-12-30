@@ -216,7 +216,7 @@ public final class PigeonHTTPClient: PigeonHTTPTransport {
     ) async throws -> WorkspaceFilePreview {
         let id = missionID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !id.isEmpty else {
-            throw PigeonClientError.invalidConfiguration("群聊标识不能为空")
+            throw PigeonClientError.invalidConfiguration("议题标识不能为空")
         }
         let trimmedPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedPath.isEmpty else {
@@ -282,7 +282,7 @@ public final class PigeonHTTPClient: PigeonHTTPTransport {
     ) async throws -> UploadedAttachment {
         let id = missionID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !id.isEmpty else {
-            throw PigeonClientError.invalidConfiguration("群聊标识不能为空")
+            throw PigeonClientError.invalidConfiguration("议题标识不能为空")
         }
         return try await send(
             method: "POST", path: "/v0/missions/\(escape(id))/attachments",
@@ -359,7 +359,7 @@ public final class PigeonHTTPClient: PigeonHTTPTransport {
     public func syncMissionExternal(missionID: String) async throws -> Int {
         let id = missionID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !id.isEmpty else {
-            throw PigeonClientError.invalidConfiguration("群聊标识不能为空")
+            throw PigeonClientError.invalidConfiguration("议题标识不能为空")
         }
         let response: SyncExternalResponse = try await send(
             method: "POST", path: "/v0/missions/\(escape(id))/sync-external",

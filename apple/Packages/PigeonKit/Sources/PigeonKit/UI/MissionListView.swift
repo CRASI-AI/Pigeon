@@ -67,10 +67,10 @@ struct MissionListView: View {
                 OfflineBanner(text: offline).listRowInsets(EdgeInsets())
             }
             if store.missions.isEmpty {
-                Text("还没有群。点右上角「新建群」创建第一个群聊。")
+                Text("还没有议题。点右上角「新建议题」创建第一个议题。")
                     .foregroundStyle(.secondary)
             } else if activeMissions.isEmpty {
-                Text("没有活跃的群聊。已归档的群聊可在下方展开查看或删除。")
+                Text("没有活跃的议题。已归档的议题可在下方展开查看或删除。")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
@@ -101,13 +101,13 @@ struct MissionListView: View {
                 }
             }
         }
-        .navigationTitle("群聊")
+        .navigationTitle("议题")
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button {
                     showingNewMission = true
                 } label: {
-                    Label("新建群", systemImage: "plus")
+                    Label("新建议题", systemImage: "plus")
                 }
                 .disabled(!store.canWrite)
             }
@@ -160,7 +160,7 @@ struct NewMissionSheet: View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("群聊名称", text: $title, prompt: Text("例如：Pigeon 界面打磨"))
+                    TextField("议题名称", text: $title, prompt: Text("例如：Pigeon 界面打磨"))
                     TextField("所属项目", text: $workspaceKey, prompt: Text("例如：Pigeon"))
                     if hasProjectChoices {
                         projectPicker
@@ -173,20 +173,20 @@ struct NewMissionSheet: View {
                         }
                     }
                     if let selected = selectedDiscoveredProject {
-                        Text("创建群聊时会自动绑定目录 \(selected.primaryPath)")
+                        Text("创建议题时会自动绑定目录 \(selected.primaryPath)")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 } header: {
-                    Text("群聊信息")
+                    Text("议题信息")
                 } footer: {
                     Text("所属项目既是归类标签，也决定写冲突边界：同一项目同时只允许一个任务修改，不同项目可以并行。")
                 }
 
                 Section {
                     if !store.canWrite {
-                        Text(store.isStopped ? "全局已急停：暂不能新建群聊。" : "当前离线：暂不能新建群聊。")
+                        Text(store.isStopped ? "全局已急停：暂不能新建议题。" : "当前离线：暂不能新建议题。")
                             .font(.caption)
                             .foregroundStyle(.orange)
                     }
@@ -227,7 +227,7 @@ struct NewMissionSheet: View {
                     } label: {
                         HStack {
                             if submitting { ProgressView().controlSize(.small) }
-                            Text("创建群聊")
+                            Text("创建议题")
                                 .fontWeight(.semibold)
                         }
                         .frame(maxWidth: .infinity)
@@ -238,7 +238,7 @@ struct NewMissionSheet: View {
                               || workspaceKey.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
             }
-            .navigationTitle("新建群")
+            .navigationTitle("新建议题")
             #if os(macOS)
             .formStyle(.grouped)
             #endif

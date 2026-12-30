@@ -134,7 +134,7 @@ struct WorkspaceBindingView: View {
         VStack(alignment: .leading, spacing: 8) {
             Label("还没有项目工作区绑定", systemImage: "folder.badge.plus")
                 .font(.headline)
-            Text("先给群聊里的工作区标签绑定主目录，就可以派发任务并发现已有会话。")
+            Text("先给议题里的工作区标签绑定主目录，就可以派发任务并发现已有会话。")
                 .font(.callout)
                 .foregroundStyle(.secondary)
         }
@@ -286,7 +286,7 @@ private struct WorkspaceEditorSheet: View {
                             .onSubmit { focusedField = .primaryPath }
                             #endif
                             .disabled(existing != nil)
-                        Text("群聊通过这个标签找到项目目录；已有绑定不能改名。")
+                        Text("议题通过这个标签找到项目目录；已有绑定不能改名。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
