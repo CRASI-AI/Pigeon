@@ -1886,6 +1886,100 @@ func TestExecutionReportingPersistsProgressIdleSessionAndReadOnlyArtifact(t *tes
 	}
 }
 
+func TestReportExecutionDoneKeepsInlineRepliesUpTo128KiB(t *testing.T) {
+	ctx := context.Background()
+	setupRun := func(t *testing.T) (*testEnv, protocol.DispatchJob, protocol.ExecutionSession) {
+		t.Helper()
+		e := newTestEnv(t, nil, nil)
+		dev, _ := pairTestDevice(t, e, "mac", "macos")
+		primary := t.TempDir()
+		if _, err := e.h.HandleDeviceCommand(ctx, dev.ID, protocol.DeviceCommand{
+			V: protocol.Version, MsgID: "cmd_report_limit_ws", Action: protocol.CommandUpsertWorkspace,
+			ExpectedRev: 0, WorkspaceKey: e.mission.WorkspaceKey, WorkspacePrimaryPath: primary,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		jobs := make(chan protocol.DispatchJob, 1)
+		e.h.SetDispatchHook(func(job protocol.DispatchJob) { jobs <- job })
+		if _, err := e.h.HandleDeviceCommand(ctx, dev.ID, protocol.DeviceCommand{
+			V: protocol.Version, MsgID: "cmd_report_limit_dispatch", Action: protocol.CommandDispatch,
+			ExpectedRev: e.mission.Rev, MissionID: e.mission.ID, Slot: "executor",
+			ProviderKind: "engine-a", Text: "run with report limit", PermissionTier: "readonly",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		job := <-jobs
+		session, err := e.h.BeginExecution(ctx, job)
+		if err != nil {
+			t.Fatalf("BeginExecution: %v", err)
+		}
+		return e, job, session
+	}
+	doneOutcome := func(t *testing.T, e *testEnv) string {
+		t.Helper()
+		var outcome string
+		found := false
+		for _, message := range e.messages() {
+			if message.Kind != "report.done" {
+				continue
+			}
+			var body struct {
+				Outcome string `json:"outcome"`
+			}
+			if err := json.Unmarshal([]byte(message.BodyJSON), &body); err != nil {
+				t.Fatalf("decode report.done: %v", err)
+			}
+			outcome, found = body.Outcome, true
+		}
+		if !found {
+			t.Fatal("report.done message not found")
+		}
+		return outcome
+	}
+
+	t.Run("16 KiB preserved", func(t *testing.T) {
+		e, job, session := setupRun(t)
+		summary := strings.Repeat("完整正文", 1400) // ~16.4 KiB
+		if len([]byte(summary)) <= 16<<10 || len([]byte(summary)) >= maxExecutionReplyBytes {
+			t.Fatalf("test fixture summary bytes = %d, want ~16 KiB under limit", len([]byte(summary)))
+		}
+		if err := e.h.ReportExecutionDone(ctx, protocol.RunDoneReport{
+			MissionID: job.MissionID, RunID: job.RunID, OperationID: job.OperationID,
+			SessionID: session.SessionID, AuthorID: job.Slot, Summary: summary,
+		}); err != nil {
+			t.Fatalf("done: %v", err)
+		}
+		outcome := doneOutcome(t, e)
+		if outcome != summary {
+			t.Fatalf("16 KiB done outcome bytes = %d, want %d",
+				len([]byte(outcome)), len([]byte(summary)))
+		}
+	})
+
+	t.Run("over 128 KiB truncated", func(t *testing.T) {
+		e, job, session := setupRun(t)
+		summary := strings.Repeat("超长正文", 30000) // ~360 KiB
+		if len([]byte(summary)) <= maxExecutionReplyBytes {
+			t.Fatalf("test fixture summary bytes = %d, want > %d", len([]byte(summary)), maxExecutionReplyBytes)
+		}
+		if err := e.h.ReportExecutionDone(ctx, protocol.RunDoneReport{
+			MissionID: job.MissionID, RunID: job.RunID, OperationID: job.OperationID,
+			SessionID: session.SessionID, AuthorID: job.Slot, Summary: summary,
+		}); err != nil {
+			t.Fatalf("done: %v", err)
+		}
+		outcome := doneOutcome(t, e)
+		if len([]byte(outcome)) > maxExecutionReplyBytes || len([]byte(outcome)) < maxExecutionReplyBytes-3 {
+			t.Fatalf("oversized done outcome bytes = %d, want bounded by %d",
+				len([]byte(outcome)), maxExecutionReplyBytes)
+		}
+		if !strings.HasPrefix(summary, outcome) || len([]byte(outcome)) >= len([]byte(summary)) {
+			t.Fatalf("oversized done outcome is not a prefix truncation: outcome bytes=%d summary bytes=%d",
+				len([]byte(outcome)), len([]byte(summary)))
+		}
+	})
+}
+
 func coreTestPNG() []byte {
 	return []byte{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 'I', 'H', 'D', 'R'}
 }

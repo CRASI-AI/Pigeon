@@ -65,7 +65,7 @@ pigeond admin / 本机 CLI ── UDS ──────────────
 | 恢复 | 启动时扫描并过期 gate/lease；把 `active=1` 且 `state='running'` 的遗留会话复位为 `idle`（清空 `active_turn_id`），并为活跃未归档议题中断尾的 `report.progress` 补写 `report.done`；发现上次非干净退出（缺少 running 标记）则**持久化 `stopped=true` 并 `epoch++`**，必须显式 rearm |
 | 网络安全 | `pigeond` 进程固定回环 `NO_PROXY`；UDS 客户端明确禁用 HTTP 代理；HTTP API 不设置 CORS 头、没有通配绑定，响应统一 `Cache-Control: no-store` 与 `X-Content-Type-Options: nosniff`（图片 raw 响应例外，设置私有短缓存的 Content-Type/nosniff） |
 | 协议信封 | `protocol.Version = "0.1"`；请求严格 JSON 解码（重复键拒绝）；所有设备变更以 `msg_id` 幂等、`expected_rev` 乐观并发 |
-| 上限（默认） | HTTP 请求体：commands 1 MiB / stop 64 KiB / pair 16 KiB / APNs 16 KiB；消息 text 32 KiB；派发指令 32 KiB；产物预览 256 KiB 默认、1 MiB 上限，源对象 8 MiB 上限；图片上传单张 10 MiB、单条派发最多 4 张；工作区文件预览 128 KiB；MCP 等待上限 20 秒；Capability Token 默认 5 分钟（`--ttl-seconds` 1–3600）；Lease 默认 30 秒、最长 5 分钟；会话历史默认 40 条、最多 100 条，每条内容 16 KiB 上限 |
+| 上限（默认） | HTTP 请求体：commands 1 MiB / stop 64 KiB / pair 16 KiB / APNs 16 KiB；消息 text 32 KiB；派发指令 32 KiB；聊天回复内联上限 128 KiB（超限回落为 `text/markdown` 只读产物卡）；产物预览 256 KiB 默认、1 MiB 上限，源对象 8 MiB 上限；图片上传单张 10 MiB、单条派发最多 4 张；工作区文件预览 128 KiB；MCP 等待上限 20 秒；Capability Token 默认 5 分钟（`--ttl-seconds` 1–3600）；Lease 默认 30 秒、最长 5 分钟；会话历史默认 40 条、最多 100 条，每条内容 16 KiB 上限 |
 | 运行时依赖 | `go.mod` 直接依赖仍只有 4 个：`coder/websocket`、`modelcontextprotocol/go-sdk`、`golang.org/x/sys`、`modernc.org/sqlite`；`go.mod` / `go.sum` 字节未变 |
 | 中立性 | `internal/core` 与 `internal/store` 不出现任何引擎/模型名，也不导入 adapter/quota/telemetry/mcp；工作区绑定把引擎专属提示隔离在 `provider_hints` 中性 map 中 |
 

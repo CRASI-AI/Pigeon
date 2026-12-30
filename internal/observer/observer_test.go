@@ -22,7 +22,7 @@ const (
 	oldReplyText      = "旧的历史回复"
 	newReplyText      = "新的完成回复"
 	observedHeader    = "【外部会话同步】\n"
-	maxTestReplyBytes = 4000
+	maxTestReplyBytes = 128 << 10
 )
 
 type observerTestEnv struct {
@@ -635,7 +635,11 @@ func TestObservedLongReplyOverflowsToArtifact(t *testing.T) {
 	obs := New(env.h, nil, Options{PollInterval: 20 * time.Millisecond, Paths: fixture.paths})
 	ctx := context.Background()
 	obs.PollOnce(ctx)
-	longReply := "# 完整交付\n\n" + strings.Repeat("这是一段很长的外部回复。", 700)
+	longReplyBody := strings.Repeat("这是一段很长的外部回复。", 4000)
+	longReply := "# 完整交付\n\n" + longReplyBody
+	if len([]byte(longReply)) <= maxTestReplyBytes {
+		t.Fatalf("test fixture long reply bytes = %d, want > %d", len([]byte(longReply)), maxTestReplyBytes)
+	}
 	fixture.setDone(longReply)
 	obs.PollOnce(ctx)
 	reports := env.reportMessages()
@@ -665,13 +669,54 @@ func TestObservedLongReplyOverflowsToArtifact(t *testing.T) {
 	if err != nil {
 		t.Fatalf("artifact preview: %v", err)
 	}
-	if !strings.Contains(preview.Preview, strings.Repeat("这是一段很长的外部回复。", 700)) ||
+	if !strings.Contains(preview.Preview, longReplyBody) ||
 		!strings.HasPrefix(preview.Preview, observedHeader) {
 		t.Fatal("artifact preview does not contain the full prefixed reply")
 	}
 	push := env.waitPush()
 	if push.Kind != "report.done" || len(push.Projection) != 0 {
 		t.Fatalf("long reply push = %+v", push)
+	}
+}
+
+func TestObservedMediumReplyStaysInline(t *testing.T) {
+	nativeRef := "native-medium-reply"
+	fixture := newMCodeFixture(t, nativeRef)
+	env := newObserverTestEnv(t, "mcode", nativeRef)
+	obs := New(env.h, nil, Options{PollInterval: 20 * time.Millisecond, Paths: fixture.paths})
+	ctx := context.Background()
+	obs.PollOnce(ctx)
+	reply := strings.Repeat("这是一段中等长度的外部回复。", 300)
+	if len([]byte(reply)) <= 11<<10 || len([]byte(reply)) >= maxTestReplyBytes {
+		t.Fatalf("test fixture reply bytes = %d, want ~12 KiB under limit", len([]byte(reply)))
+	}
+	fixture.setDone(reply)
+	obs.PollOnce(ctx)
+	reports := env.reportMessages()
+	if len(reports) != 1 {
+		t.Fatalf("medium reply reports = %d", len(reports))
+	}
+	outcome, artifactIDs := decodeReportBody(t, reports[0].BodyJSON)
+	if outcome != observedHeader+reply {
+		t.Fatalf("medium outcome was not preserved inline: bytes=%d want=%d",
+			len([]byte(outcome)), len([]byte(observedHeader+reply)))
+	}
+	if len(artifactIDs) != 0 {
+		t.Fatalf("artifact_ids = %+v, want empty", artifactIDs)
+	}
+	if strings.Contains(outcome, "全文见只读产物卡") {
+		t.Fatal("medium reply was unexpectedly marked as artifact overflow")
+	}
+	var artifactCount int
+	if err := env.st.Read(ctx, func(q *store.Queries) error {
+		artifacts, err := q.ListArtifactsByMission(ctx, env.missionID)
+		artifactCount = len(artifacts)
+		return err
+	}); err != nil {
+		t.Fatalf("list artifacts: %v", err)
+	}
+	if artifactCount != 0 {
+		t.Fatalf("medium reply created %d artifacts, want 0", artifactCount)
 	}
 }
 

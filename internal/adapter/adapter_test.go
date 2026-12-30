@@ -2466,7 +2466,10 @@ func TestManagerLeasesRenewsReleasesAndWritesLongOutputArtifact(t *testing.T) {
 		WorkspaceKey: "repo:test", PrimaryPath: workspace,
 	})
 	manager := NewManager(hub, ManagerOptions{LeaseTTL: 120 * time.Millisecond, ProgressEvery: time.Hour})
-	longSummary := strings.Repeat("完整执行答复", 900) // >4000 bytes
+	longSummary := strings.Repeat("完整执行答复", 8000) // >128 KiB
+	if len([]byte(longSummary)) <= maxChatSummaryBytes {
+		t.Fatalf("test fixture long summary bytes = %d, want > %d", len([]byte(longSummary)), maxChatSummaryBytes)
+	}
 	manager.Register(&funcRunner{kind: "engine-a", run: func(_ context.Context, _ DispatchSpec, sink EventSink) (RunOutcome, error) {
 		sink.OnSessionRef("native-a")
 		sink.OnProgress("first progress")
@@ -2494,7 +2497,9 @@ func TestManagerLeasesRenewsReleasesAndWritesLongOutputArtifact(t *testing.T) {
 	if len(report.ArtifactIDs) != 2 {
 		t.Fatalf("artifact ids = %v, want explicit + long-output artifacts", report.ArtifactIDs)
 	}
-	if len(hub.artifacts) != 2 || string(hub.artifacts[1].Data) != longSummary {
+	if len(hub.artifacts) != 2 || string(hub.artifacts[1].Data) != longSummary ||
+		hub.artifacts[1].MediaType != "text/markdown" ||
+		hub.artifacts[1].Name != executionOutputArtifactName {
 		t.Fatalf("stored artifacts = %+v", hub.artifacts)
 	}
 	if len(hub.progress) != 2 ||
@@ -2510,6 +2515,41 @@ func TestManagerLeasesRenewsReleasesAndWritesLongOutputArtifact(t *testing.T) {
 	}
 	if hub.releaseCalls != 1 {
 		t.Fatalf("release calls = %d, want 1", hub.releaseCalls)
+	}
+}
+
+func TestManagerInlinesMediumReplyWithoutArtifact(t *testing.T) {
+	workspace := t.TempDir()
+	hub := newFakeHub(protocol.WorkspaceBinding{
+		WorkspaceKey: "repo:test", PrimaryPath: workspace,
+	})
+	manager := NewManager(hub, ManagerOptions{ProgressEvery: time.Hour})
+	mediumSummary := strings.Repeat("这是一段中等长度的执行答复。", 300)
+	if len([]byte(mediumSummary)) <= 11<<10 || len([]byte(mediumSummary)) >= maxChatSummaryBytes {
+		t.Fatalf("test fixture summary bytes = %d, want ~12 KiB under limit", len([]byte(mediumSummary)))
+	}
+	manager.Register(&funcRunner{kind: "engine-a", run: func(_ context.Context, _ DispatchSpec, sink EventSink) (RunOutcome, error) {
+		sink.OnDone(mediumSummary)
+		return RunOutcome{Summary: mediumSummary}, nil
+	}})
+	manager.HandleDispatch(baseJob("readonly"))
+	waitForAdapter(t, 3*time.Second, "medium reply completion", func() bool {
+		hub.mu.Lock()
+		defer hub.mu.Unlock()
+		return len(hub.done) == 1 && len(hub.finished) == 1
+	})
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	report := hub.done[0]
+	if report.Summary != mediumSummary {
+		t.Fatalf("medium summary was altered: bytes=%d want=%d",
+			len([]byte(report.Summary)), len([]byte(mediumSummary)))
+	}
+	if len(report.ArtifactIDs) != 0 || len(hub.artifacts) != 0 {
+		t.Fatalf("medium reply artifacts = ids:%+v stored:%+v, want none", report.ArtifactIDs, hub.artifacts)
+	}
+	if strings.Contains(report.Summary, "全文见只读产物卡") {
+		t.Fatal("medium reply was unexpectedly marked as artifact overflow")
 	}
 }
 
@@ -2875,7 +2915,7 @@ func TestManagerProposesHandoffOnlyAfterSuccessfulDoneReport(t *testing.T) {
 	block := "```pigeon-dispatch\n" +
 		`{"target_slot":"reviewer","session_mode":"new","permission_tier":"readonly","title":"复核","prompt":"请评审这次改动"}` +
 		"\n```"
-	longSummary := strings.Repeat("长输出内容", 1200) + "\n" + block
+	longSummary := strings.Repeat("长输出内容", 10000) + "\n" + block
 	manager := NewManager(hub, ManagerOptions{ProgressEvery: time.Hour})
 	manager.Register(&funcRunner{kind: "engine-a", run: func(_ context.Context, _ DispatchSpec, sink EventSink) (RunOutcome, error) {
 		sink.OnDone(longSummary)

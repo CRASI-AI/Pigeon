@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	maxObservedReplyBytes      = 4000
+	maxObservedReplyBytes      = 128 << 10
 	observedReplyHeader        = "【外部会话同步】\n"
 	observedReplyArtifactName  = "external-reply.md"
 	observedReplyArtifactNote  = "\n…全文见只读产物卡"
@@ -238,7 +238,7 @@ func (h *Hub) PublishObservedTurnReport(ctx context.Context, in ObservedTurnRepo
 		return false, nil
 	}
 
-	// The 4000-byte threshold applies to the reply body itself. The compact
+	// The 128 KiB threshold applies to the reply body itself. The compact
 	// prefix is added afterward and never turns a short reply into an artifact.
 	artifactEligible := len([]byte(summary)) > maxObservedReplyBytes
 	if artifactEligible && int64(len(outcome)) <= h.opts.MaxArtifactBytes {

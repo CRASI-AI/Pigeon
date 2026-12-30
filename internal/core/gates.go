@@ -22,6 +22,7 @@ const (
 	maxDispatchPromptBytes = 32 << 10
 	maxWorkspaceExtraPaths = 32
 	maxWorkspaceHints      = 16
+	maxExecutionReplyBytes = 128 << 10
 	defaultWorkspacePerm   = protocol.WorkspacePermissionReadOnly
 )
 
@@ -2226,7 +2227,7 @@ func (h *Hub) ReportExecutionDone(ctx context.Context, report protocol.RunDoneRe
 		strings.TrimSpace(report.Summary) == "" {
 		return protocol.E(protocol.CodeInvalidArgument, "done report identity and summary are required")
 	}
-	summary := truncatedUTF8(strings.TrimSpace(report.Summary), 4000)
+	summary := truncatedUTF8(strings.TrimSpace(report.Summary), maxExecutionReplyBytes)
 	author := report.AuthorID
 	if author == "" {
 		author = "external-runner"

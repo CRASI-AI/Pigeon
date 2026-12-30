@@ -18,8 +18,8 @@ const (
 	defaultManagerLeaseTTL      = 30 * time.Second
 	defaultManagerProgressEvery = 1500 * time.Millisecond
 	defaultReportTimeout        = 10 * time.Second
-	maxChatSummaryBytes         = 4000
-	executionOutputArtifactName = "execution-output.txt"
+	maxChatSummaryBytes         = 128 << 10
+	executionOutputArtifactName = "execution-output.md"
 	managerStartupProgressText  = "正在思考并处理中…"
 )
 
@@ -905,7 +905,7 @@ func (s *runSink) OnDone(summary string) {
 		id, err := s.hub.StoreExecutionArtifact(ctx, protocol.RunArtifactInput{
 			MissionID: s.job.MissionID, RunID: s.job.RunID, SessionID: s.session.SessionID,
 			AuthorID: s.authorID(), Name: executionOutputArtifactName,
-			MediaType: "text/plain", Data: []byte(summary),
+			MediaType: "text/markdown", Data: []byte(summary),
 		})
 		cancel()
 		if err == nil && id != "" {
@@ -946,7 +946,7 @@ func (s *runSink) OnDone(summary string) {
 	s.markReportCommitted()
 	// Extract from the full original answer, not the chat-bounded summary:
 	// a long execution can end with a proposal block that would otherwise be
-	// cut off by the 4000-byte chat limit.
+	// cut off by the 128 KiB chat limit.
 	for _, proposal := range ExtractDispatchProposals(originalSummary) {
 		proposal.MissionID = s.job.MissionID
 		proposal.RunID = s.job.RunID
