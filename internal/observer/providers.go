@@ -33,10 +33,11 @@ const (
 // session store. Found means the provider could read the session (not merely
 // that a reply exists); Watermark identifies the completed reply turn.
 type ObservedSnapshot struct {
-	Running    bool
-	Watermark  string
-	FinalReply string
-	Found      bool
+	Running        bool
+	ReplyCompleted bool
+	Watermark      string
+	FinalReply     string
+	Found          bool
 }
 
 // ProviderPaths overrides the default read-only session store locations.
@@ -73,6 +74,18 @@ type snapshotCache struct {
 	snapshot ObservedSnapshot
 }
 
+type agySummaryRef struct {
+	dbPath    string
+	nativeRef string
+}
+
+type agySummaryCache struct {
+	mtime   int64
+	size    int64
+	found   bool
+	running bool
+}
+
 type providerResolver struct {
 	mu    sync.Mutex
 	paths resolvedPaths
@@ -81,6 +94,7 @@ type providerResolver struct {
 	zstdBin     string
 
 	agyTranscripts map[string]agyTranscriptCache
+	agySummaries   map[agySummaryRef]agySummaryCache
 	codexPaths     map[string]string
 	codexSnapshots map[string]snapshotCache
 	dshPaths       map[string]string
@@ -139,6 +153,7 @@ func newProviderResolver(paths ProviderPaths) *providerResolver {
 	return &providerResolver{
 		paths:          normalizeProviderPaths(paths),
 		agyTranscripts: make(map[string]agyTranscriptCache),
+		agySummaries:   make(map[agySummaryRef]agySummaryCache),
 		codexPaths:     make(map[string]string),
 		codexSnapshots: make(map[string]snapshotCache),
 		dshPaths:       make(map[string]string),
@@ -330,13 +345,14 @@ func openObservedSQLite(path string) (*sql.DB, error) {
 // --- Antigravity -----------------------------------------------------------
 
 type agyTranscriptRecord struct {
-	StepIndex       int      `json:"step_index"`
-	Source          string   `json:"source"`
-	Type            string   `json:"type"`
-	Status          string   `json:"status"`
-	Content         string   `json:"content"`
-	CreatedAt       string   `json:"created_at"`
-	TruncatedFields []string `json:"truncated_fields"`
+	StepIndex       int               `json:"step_index"`
+	Source          string            `json:"source"`
+	Type            string            `json:"type"`
+	Status          string            `json:"status"`
+	Content         string            `json:"content"`
+	CreatedAt       string            `json:"created_at"`
+	TruncatedFields []string          `json:"truncated_fields"`
+	ToolCalls       []json.RawMessage `json:"tool_calls"`
 }
 
 func (r *providerResolver) agySnapshot(ctx context.Context, nativeRef string) ObservedSnapshot {
@@ -354,28 +370,48 @@ func (r *providerResolver) agySnapshot(ctx context.Context, nativeRef string) Ob
 		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
-		db, err := openObservedSQLite(dbPath)
-		if err != nil {
-			continue
-		}
+		mtime, size := fileStamp(info)
+		cacheKey := agySummaryRef{dbPath: dbPath, nativeRef: nativeRef}
 		var (
-			status     string
-			notIdle    int64
-			stepCount  int64
-			lastChange any
+			rowFound   bool
+			rowRunning bool
 		)
-		err = db.QueryRowContext(ctx,
-			`SELECT status, not_fully_idle, step_count, last_modified_time
-			   FROM conversation_summaries WHERE conversation_id = ? LIMIT 1`,
-			nativeRef).Scan(&status, &notIdle, &stepCount, &lastChange)
-		_ = db.Close()
-		if err != nil {
+		if cached, ok := r.agySummaries[cacheKey]; ok && cached.mtime == mtime && cached.size == size {
+			rowFound = cached.found
+			rowRunning = cached.running
+		} else {
+			db, err := openObservedSQLite(dbPath)
+			if err != nil {
+				continue
+			}
+			var (
+				status     string
+				notIdle    int64
+				stepCount  int64
+				lastChange any
+			)
+			err = db.QueryRowContext(ctx,
+				`SELECT status, not_fully_idle, step_count, last_modified_time
+				   FROM conversation_summaries WHERE conversation_id = ? LIMIT 1`,
+				nativeRef).Scan(&status, &notIdle, &stepCount, &lastChange)
+			_ = db.Close()
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			_ = stepCount
+			_ = lastChange
+			rowFound = err == nil
+			rowRunning = rowFound &&
+				(strings.TrimSpace(status) == "CASCADE_RUN_STATUS_RUNNING" || notIdle != 0)
+			r.agySummaries[cacheKey] = agySummaryCache{
+				mtime: mtime, size: size, found: rowFound, running: rowRunning,
+			}
+		}
+		if !rowFound {
 			continue
 		}
-		_ = stepCount
-		_ = lastChange
 		found = true
-		running = strings.TrimSpace(status) == "CASCADE_RUN_STATUS_RUNNING" || notIdle != 0
+		running = rowRunning
 		dbIndex = i
 		if i < len(r.paths.agyBrains) {
 			brainDir = r.paths.agyBrains[i]
@@ -408,6 +444,7 @@ func (r *providerResolver) agySnapshot(ctx context.Context, nativeRef string) Ob
 		if ok {
 			out.Watermark = water
 			out.FinalReply = reply
+			out.ReplyCompleted = true
 			return out
 		}
 	}
@@ -429,7 +466,8 @@ func (r *providerResolver) agyTranscript(ctx context.Context, path string, info 
 			return true
 		}
 		if rec.Source == "MODEL" && rec.Type == "PLANNER_RESPONSE" &&
-			rec.Status == "DONE" && strings.TrimSpace(rec.Content) != "" {
+			rec.Status == "DONE" && strings.TrimSpace(rec.Content) != "" &&
+			len(rec.ToolCalls) == 0 {
 			selected = rec
 			has = true
 			return false

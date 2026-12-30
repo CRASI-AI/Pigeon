@@ -16,7 +16,7 @@ import (
 	"pigeon/internal/protocol"
 )
 
-const defaultPollInterval = 3 * time.Second
+const defaultPollInterval = 1 * time.Second
 
 // Hub is the narrow neutral control-plane surface used by the observer.
 type Hub interface {
@@ -176,7 +176,7 @@ func (o *Observer) poll(ctx context.Context) {
 			continue
 		}
 		o.mu.Unlock()
-		if snapshot.Watermark == "" || snapshot.Watermark == lastWatermark || snapshot.Running {
+		if snapshot.Watermark == "" || snapshot.Watermark == lastWatermark || (snapshot.Running && !snapshot.ReplyCompleted) {
 			continue
 		}
 		if o.dispatch != nil && o.dispatch.HasActiveDispatch(binding.MissionID, binding.Slot) {

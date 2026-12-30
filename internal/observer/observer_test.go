@@ -861,3 +861,91 @@ func TestMCodeSkipsToolIntermediateAndThinkingContent(t *testing.T) {
 		t.Fatalf("mcode leaked thinking/tool content: %q", snapshot.FinalReply)
 	}
 }
+
+func TestAgyPublishesFinalizedReplyWhileSummaryStillRunning(t *testing.T) {
+	nativeRef := "agy-running-finalized"
+	fixture := newAgyFixture(t, nativeRef)
+	env := newObserverTestEnv(t, "agy", nativeRef)
+	obs := New(env.h, nil, Options{PollInterval: 20 * time.Millisecond, Paths: fixture.paths})
+	ctx := context.Background()
+
+	obs.PollOnce(ctx)
+	if reports := env.reportMessages(); len(reports) != 0 {
+		t.Fatalf("initial poll published %d reports", len(reports))
+	}
+	fixture.setRunning()
+	obs.PollOnce(ctx)
+	if got := env.session().State; got != "running" {
+		t.Fatalf("session state after summary running = %q", got)
+	}
+	if reports := env.reportMessages(); len(reports) != 0 {
+		t.Fatalf("running poll published %d reports", len(reports))
+	}
+
+	const finalizedReply = "运行中仍然定稿的答复"
+	logsDir := filepath.Join(fixture.paths.AgyBrainDirs[0], nativeRef, ".system_generated", "logs")
+	appendJSONLines(t, filepath.Join(logsDir, "transcript.jsonl"), map[string]any{
+		"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+		"created_at": "2026-12-29T00:00:02Z", "content": finalizedReply,
+	})
+	obs.PollOnce(ctx)
+	reports := env.reportMessages()
+	if len(reports) != 1 {
+		t.Fatalf("finalized reply while running published %d reports, want 1", len(reports))
+	}
+	outcome, _ := decodeReportBody(t, reports[0].BodyJSON)
+	if !strings.Contains(outcome, finalizedReply) {
+		t.Fatalf("finalized running outcome = %q", outcome)
+	}
+	push := env.waitPush()
+	if push.Kind != "report.done" || push.MissionID != env.missionID {
+		t.Fatalf("finalized running push = %+v", push)
+	}
+	obs.mu.Lock()
+	baseline := obs.baselines[bindingKey{missionID: env.missionID, slot: testSlot, nativeRef: nativeRef}]
+	obs.mu.Unlock()
+	if baseline != "agy:2" {
+		t.Fatalf("baseline after finalized running reply = %q, want agy:2", baseline)
+	}
+
+	obs.PollOnce(ctx)
+	obs.PollOnce(ctx)
+	if got := len(env.reportMessages()); got != 1 {
+		t.Fatalf("repeat polls after finalized running reply produced %d reports", got)
+	}
+	if got := env.session().State; got != "running" {
+		t.Fatalf("session state still mirrors running summary after repeat polls: %q", got)
+	}
+	env.requireNoPush()
+}
+
+func TestAgySkipsToolCallIntermediateTranscriptRecords(t *testing.T) {
+	nativeRef := "agy-tool-intermediate"
+	fixture := newAgyFixture(t, nativeRef)
+	env := newObserverTestEnv(t, "agy", nativeRef)
+	obs := New(env.h, nil, Options{PollInterval: 20 * time.Millisecond, Paths: fixture.paths})
+	ctx := context.Background()
+
+	obs.PollOnce(ctx)
+	fixture.setRunning()
+	obs.PollOnce(ctx)
+	logsDir := filepath.Join(fixture.paths.AgyBrainDirs[0], nativeRef, ".system_generated", "logs")
+	appendJSONLines(t, filepath.Join(logsDir, "transcript.jsonl"), map[string]any{
+		"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+		"created_at": "2026-12-29T00:00:02Z", "content": "工具中间步骤",
+		"tool_calls": []map[string]any{{"id": "call-1", "name": "run_command"}},
+	})
+	resolver := newProviderResolver(fixture.paths)
+	snapshot := resolver.snapshot(ctx, "agy", nativeRef)
+	if !snapshot.Found || !snapshot.Running {
+		t.Fatalf("agy tool intermediate snapshot state = %+v", snapshot)
+	}
+	if snapshot.Watermark != "agy:1" || snapshot.FinalReply != oldReplyText {
+		t.Fatalf("tool_calls record was treated as final reply: %+v", snapshot)
+	}
+	obs.PollOnce(ctx)
+	if reports := env.reportMessages(); len(reports) != 0 {
+		t.Fatalf("tool_calls intermediate published %d reports", len(reports))
+	}
+	env.requireNoPush()
+}
