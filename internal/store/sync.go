@@ -243,6 +243,29 @@ func (q *Queries) RevokeDevice(ctx context.Context, id string, nowMS int64) (boo
 	return n > 0, nil
 }
 
+// DeleteRevokedDevice permanently removes one already-revoked device row. It
+// never deletes an active device and reports whether a row was removed.
+func (q *Queries) DeleteRevokedDevice(ctx context.Context, id string) (bool, error) {
+	res, err := q.tx.ExecContext(ctx,
+		`DELETE FROM devices WHERE id=? AND revoked_at > 0`, id)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// PruneRevokedDevices permanently removes every revoked device row while
+// leaving all active devices and unrelated history untouched.
+func (q *Queries) PruneRevokedDevices(ctx context.Context) (int64, error) {
+	res, err := q.tx.ExecContext(ctx, `DELETE FROM devices WHERE revoked_at > 0`)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
 func (q *Queries) UpdateDeviceAPNS(ctx context.Context, id, apnsToken string) error {
 	res, err := q.tx.ExecContext(ctx, `UPDATE devices SET apns_token=? WHERE id=?`, apnsToken, id)
 	if err != nil {

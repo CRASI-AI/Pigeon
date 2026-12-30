@@ -31,6 +31,10 @@ struct PairingConnectionView: View {
     @State private var localDevicesError: String?
     @State private var revokingDeviceIDs: Set<String> = []
     @State private var pendingRevokeDevice: LocalPairedDevice?
+    @State private var deletingDeviceIDs: Set<String> = []
+    @State private var showingRevokedLocalDevices = false
+    @State private var isPruningRevokedDevices = false
+    @State private var showingPruneRevokedConfirmation = false
     @State private var copiedHint: String?
     @State private var countdownTask: Task<Void, Never>?
     #endif
@@ -591,21 +595,58 @@ struct PairingConnectionView: View {
                 .buttonStyle(.bordered)
                 .disabled(isLoadingLocalDevices)
             }
-            Text("查看本机服务记录的全部设备，并可在确认后撤销活跃设备。")
+            Text("主列表仅展示活跃设备；已撤销记录默认折叠，可单条删除或一键清空。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
             if let error = localDevicesError, !error.isEmpty {
                 ErrorLine(text: error)
             }
-            if localDevices.isEmpty && !isLoadingLocalDevices && (localDevicesError ?? "").isEmpty {
-                Text("暂无已配对设备。")
+            if activeLocalDevices.isEmpty && !isLoadingLocalDevices {
+                Text("暂无活跃设备")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            ForEach(localDevices) { device in
+            ForEach(activeLocalDevices) { device in
                 localDeviceRow(device)
-                if device.id != localDevices.last?.id {
+                if device.id != activeLocalDevices.last?.id {
                     Divider()
+                }
+            }
+            if !revokedLocalDevices.isEmpty {
+                Divider()
+                DisclosureGroup(
+                    "已撤销记录（\(revokedLocalDevices.count)）",
+                    isExpanded: $showingRevokedLocalDevices
+                ) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Spacer()
+                            Button("清空全部", role: .destructive) {
+                                showingPruneRevokedConfirmation = true
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(isPruningRevokedDevices || !deletingDeviceIDs.isEmpty)
+                            .alert(
+                                "确认清空已撤销记录？",
+                                isPresented: $showingPruneRevokedConfirmation
+                            ) {
+                                Button("清空全部", role: .destructive) {
+                                    Task { await pruneLocalRevokedDevices() }
+                                }
+                                Button("取消", role: .cancel) {}
+                            } message: {
+                                Text("将删除 \(revokedLocalDevices.count) 条已撤销设备记录，活跃设备及历史消息、操作记录不受影响。")
+                            }
+                        }
+                        ForEach(revokedLocalDevices) { device in
+                            localDeviceRow(device)
+                            if device.id != revokedLocalDevices.last?.id {
+                                Divider()
+                            }
+                        }
+                    }
+                    .padding(.top, 8)
                 }
             }
         }
@@ -673,7 +714,43 @@ struct PairingConnectionView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .disabled(revokingDeviceIDs.contains(device.id))
+            } else {
+                Button("删除", role: .destructive) {
+                    Task { await deleteLocalDevice(device) }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(
+                    deletingDeviceIDs.contains(device.id) || isPruningRevokedDevices
+                )
             }
+        }
+    }
+
+    private var activeLocalDevices: [LocalPairedDevice] {
+        localDevices.filter { device in device.active }.sorted { lhs, rhs in
+            let lhsIsLocal = lhs.id == store.pairedDevice?.id
+            let rhsIsLocal = rhs.id == store.pairedDevice?.id
+            if lhsIsLocal != rhsIsLocal {
+                return lhsIsLocal
+            }
+            let lhsSeen = parseLocalDeviceDate(lhs.lastSeenAt) ?? .distantPast
+            let rhsSeen = parseLocalDeviceDate(rhs.lastSeenAt) ?? .distantPast
+            if lhsSeen != rhsSeen {
+                return lhsSeen > rhsSeen
+            }
+            return lhs.id < rhs.id
+        }
+    }
+
+    private var revokedLocalDevices: [LocalPairedDevice] {
+        localDevices.filter { device in !device.active }.sorted { lhs, rhs in
+            let lhsRevoked = parseLocalDeviceDate(lhs.revokedAt) ?? .distantPast
+            let rhsRevoked = parseLocalDeviceDate(rhs.revokedAt) ?? .distantPast
+            if lhsRevoked != rhsRevoked {
+                return lhsRevoked > rhsRevoked
+            }
+            return lhs.id < rhs.id
         }
     }
 
@@ -809,6 +886,48 @@ struct PairingConnectionView: View {
         }
     }
 
+    private func deleteLocalDevice(_ device: LocalPairedDevice) async {
+        let client = localAdminClient
+        await MainActor.run {
+            deletingDeviceIDs.insert(device.id)
+            localDevicesError = nil
+        }
+        do {
+            try await client.deleteDevice(id: device.id)
+            await MainActor.run {
+                deletingDeviceIDs.remove(device.id)
+                localDevices.removeAll { existing in existing.id == device.id }
+            }
+            await loadLocalDevices()
+        } catch {
+            await MainActor.run {
+                deletingDeviceIDs.remove(device.id)
+                localDevicesError = error.localizedDescription
+            }
+        }
+    }
+
+    private func pruneLocalRevokedDevices() async {
+        let client = localAdminClient
+        await MainActor.run {
+            isPruningRevokedDevices = true
+            localDevicesError = nil
+        }
+        do {
+            _ = try await client.pruneRevokedDevices()
+            await MainActor.run {
+                isPruningRevokedDevices = false
+                localDevices.removeAll { device in !device.active }
+            }
+            await loadLocalDevices()
+        } catch {
+            await MainActor.run {
+                isPruningRevokedDevices = false
+                localDevicesError = error.localizedDescription
+            }
+        }
+    }
+
     private func localPlatformLabel(_ platform: String) -> String {
         switch platform.lowercased() {
         case "ios": return "iOS / iPadOS"
@@ -819,20 +938,24 @@ struct PairingConnectionView: View {
 
     private func formatLocalDeviceTime(_ raw: String?) -> String {
         guard let raw, !raw.isEmpty else { return "—" }
-        let plain = ISO8601DateFormatter()
-        plain.formatOptions = [.withInternetDateTime]
-        var parsed = plain.date(from: raw)
-        if parsed == nil {
-            let fractional = ISO8601DateFormatter()
-            fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            parsed = fractional.date(from: raw)
-        }
-        guard let parsed else { return raw }
+        guard let parsed = parseLocalDeviceDate(raw) else { return raw }
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "zh_CN")
         formatter.dateStyle = .short
         formatter.timeStyle = .short
         return formatter.string(from: parsed)
+    }
+
+    private func parseLocalDeviceDate(_ raw: String?) -> Date? {
+        guard let raw, !raw.isEmpty else { return nil }
+        let plain = ISO8601DateFormatter()
+        plain.formatOptions = [.withInternetDateTime]
+        if let parsed = plain.date(from: raw) {
+            return parsed
+        }
+        let fractional = ISO8601DateFormatter()
+        fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return fractional.date(from: raw)
     }
 
     private func formattedLocalTime(_ date: Date) -> String {

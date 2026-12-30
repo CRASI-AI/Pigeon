@@ -1,6 +1,6 @@
 # Pigeon 当前系统权威现状（schema v6）
 
-> 口径日期：**2026-12-30** · 分支 `develop` · Wave 6b 收口。
+> 口径日期：**2026-12-30** · 分支 `develop` · Wave 6c 收口。
 > 本文逐项对照当前源码，是当前系统现状的**单一权威入口**。
 > 历史设计定稿 [architecture-baseline-v1.md](architecture-baseline-v1.md) 仍有价值，但其中
 > 命令集、路由数、schema 版本与部分 Wave 4 衔接项已被后续波次取代，**冲突时以本文为准**。
@@ -63,6 +63,10 @@ iPad 常规宽度与 Mac 共用 `SidebarShellView` 双栏侧边栏（按 `worksp
   dismiss 与系统破坏性确认框）；已有角色与工作区编辑改为即选即生效自动保存（选择类立即保存、
   文本类 500ms 防抖并在关闭时补存，角色保存使用串行合并队列且每次从 `store.roles` 读取最新
   `rev` 乐观锁；新建仍保留明确主按钮）。
+- **Wave 6c 新增**：Mac 本机配对管理收口。`pigeond admin` 新增仅限已撤销设备的
+  `delete-device` 与 `prune-revoked-devices`，均只走本机私有 UDS；Mac 客户端「已配对设备」
+  主列表只展示活跃设备，已撤销记录默认折叠并支持单条删除与一键清空。远程 HTTP `/v0/*`
+  路由数保持 20 条，SQLite schema 与 `internal/mcp` 不变。
 
 ```text
 四家 Harness（MCP 上行 / CLI 下行 / 本地只读存储）
@@ -267,15 +271,20 @@ Capability Token 由 `pigeond admin attach-observe` 签发（默认 300 秒，`-
 绑定 mission / run / session / generation / slot / epoch；Hub 只在内存保存哈希，不写入
 `operations` / 事件 / 交接包。全局急停会吊销全部内存令牌；归档/删除议题会吊销该议题令牌。
 
-`pigeond admin` 子命令全集（12 个业务子命令 + `help`）：`create-mission`、`create-run`、
-`attach-observe`、`pair`、`devices`、`revoke-device`、`update-device-apns`、`decide`、`stop`、
-`rearm`、`report`、`reload`。其中 `report` 是本机运维向议题追加一条角色报告：按 `--mission-id`
+`pigeond admin` 子命令全集（14 个业务子命令 + `help`）：`create-mission`、`create-run`、
+`attach-observe`、`pair`、`devices`、`revoke-device`、`delete-device`、
+`prune-revoked-devices`、`update-device-apns`、`decide`、`stop`、`rearm`、`report`、`reload`。
+其中 `report` 是本机运维向议题追加一条角色报告：按 `--mission-id`
 或 `--workspace-key` 选择目标（后者取最近更新的活跃未归档议题），`--slot` 默认 `executor`，
 `--status` 支持 `done|progress|failed`（默认 `done`），`--summary` / `--summary-file` 上限
 8000 字节；不伪造 session/run，并复用与正常报告一致的中性推送钩子（仅 `done`/`failed` 摘要事件）。
 `reload` 只通过私有 UDS 向运行中的 `pigeond` 请求排空重启并打印 JSON 结果：停止接收新派发
 （新派发失败码 `RELOADING`），等待在途执行结束，400ms 缓冲后干净退出且不改写
 `control_state.stopped`；LaunchAgent `KeepAlive=true` 随后拉起替换后的二进制。
+`delete-device` 只删除一条 `revoked_at > 0` 的已撤销设备行，活跃设备返回 `CONFLICT`、
+不存在返回 `NOT_FOUND`；`prune-revoked-devices` 只清空全部已撤销设备行，完整保留活跃设备
+与历史消息、操作记录。两者都只通过本机私有 UDS 的 `pigeond admin` 执行，不新增远程 HTTP
+路由。
 
 ## 6. 双端客户端与 PigeonKit 模块清单
 
@@ -297,7 +306,7 @@ Capability Token 由 `pigeond admin attach-observe` 签发（默认 300 秒，`-
 | 能力 | 已实现 |
 |---|---|
 | 配对与凭据 | 一次性配对码 → `POST /v0/pair/complete`；Bearer 存 Keychain，不同步 iCloud；任何 401 清除令牌并回配对页 |
-| Mac 本机配对管理 | Mac 客户端「设置」→「设备配对管理（本机）」仅在本机检测到 `pigeond` 与私有 socket 时显示「添加其他设备（本机签发配对码）」与「已配对设备」卡片；终端 `scripts/pigeon-pair.sh` 默认签发 180 秒 `ios` 码，支持 `--list` / `--revoke`；明文码只在内存/剪贴板，过期或离开页面清空 |
+| Mac 本机配对管理 | Mac 客户端「设置」→「设备配对管理（本机）」仅在本机检测到 `pigeond` 与私有 socket 时显示「添加其他设备（本机签发配对码）」与「已配对设备」卡片；已配对设备主列表仅展示活跃设备，已撤销记录默认折叠并支持单条删除与一键清空（仅限已撤销记录）；终端 `scripts/pigeon-pair.sh` 默认签发 180 秒 `ios` 码，支持 `--list` / `--revoke` / `--delete` / `--prune-revoked`；明文码只在内存/剪贴板，过期或离开页面清空 |
 | 外观与暗黑模式 | 共享「设置」页提供「跟随系统 / 浅色 / 暗黑」分段选择；Mac / iPad / iPhone 立即生效，保存到本机 UserDefaults，重启或重新配对后保留 |
 | 同步 | 启动按 `snapshot → 每议题 messages → WS after=cursor`；回前台或断线恢复先 `GET /v0/events?after=` 补读；离线禁止排队写 |
 | 弱网自愈（Wave 6a） | `NetworkPathMonitor.swift` 监听系统网络路径并区分接口签名（含 `wifi` / `cellular` / `wiredEthernet` / `other` 及接口名）；切网时立即重置 HTTP/WS 连接，恢复后经防抖零等待重连。HTTP 对瞬时断链的 GET 与幂等 POST（含 `msg_id` 命令/急停、APNs、外部同步、附件）自动重试最多 2 次且保持同一请求，`pair/complete`、401、4xx/5xx、取消与解码错误绝不重试；WS 35 秒未收到任意消息/心跳即中止半开连接并报传输错误。传输类命令报错自动触发后台重连，同步成功后仅清除网络报错、保留业务报错；离线横幅支持「重试」，错误条支持关闭与 `clearCommandError()` |
@@ -425,25 +434,28 @@ Capability Token 由 `pigeond admin attach-observe` 签发（默认 300 秒，`-
 - **状态**：截断显示「文件较长，当前显示前 128 KB」；读取中显示进度；错误直接展示服务端
   返回的中文说明（敏感文件/越界/二进制/未绑定工作区），并保留重试与完成按钮。
 
-## 10. Mac 本机配对管理（Wave 5f 细节）
+## 10. Mac 本机配对管理（Wave 5f / 6c 细节）
 
-- **范围与边界**：签发配对码、查看设备与撤销设备只允许在这台 Mac 本机通过
+- **范围与边界**：签发配对码、查看设备、撤销设备与删除/清空已撤销记录只允许在这台 Mac 本机通过
   `pigeond admin` + 私有 UDS（`~/.pigeon/pigeond.sock`，0600）执行；远程 HTTP `/v0/*`
-  不增加任何配对签发或设备撤销路由（路由数保持 20 条），iOS/iPadOS 客户端不包含该能力。
-  本轮未修改任何 Go 源码、`go.mod`、`go.sum` 或 `pigeond` 进程。
+  路由数保持 20 条，删除与清空只走本机私有 CLI，iOS/iPadOS 客户端不包含该能力。
+  不改 `go.mod` / `go.sum`、SQLite schema 与 `internal/mcp`。
 - **`Storage/LocalPairingAdmin.swift`**：
   - 跨平台纯值模型 `LocalPairingCode`（`code`、`expiresAt`、`expiresAtDate`、`ttlSeconds`）、
     `LocalPairedDevice`（`id`、`name`、`platform`、`active`、`lastSeenAt`、`revokedAt`）与
-    `LocalPairingAdminParser`；解析 `pair` / `devices` / `revoke-device` 的 `AdminResponse`
-    成功与 `ok: false` 错误信封（错误消息取 `error.message`），校验 TTL 为 `1..180`，并从
+    `LocalPairingAdminParser`；解析 `pair` / `devices` / `revoke-device` / `delete-device` /
+    `prune-revoked-devices` 的 `AdminResponse` 成功与 `ok: false` 错误信封（错误消息取
+    `error.message`），其中 `parseDeleteDevice(from:)` 确认已删除并返回设备 ID，
+    `parsePruneRevokedDevices(from:)` 返回删除数量；校验 TTL 为 `1..180`，并从
     `tailscale serve status` 输出提取首个 `https://` URL。
   - 仅 `#if os(macOS)` 的 `LocalPairingAdminClient`：用 `Foundation.Process` 异步非阻塞调用
     本机 `pigeond admin`；二进制查找顺序为 `PIGEON_ADMIN_BIN` → `~/.pigeon/bin/pigeond` →
     `/usr/local/bin/pigeond` → `/opt/homebrew/bin/pigeond`，socket 为 `PIGEON_SOCKET` →
     `~/.pigeon/pigeond.sock`；`isAvailable` 检查二进制与 socket 是否存在；提供
-    `createPairing(name:platform:ttlSeconds:)`、`listDevices()`、`revokeDevice(id:)` 与
-    `detectTailscaleServeURL()`。明文配对码只在返回值/UI 内存与用户主动复制的剪贴板中出现，
-    不写 UserDefaults、磁盘文件、日志或管理报告。
+    `createPairing(name:platform:ttlSeconds:)`、`listDevices()`、`revokeDevice(id:)`、
+    `deleteDevice(id:)`、`pruneRevokedDevices()` 与 `detectTailscaleServeURL()`。明文配对码
+    只在返回值/UI 内存与用户主动复制的剪贴板中出现，不写 UserDefaults、磁盘文件、日志或
+    管理报告。
 - **Mac UI（`PairingConnectionView.swift`）**：所有平台共用「设置」页；已配对时按逻辑分组
   展示工作台配置（仅 iPhone 3 Tab）、外观、本机连接、锁屏推送提醒、诊断与高级说明；仅在
   macOS 且 `LocalPairingAdminClient.isAvailable` 时显示「设备配对管理（本机）」分组与两块卡片：
@@ -452,22 +464,30 @@ Capability Token 由 `pigeond admin attach-observe` 签发（默认 300 秒，`-
     地址（优先 `store.serverURL`，否则 `tailscale serve` 检测结果，可复制）、等宽配对码、
     一键复制、每秒刷新的剩余倒计时与「清除」；倒计时归零或 `onDisappear` 自动清空内存中的
     明文配对码，归零时提示已过期。
-  - 「已配对设备」：进入页面自动加载并支持「刷新」；每行显示设备名、平台徽标、是否本机
-    （对比 `store.pairedDevice?.id`）、活跃/已撤销状态、最后在线时间；活跃设备提供带二次确认的
-    「撤销」，撤销本机时额外提示将立即断开当前连接。
+  - 「已配对设备」：进入页面自动加载并支持「刷新」；主列表只展示活跃设备（优先本机，其次按
+    `lastSeenAt` 降序，无活跃设备时显示「暂无活跃设备」），每行显示设备名、平台徽标、是否本机
+    （对比 `store.pairedDevice?.id`）、状态与最后在线时间；活跃设备提供带二次确认的「撤销」，
+    撤销本机时额外提示将立即断开当前连接。若存在已撤销记录，主列表下方展示默认折叠的
+    「已撤销记录（N）」（按 `revokedAt` 降序）：展开后顶部「清空全部」经 `.alert` 二次确认
+    调用 `pruneRevokedDevices()` 并刷新，每条已撤销设备右侧提供紧凑「删除」按钮，删除中禁用并
+    调用 `deleteDevice(id:)`，成功后移除并刷新；两者仅作用于已撤销记录。
 - **终端脚本（`scripts/pigeon-pair.sh`，chmod 755）**：`#!/usr/bin/env bash` +
   `set -euo pipefail`；二进制顺序 `$PIGEON_ADMIN_BIN` → `$HOME/.pigeon/bin/pigeond` →
   `command -v pigeond`，socket 默认 `${PIGEON_SOCKET:-$HOME/.pigeon/pigeond.sock}`，平台默认
   `ios`，有效期默认 `180` 并校验 `1..180` 整数。支持
   `pigeon-pair [设备名] [ios|macos] [ttl]` 与 `--name`、`--platform`、`--ttl`、`--socket`、
-  `--bin`、`--no-copy`、`--list`、`--revoke <device-id>`、`-h|--help`。调用
+  `--bin`、`--no-copy`、`--list`、`--revoke <device-id>`、`--delete <device-id>`、
+  `--prune-revoked`、`-h|--help`。调用
   `pigeond admin` 后通过 stdin 交给 `python3` 解析 JSON（不把配对码放进子进程命令行参数），
   尝试从 `tailscale serve status` 提取 `https://*.ts.net` 地址；macOS 上默认用 `pbcopy`
   只复制配对码本体（`--no-copy` 关闭）并打印剩余有效期与过期时间；`--list` 输出设备 ID、名称、
-  平台、活跃/已撤销状态、最后在线时间表格；`--revoke` 撤销设备并打印结果。
-- **测试（`LocalPairingAdminTests.swift`）**：覆盖 `pair` / `devices` / `revoke-device`
-  成功与错误 JSON 解码、`tailscale serve status` URL 提取、TTL 边界校验，以及 macOS 下
-  用临时可执行脚本验证 `LocalPairingAdminClient` 的端到端进程调用与错误传递；同时覆盖
+  平台、活跃/已撤销状态、最后在线时间表格；`--revoke` 撤销设备并打印结果；`--delete` 调用
+  `pigeond admin delete-device` 删除单条已撤销记录并输出设备 ID；`--prune-revoked` 调用
+  `pigeond admin prune-revoked-devices` 清空全部已撤销记录并输出删除条数。
+- **测试（`LocalPairingAdminTests.swift`）**：覆盖 `pair` / `devices` / `revoke-device` /
+  `delete-device` / `prune-revoked-devices` 成功与错误 JSON 解码、`tailscale serve status`
+  URL 提取、TTL 边界校验，以及 macOS 下用临时可执行脚本验证 `LocalPairingAdminClient` 的
+  端到端进程调用（含 `deleteDevice(id:)` / `pruneRevokedDevices()`）与错误传递；同时覆盖
   外观枚举与偏好持久化。
 
 ## 11. 全端外观与暗黑模式（Wave 5f 细节）

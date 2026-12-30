@@ -104,6 +104,79 @@ final class LocalPairingAdminParserTests: XCTestCase {
         }
     }
 
+    func testParseDeleteDeviceSuccessAndError() throws {
+        let success = """
+        {"ok":true,"result":{"id":"dev_fixture_2","deleted":true}}
+        """
+        let deletedID = try LocalPairingAdminParser.parseDeleteDevice(
+            from: Data(success.utf8)
+        )
+        XCTAssertEqual(deletedID, "dev_fixture_2")
+
+        let conflict = """
+        {"ok":false,"error":{"code":"CONFLICT","message":"active device must be revoked before deletion","retryable":false}}
+        """
+        XCTAssertThrowsError(
+            try LocalPairingAdminParser.parseDeleteDevice(from: Data(conflict.utf8))
+        ) { error in
+            XCTAssertEqual(
+                error as? LocalPairingAdminError,
+                .server(
+                    code: "CONFLICT",
+                    message: "active device must be revoked before deletion"
+                )
+            )
+        }
+
+        let notDeleted = """
+        {"ok":true,"result":{"id":"dev_fixture_2","deleted":false}}
+        """
+        XCTAssertThrowsError(
+            try LocalPairingAdminParser.parseDeleteDevice(from: Data(notDeleted.utf8))
+        ) { error in
+            XCTAssertEqual(error as? LocalPairingAdminError, .invalidResponse)
+        }
+    }
+
+    func testParsePruneRevokedDevicesSuccessAndError() throws {
+        let success = """
+        {"ok":true,"result":{"deleted":3}}
+        """
+        XCTAssertEqual(
+            try LocalPairingAdminParser.parsePruneRevokedDevices(from: Data(success.utf8)),
+            3
+        )
+
+        let empty = """
+        {"ok":true,"result":{"deleted":0}}
+        """
+        XCTAssertEqual(
+            try LocalPairingAdminParser.parsePruneRevokedDevices(from: Data(empty.utf8)),
+            0
+        )
+
+        let failure = """
+        {"ok":false,"error":{"code":"UNAVAILABLE","message":"device state unavailable","retryable":false}}
+        """
+        XCTAssertThrowsError(
+            try LocalPairingAdminParser.parsePruneRevokedDevices(from: Data(failure.utf8))
+        ) { error in
+            XCTAssertEqual(
+                error as? LocalPairingAdminError,
+                .server(code: "UNAVAILABLE", message: "device state unavailable")
+            )
+        }
+
+        let negative = """
+        {"ok":true,"result":{"deleted":-1}}
+        """
+        XCTAssertThrowsError(
+            try LocalPairingAdminParser.parsePruneRevokedDevices(from: Data(negative.utf8))
+        ) { error in
+            XCTAssertEqual(error as? LocalPairingAdminError, .invalidResponse)
+        }
+    }
+
     func testExtractTailscaleServeURL() {
         let output = """
         https://pigeon-host.example.invalid (tailnet only)
@@ -186,6 +259,12 @@ final class LocalPairingAdminClientTests: XCTestCase {
           revoke-device)
             printf '%s\\n' '{"ok":true,"result":{"id":"dev_fixture_1","name":"Test iPad","platform":"ios","active":false,"revoked_at":"2026-12-30T08:01:00Z"}}'
             ;;
+          delete-device)
+            printf '%s\\n' '{"ok":true,"result":{"id":"dev_fixture_2","deleted":true}}'
+            ;;
+          prune-revoked-devices)
+            printf '%s\\n' '{"ok":true,"result":{"deleted":2}}'
+            ;;
           *)
             printf '%s\\n' '{"ok":false,"error":{"code":"INVALID_ARGUMENT","message":"unknown admin command","retryable":false}}' >&2
             exit 1
@@ -229,6 +308,10 @@ final class LocalPairingAdminClientTests: XCTestCase {
         XCTAssertEqual(revoked.id, "dev_fixture_1")
         XCTAssertFalse(revoked.active)
 
+        try await client.deleteDevice(id: "dev_fixture_2")
+        let pruned = try await client.pruneRevokedDevices()
+        XCTAssertEqual(pruned, 2)
+
         let detected = await client.detectTailscaleServeURL()
         XCTAssertEqual(detected?.absoluteString, "https://pigeon-local.example.invalid")
 
@@ -237,6 +320,9 @@ final class LocalPairingAdminClientTests: XCTestCase {
         XCTAssertTrue(captured.contains("--platform\nmacos\n"))
         XCTAssertTrue(captured.contains("--ttl-seconds\n60\n"))
         XCTAssertTrue(captured.contains("--name\nTest Device\n"))
+        XCTAssertTrue(captured.contains("CALL:delete-device"))
+        XCTAssertTrue(captured.contains("--device-id\ndev_fixture_2\n"))
+        XCTAssertTrue(captured.contains("CALL:prune-revoked-devices"))
         XCTAssertTrue(captured.contains(socket.path))
         XCTAssertFalse(captured.contains(fixtureCode))
     }
@@ -288,6 +374,12 @@ final class LocalPairingAdminClientTests: XCTestCase {
         }
         do {
             _ = try await client.revokeDevice(id: " ")
+            XCTFail("expected invalid device id")
+        } catch let error as LocalPairingAdminError {
+            XCTAssertEqual(error, .invalidDeviceID)
+        }
+        do {
+            try await client.deleteDevice(id: " ")
             XCTFail("expected invalid device id")
         } catch let error as LocalPairingAdminError {
             XCTAssertEqual(error, .invalidDeviceID)

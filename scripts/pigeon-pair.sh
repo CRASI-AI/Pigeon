@@ -14,6 +14,8 @@ pigeon-pair — 在本机签发一次性配对码并管理已配对设备
   pigeon-pair --name <名称> [--platform ios|macos] [--ttl <1..180>] [--no-copy]
   pigeon-pair --list
   pigeon-pair --revoke <device-id>
+  pigeon-pair --delete <device-id>
+  pigeon-pair --prune-revoked
   pigeon-pair -h | --help
 
 说明：
@@ -21,6 +23,7 @@ pigeon-pair — 在本机签发一次性配对码并管理已配对设备
   - 配对码只在本机生成并显示；默认在 macOS 上通过 pbcopy 只复制配对码本体，
     不写入磁盘文件或日志。可用 --no-copy 关闭自动复制。
   - 仅通过本机 pigeond admin 与私有 UDS 操作，不开放任何远程 HTTP 路由。
+  - --delete 仅删除已撤销设备；--prune-revoked 仅清空已撤销记录，保留活跃设备与历史。
   - 二进制查找顺序：$PIGEON_ADMIN_BIN -> $HOME/.pigeon/bin/pigeond -> PATH 中的 pigeond。
   - socket 默认：${PIGEON_SOCKET:-$HOME/.pigeon/pigeond.sock}。
 
@@ -33,6 +36,8 @@ pigeon-pair — 在本机签发一次性配对码并管理已配对设备
   --no-copy            不自动复制配对码到剪贴板
   --list               列出已配对设备
   --revoke <device-id> 撤销指定设备
+  --delete <device-id> 删除一条已撤销设备记录（活跃设备会被拒绝）
+  --prune-revoked      清空全部已撤销设备记录（保留活跃设备与历史）
   -h, --help           显示本帮助
 EOF
 }
@@ -109,7 +114,18 @@ bin_override=""
 no_copy=0
 mode="pair"
 revoke_id=""
+delete_id=""
 positionals=()
+
+select_mode() {
+  local next_mode="$1"
+  local next_flag="$2"
+  if [[ "$mode" != "pair" && "$mode" != "$next_mode" ]]; then
+    echo "pigeon-pair: $next_flag 不能与其他操作模式同时使用" >&2
+    exit 2
+  fi
+  mode="$next_mode"
+}
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -122,11 +138,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     --list)
-      if [[ "$mode" == "revoke" ]]; then
-        echo "pigeon-pair: --list 与 --revoke 不能同时使用" >&2
-        exit 2
-      fi
-      mode="list"
+      select_mode list --list
       shift
       ;;
     --revoke)
@@ -134,21 +146,31 @@ while [[ $# -gt 0 ]]; do
         echo "pigeon-pair: --revoke 需要设备 ID" >&2
         exit 2
       fi
-      if [[ "$mode" == "list" ]]; then
-        echo "pigeon-pair: --list 与 --revoke 不能同时使用" >&2
-        exit 2
-      fi
-      mode="revoke"
+      select_mode revoke --revoke
       revoke_id="$2"
       shift 2
       ;;
     --revoke=*)
-      if [[ "$mode" == "list" ]]; then
-        echo "pigeon-pair: --list 与 --revoke 不能同时使用" >&2
+      select_mode revoke --revoke
+      revoke_id="${1#--revoke=}"
+      shift
+      ;;
+    --delete)
+      if [[ $# -lt 2 ]]; then
+        echo "pigeon-pair: --delete 需要设备 ID" >&2
         exit 2
       fi
-      mode="revoke"
-      revoke_id="${1#--revoke=}"
+      select_mode delete --delete
+      delete_id="$2"
+      shift 2
+      ;;
+    --delete=*)
+      select_mode delete --delete
+      delete_id="${1#--delete=}"
+      shift
+      ;;
+    --prune-revoked)
+      select_mode prune --prune-revoked
       shift
       ;;
     --name)
@@ -295,6 +317,11 @@ fi
 
 if [[ "$mode" == "revoke" && -z "$revoke_id" ]]; then
   echo "pigeon-pair: --revoke 需要非空设备 ID" >&2
+  exit 2
+fi
+
+if [[ "$mode" == "delete" && -z "$delete_id" ]]; then
+  echo "pigeon-pair: --delete 需要非空设备 ID" >&2
   exit 2
 fi
 
@@ -449,6 +476,28 @@ elif mode == "revoke":
         print("已撤销设备: " + device_name + "（" + device_id + "）")
     else:
         print("设备已撤销")
+elif mode == "delete":
+    if not isinstance(result, dict):
+        print("pigeon-pair: 本机配对管理返回了无法识别的响应", file=sys.stderr)
+        sys.exit(1)
+    device_id = str(result.get("id") or "")
+    if not result.get("deleted") or not device_id:
+        print("pigeon-pair: 返回结果未确认设备已删除", file=sys.stderr)
+        sys.exit(1)
+    print("已删除已撤销设备：" + device_id)
+elif mode == "prune":
+    if not isinstance(result, dict):
+        print("pigeon-pair: 本机配对管理返回了无法识别的响应", file=sys.stderr)
+        sys.exit(1)
+    try:
+        deleted_count = int(result.get("deleted"))
+    except Exception:
+        print("pigeon-pair: 返回结果中没有有效的删除数量", file=sys.stderr)
+        sys.exit(1)
+    if deleted_count < 0:
+        print("pigeon-pair: 返回结果中没有有效的删除数量", file=sys.stderr)
+        sys.exit(1)
+    print("已清空已撤销记录：" + str(deleted_count) + " 条")
 else:
     print("pigeon-pair: 未知输出模式", file=sys.stderr)
     sys.exit(1)
@@ -473,5 +522,13 @@ case "$mode" in
   revoke)
     "$bin" admin revoke-device --socket "$socket" --device-id "$revoke_id" 2>&1 \
       | python3 -c "$PY_HELPER" revoke
+    ;;
+  delete)
+    "$bin" admin delete-device --socket "$socket" --device-id "$delete_id" 2>&1 \
+      | python3 -c "$PY_HELPER" delete
+    ;;
+  prune)
+    "$bin" admin prune-revoked-devices --socket "$socket" 2>&1 \
+      | python3 -c "$PY_HELPER" prune
     ;;
 esac

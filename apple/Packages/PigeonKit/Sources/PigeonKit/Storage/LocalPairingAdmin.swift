@@ -123,6 +123,23 @@ public enum LocalPairingAdminParser {
         return try payload.model()
     }
 
+    public static func parseDeleteDevice(from data: Data) throws -> String {
+        let payload = try decodeResult(DeleteDevicePayload.self, from: data)
+        let trimmedID = payload.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard payload.deleted, !trimmedID.isEmpty else {
+            throw LocalPairingAdminError.invalidResponse
+        }
+        return trimmedID
+    }
+
+    public static func parsePruneRevokedDevices(from data: Data) throws -> Int {
+        let payload = try decodeResult(PruneRevokedDevicesPayload.self, from: data)
+        guard payload.deleted >= 0 else {
+            throw LocalPairingAdminError.invalidResponse
+        }
+        return payload.deleted
+    }
+
     /// Parses an `ok: false` admin envelope into a typed error. Returns nil
     /// when the data is not an error envelope.
     public static func parseFailure(_ data: Data) throws -> LocalPairingAdminError? {
@@ -254,6 +271,15 @@ private struct DevicePayload: Decodable {
     }
 }
 
+private struct DeleteDevicePayload: Decodable {
+    let id: String
+    let deleted: Bool
+}
+
+private struct PruneRevokedDevicesPayload: Decodable {
+    let deleted: Int
+}
+
 private func normalizedOptional(_ value: String?) -> String? {
     guard let value else { return nil }
     let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -344,6 +370,36 @@ public struct LocalPairingAdminClient: Sendable {
         )
         return try parseOutput(raw) { data in
             try LocalPairingAdminParser.parseRevokedDevice(data)
+        }
+    }
+
+    public func deleteDevice(id: String) async throws {
+        let trimmedID = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedID.isEmpty else {
+            throw LocalPairingAdminError.invalidDeviceID
+        }
+        let binary = try requireBinary()
+        let raw = try await runProcess(
+            executable: binary,
+            arguments: [
+                "admin", "delete-device",
+                "--socket", socketURL.path,
+                "--device-id", trimmedID,
+            ]
+        )
+        _ = try parseOutput(raw) { data in
+            try LocalPairingAdminParser.parseDeleteDevice(from: data)
+        }
+    }
+
+    public func pruneRevokedDevices() async throws -> Int {
+        let binary = try requireBinary()
+        let raw = try await runProcess(
+            executable: binary,
+            arguments: ["admin", "prune-revoked-devices", "--socket", socketURL.path]
+        )
+        return try parseOutput(raw) { data in
+            try LocalPairingAdminParser.parsePruneRevokedDevices(from: data)
         }
     }
 

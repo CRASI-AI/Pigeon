@@ -24,6 +24,15 @@ type CreatePairingInput struct {
 	Platform   string `json:"platform,omitempty"`
 }
 
+type DeleteDeviceResult struct {
+	ID      string `json:"id"`
+	Deleted bool   `json:"deleted"`
+}
+
+type PruneRevokedDevicesResult struct {
+	Deleted int64 `json:"deleted"`
+}
+
 func hashSecret(secret string) string {
 	sum := sha256.Sum256([]byte(secret))
 	return hex.EncodeToString(sum[:])
@@ -261,6 +270,67 @@ func (h *Hub) RevokeDevice(ctx context.Context, id string) (protocol.DeviceView,
 	}
 	h.notify.Broadcast()
 	return deviceView(d), nil
+}
+
+// DeleteRevokedDevice removes one already-revoked device row. Active devices
+// and unknown ids are rejected so deletion can never silently bypass the
+// explicit revocation step.
+func (h *Hub) DeleteRevokedDevice(ctx context.Context, id string) (DeleteDeviceResult, error) {
+	if !protocol.IsSafeRef(id, 128) {
+		return DeleteDeviceResult{}, protocol.E(protocol.CodeInvalidArgument, "device_id is required")
+	}
+	h.cmdMu.Lock()
+	defer h.cmdMu.Unlock()
+	var out DeleteDeviceResult
+	err := h.st.Write(ctx, func(q *store.Queries) error {
+		d, e := q.GetDevice(ctx, id)
+		if errors.Is(e, store.ErrNotFound) {
+			return protocol.E(protocol.CodeNotFound, "device not found")
+		}
+		if e != nil {
+			return e
+		}
+		if d.RevokedAt == 0 {
+			return protocol.E("CONFLICT", "active device must be revoked before deletion")
+		}
+		deleted, e := q.DeleteRevokedDevice(ctx, id)
+		if e != nil {
+			return e
+		}
+		if !deleted {
+			return protocol.E(protocol.CodeNotFound, "device not found")
+		}
+		out = DeleteDeviceResult{ID: id, Deleted: true}
+		return nil
+	})
+	if err != nil {
+		return DeleteDeviceResult{}, err
+	}
+	h.notify.Broadcast()
+	return out, nil
+}
+
+// PruneRevokedDevices removes every revoked device row without touching active
+// devices or any mission/message/operation history.
+func (h *Hub) PruneRevokedDevices(ctx context.Context) (PruneRevokedDevicesResult, error) {
+	h.cmdMu.Lock()
+	defer h.cmdMu.Unlock()
+	var out PruneRevokedDevicesResult
+	err := h.st.Write(ctx, func(q *store.Queries) error {
+		deleted, e := q.PruneRevokedDevices(ctx)
+		if e != nil {
+			return e
+		}
+		out = PruneRevokedDevicesResult{Deleted: deleted}
+		return nil
+	})
+	if err != nil {
+		return PruneRevokedDevicesResult{}, err
+	}
+	if out.Deleted > 0 {
+		h.notify.Broadcast()
+	}
+	return out, nil
 }
 
 // SetDeviceRevokedHandler installs the single API revocation hook. It is

@@ -48,7 +48,8 @@ Usage:
       Start the stateless stdio MCP server. Capability token is read from PIGEON_TOKEN.
   pigeond admin <command> --socket <path> [flags]
       Commands: create-mission, create-run, attach-observe, pair, devices,
-      revoke-device, update-device-apns, decide, stop, rearm, report, reload.
+      revoke-device, delete-device, prune-revoked-devices, update-device-apns,
+      decide, stop, rearm, report, reload.
       Run "pigeond admin help" for flags.
 
 Commands:
@@ -76,6 +77,10 @@ Usage:
       List paired devices without token material.
   pigeond admin revoke-device --socket <path> --device-id <id>
       Revoke one device; its active WebSocket is dropped promptly.
+  pigeond admin delete-device --socket <path> --device-id <id>
+      Delete one already-revoked device row; active devices are rejected.
+  pigeond admin prune-revoked-devices --socket <path>
+      Delete all revoked device rows while keeping active devices.
   pigeond admin update-device-apns --socket <path> --device-id <id> --apns-token <token>
       Store/clear the APNs token (no push is sent in Wave 2).
   pigeond admin decide --socket <path> --gate-id <id> --expected-rev <n> --subject <sha256> --decision approve|reject [--msg-id <id>] [--reply-text <text>] [--selected-option <text>] [--decider-id <id>]
@@ -671,6 +676,10 @@ func runAdmin(args []string) error {
 		return adminDevices(rest)
 	case "revoke-device":
 		return adminRevokeDevice(rest)
+	case "delete-device":
+		return adminDeleteDevice(rest)
+	case "prune-revoked-devices":
+		return adminPruneRevokedDevices(rest)
 	case "update-device-apns":
 		return adminUpdateDeviceAPNS(rest)
 	case "decide":
@@ -1089,6 +1098,53 @@ func adminRevokeDevice(args []string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	out, err := hub.RevokeDevice(ctx, *deviceID)
+	return printLocalAdmin(out, err)
+}
+
+func adminDeleteDevice(args []string) error {
+	fs := newFlagSet("pigeond admin delete-device", adminUsage)
+	socket := fs.String("socket", "", "pigeond UDS socket (required)")
+	deviceID := fs.String("device-id", "", "already-revoked device id to delete (required)")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if fs.NArg() != 0 || *socket == "" || *deviceID == "" {
+		return errors.New("delete-device requires --socket and --device-id")
+	}
+	hub, closeHub, err := localAdminHub(*socket)
+	if err != nil {
+		return err
+	}
+	defer closeHub()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	out, err := hub.DeleteRevokedDevice(ctx, *deviceID)
+	return printLocalAdmin(out, err)
+}
+
+func adminPruneRevokedDevices(args []string) error {
+	fs := newFlagSet("pigeond admin prune-revoked-devices", adminUsage)
+	socket := fs.String("socket", "", "pigeond UDS socket (required)")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if fs.NArg() != 0 || *socket == "" {
+		return errors.New("prune-revoked-devices requires --socket")
+	}
+	hub, closeHub, err := localAdminHub(*socket)
+	if err != nil {
+		return err
+	}
+	defer closeHub()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	out, err := hub.PruneRevokedDevices(ctx)
 	return printLocalAdmin(out, err)
 }
 
