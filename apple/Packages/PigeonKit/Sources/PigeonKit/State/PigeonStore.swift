@@ -83,6 +83,8 @@ public final class PigeonStore: ObservableObject {
     @Published public private(set) var notificationPermission: NotificationPermissionState = .notDetermined
     @Published public private(set) var pendingNavigationMissionID: String?
     @Published public private(set) var appearancePreference: PigeonAppearancePreference = .system
+    @Published public private(set) var loadedMessageMissionIDs: Set<String> = []
+    public private(set) var isBootstrapping = false
 
     /// APNs device token material lives in memory only. It is never written
     /// to UserDefaults, the Keychain, a log line, an error message or the UI.
@@ -99,6 +101,7 @@ public final class PigeonStore: ObservableObject {
     private let apnsTokenTransportFactory: (URL, String) -> any PigeonHTTPTransport
     private var syncTask: Task<Void, Never>?
     private var generation: UInt64 = 0
+    private var messageLoadCounts: [String: Int] = [:]
 
     /// Installed by the app target's APNs bridge. The store itself only holds
     /// the permission enum, so the package stays free of platform app APIs.
@@ -147,6 +150,14 @@ public final class PigeonStore: ObservableObject {
 
     public func messages(for missionID: String) -> [MessageView] {
         state.messagesByMission[missionID] ?? []
+    }
+
+    public func hasLoadedMessages(for missionID: String) -> Bool {
+        loadedMessageMissionIDs.contains(missionID)
+    }
+
+    public func isLoadingMessages(for missionID: String) -> Bool {
+        (messageLoadCounts[missionID] ?? 0) > 0
     }
 
     public func sessions(for missionID: String) -> [SessionSnapshot] {
@@ -317,6 +328,9 @@ public final class PigeonStore: ObservableObject {
             engineCatalog = [:]
             engineCatalogError = nil
             imageDataCache = [:]
+            loadedMessageMissionIDs.removeAll()
+            messageLoadCounts.removeAll()
+            isBootstrapping = false
             workspaceTelemetryByKey = [:]
             workspaceTelemetryError = nil
             lastSyncedAt = nil
@@ -366,6 +380,9 @@ public final class PigeonStore: ObservableObject {
         workspaceTelemetryError = nil
         sessionHistoryError = nil
         pendingNavigationMissionID = nil
+        loadedMessageMissionIDs.removeAll()
+        messageLoadCounts.removeAll()
+        isBootstrapping = false
         uploadedAPNSToken = nil
         connectionState = .unpaired
     }
@@ -375,6 +392,10 @@ public final class PigeonStore: ObservableObject {
     public func resumeFromForeground() async {
         guard connectionState == .online || connectionState == .offline || connectionState == .connecting else { return }
         guard serverURL != nil, (http.bearerToken ?? "").isEmpty == false else { return }
+        // A foreground resume must not cancel a bootstrap that is already
+        // fetching the snapshot/message history. Let that single hydration
+        // finish so a push target's first message fetch is never dropped.
+        if isBootstrapping { return }
         if state.control == nil {
             startSyncLoop()
             return
@@ -519,13 +540,14 @@ public final class PigeonStore: ObservableObject {
                     try await bootstrapOnce()
                 } else {
                     if connectionState == .offline { connectionState = .connecting }
+                    try await loadMissingMissionMessages()
                     try await catchUpEventsOnce()
                 }
                 if Task.isCancelled || myGeneration != generation { return }
                 let reset = try await consumeWebSocket()
                 if Task.isCancelled || myGeneration != generation { return }
                 if reset {
-                    state = PigeonState()
+                    handleStreamReset()
                     attempt = 0
                     continue
                 }
@@ -534,7 +556,7 @@ public final class PigeonStore: ObservableObject {
             } catch is StreamResetSignal {
                 // stream_id changed: drop everything and redo snapshot ->
                 // message history -> WS from the very top.
-                state = PigeonState()
+                handleStreamReset()
                 attempt = 0
                 continue
             } catch is CancellationError {
@@ -567,14 +589,31 @@ public final class PigeonStore: ObservableObject {
         if connectionState == .revoked || connectionState == .unpaired || serverURL == nil {
             throw CancellationError()
         }
+        let bootstrapGeneration = generation
+        isBootstrapping = true
+        defer {
+            if generation == bootstrapGeneration {
+                isBootstrapping = false
+            }
+        }
         connectionState = .connecting
         let snapshot = try await http.snapshot()
         try Task.checkCancellation()
-        _ = PigeonReducer.apply(snapshot: snapshot, to: &state)
-        for mission in snapshot.missions {
-            let list = try await http.messages(missionID: mission.id, limit: 100)
+        let hadSnapshot = state.control != nil
+        let priorHighWater = state.highWater
+        let effects = PigeonReducer.apply(snapshot: snapshot, to: &state)
+        if effects.streamReset {
+            loadedMessageMissionIDs.removeAll()
+        }
+        if !hadSnapshot {
+            state.highWater = max(state.highWater, priorHighWater)
+            state.cursor = snapshot.highWater
+        }
+        let missionIDs = prioritizedMissionIDs(snapshot.missions.map(\.id))
+        for missionID in missionIDs {
             try Task.checkCancellation()
-            _ = PigeonReducer.apply(messageList: list, to: &state)
+            if loadedMessageMissionIDs.contains(missionID) { continue }
+            try await loadMessages(missionID: missionID)
         }
         lastSyncedAt = Date()
         lastErrorMessage = nil
@@ -593,8 +632,7 @@ public final class PigeonStore: ObservableObject {
             let batch = try await http.events(after: after, limit: 200)
             try Task.checkCancellation()
             if batch.streamID != state.streamID {
-                ws.cancel()
-                state = PigeonState()
+                handleStreamReset()
                 throw StreamResetSignal()
             }
             let effects = PigeonReducer.apply(
@@ -602,8 +640,7 @@ public final class PigeonStore: ObservableObject {
                 highWater: batch.highWater, to: &state
             )
             if effects.streamReset {
-                ws.cancel()
-                state = PigeonState()
+                handleStreamReset()
                 throw StreamResetSignal()
             }
             try await handle(effects)
@@ -631,21 +668,87 @@ public final class PigeonStore: ObservableObject {
     private func refreshSnapshotKeepingCursor() async throws {
         let snapshot = try await http.snapshot()
         guard snapshot.streamID == state.streamID else {
-            ws.cancel()
-            state = PigeonState()
+            handleStreamReset()
             throw StreamResetSignal()
         }
         _ = PigeonReducer.apply(snapshot: snapshot, to: &state)
     }
 
     private func refreshMessages(missionID: String) async throws {
+        try await loadMessages(missionID: missionID)
+    }
+
+    private func prioritizedMissionIDs(_ ids: [String]) -> [String] {
+        guard let target = pendingNavigationMissionID, ids.contains(target) else { return ids }
+        var ordered = [target]
+        ordered.append(contentsOf: ids.filter { missionID in missionID != target })
+        return ordered
+    }
+
+    private func loadMissingMissionMessages() async throws {
+        let missing = state.missions.map(\.id).filter { missionID in
+            !loadedMessageMissionIDs.contains(missionID) && !isLoadingMessages(for: missionID)
+        }
+        for missionID in prioritizedMissionIDs(missing) {
+            try Task.checkCancellation()
+            try await loadMessages(missionID: missionID)
+        }
+    }
+
+    private func beginMessageLoad(_ missionID: String) {
+        messageLoadCounts[missionID, default: 0] += 1
+    }
+
+    private func endMessageLoad(_ missionID: String) {
+        let next = (messageLoadCounts[missionID] ?? 1) - 1
+        if next > 0 {
+            messageLoadCounts[missionID] = next
+        } else {
+            messageLoadCounts.removeValue(forKey: missionID)
+        }
+    }
+
+    private func loadMessages(missionID: String) async throws {
+        beginMessageLoad(missionID)
+        defer { endMessageLoad(missionID) }
+        let expectedStreamID = state.streamID
         let list = try await http.messages(missionID: missionID, limit: 100)
-        guard list.streamID == state.streamID else {
-            ws.cancel()
-            state = PigeonState()
+        try Task.checkCancellation()
+        guard expectedStreamID.isEmpty || list.streamID == expectedStreamID,
+              state.streamID.isEmpty || list.streamID == state.streamID else {
+            handleStreamReset()
             throw StreamResetSignal()
         }
+        if state.control != nil, !state.missions.contains(where: { mission in mission.id == missionID }) {
+            return
+        }
         _ = PigeonReducer.apply(messageList: list, to: &state)
+        loadedMessageMissionIDs.insert(missionID)
+    }
+
+    public func ensureMessagesLoaded(missionID: String) async {
+        let trimmed = missionID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        guard connectionState != .unpaired, connectionState != .revoked,
+              serverURL != nil, (http.bearerToken ?? "").isEmpty == false else { return }
+        guard !loadedMessageMissionIDs.contains(trimmed), !isLoadingMessages(for: trimmed) else { return }
+        do {
+            try await loadMessages(missionID: trimmed)
+        } catch is CancellationError {
+            return
+        } catch let error as PigeonClientError where error.isUnauthorized {
+            handleUnauthorized()
+        } catch is StreamResetSignal {
+            return
+        } catch {
+            lastErrorMessage = Self.message(for: error)
+        }
+    }
+
+    private func handleStreamReset() {
+        ws.cancel()
+        state = PigeonState()
+        loadedMessageMissionIDs.removeAll()
     }
 
     /// Returns true when a stream_id change requires a fresh snapshot.
@@ -708,6 +811,9 @@ public final class PigeonStore: ObservableObject {
         engineCatalogError = nil
         imageDataCache = [:]
         pendingNavigationMissionID = nil
+        loadedMessageMissionIDs.removeAll()
+        messageLoadCounts.removeAll()
+        isBootstrapping = false
         uploadedAPNSToken = nil
         connectionState = .revoked
         lastErrorMessage = "设备已被撤销或未授权（401）：已清空本地 Token 并断开连接，请重新配对。"
@@ -889,6 +995,7 @@ public final class PigeonStore: ObservableObject {
                 entry.value.missionID != deletedID
             }
             missionTelemetryByMission.removeValue(forKey: deletedID)
+            loadedMessageMissionIDs.remove(deletedID)
             if pendingNavigationMissionID == deletedID {
                 pendingNavigationMissionID = nil
             }

@@ -25,6 +25,9 @@ type AgyRunner struct {
 	// It is only ever read from; tests point it at a private fixture instead
 	// of the host's real desktop store.
 	DesktopBrainDir string
+	// ResolveModel maps a catalog model plus effort to one exact CLI variant.
+	// The optional hook keeps tests and older callers on suffix normalization.
+	ResolveModel func(ctx context.Context, model, effort string) (string, string)
 }
 
 const (
@@ -66,11 +69,11 @@ func (r *AgyRunner) binary() string {
 // store first. A desktop session ID is never forwarded to --conversation;
 // doing so makes agy fail with "trajectory not found".
 func (r *AgyRunner) Arguments(spec DispatchSpec) ([]string, error) {
-	args, _, err := r.prepare(spec)
+	args, _, err := r.prepare(context.Background(), spec)
 	return args, err
 }
 
-func (r *AgyRunner) prepare(spec DispatchSpec) ([]string, agyResumeFallback, error) {
+func (r *AgyRunner) prepare(ctx context.Context, spec DispatchSpec) ([]string, agyResumeFallback, error) {
 	resumeID, fallback := r.resolveResume(spec.NativeSessionID)
 	if fallback == agyResumeDesktopOnly {
 		if summary := r.desktopContextSummary(spec.NativeSessionID); summary != "" {
@@ -80,11 +83,11 @@ func (r *AgyRunner) prepare(spec DispatchSpec) ([]string, agyResumeFallback, err
 			}
 		}
 	}
-	args, err := r.arguments(spec, resumeID)
+	args, err := r.arguments(ctx, spec, resumeID)
 	return args, fallback, err
 }
 
-func (r *AgyRunner) arguments(spec DispatchSpec, resumeID string) ([]string, error) {
+func (r *AgyRunner) arguments(ctx context.Context, spec DispatchSpec, resumeID string) ([]string, error) {
 	prompt := strings.TrimSpace(spec.Prompt)
 	if prompt == "" {
 		return nil, errors.New("prompt is required")
@@ -112,10 +115,19 @@ func (r *AgyRunner) arguments(spec DispatchSpec, resumeID string) ([]string, err
 	case PermissionElevatedOnce:
 		args = append(args, "--mode", "auto")
 	}
-	if model := strings.TrimSpace(spec.Model); model != "" {
+	model := strings.TrimSpace(spec.Model)
+	effort := strings.TrimSpace(spec.ReasoningEffort)
+	if r.ResolveModel != nil {
+		model, effort = r.ResolveModel(ctx, model, effort)
+	} else {
+		model, effort = normalizeAgyModelEffort(model, effort)
+	}
+	model = strings.TrimSpace(model)
+	effort = strings.TrimSpace(effort)
+	if model != "" {
 		args = append(args, "--model", model)
 	}
-	if effort := strings.TrimSpace(spec.ReasoningEffort); effort != "" {
+	if effort != "" {
 		args = append(args, "--effort", effort)
 	}
 	if resumeID != "" {
@@ -157,7 +169,7 @@ func dispatchPromptWithImages(prompt string, paths []string, intro string) strin
 
 func (r *AgyRunner) Run(ctx context.Context, spec DispatchSpec, sink EventSink) (RunOutcome, error) {
 	outcome := RunOutcome{}
-	args, fallback, err := r.prepare(spec)
+	args, fallback, err := r.prepare(ctx, spec)
 	if err != nil {
 		sink.OnFailed("INVALID_SPEC", err.Error())
 		return outcome, err

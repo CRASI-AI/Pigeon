@@ -11,6 +11,46 @@ import (
 	"pigeon/internal/protocol"
 )
 
+const agyModelsFixture = `gemini-4-neon-high	Gemini Neon (High)
+gemini-4-neon-xhigh	Gemini Neon (XHigh)
+gemini-4-neon-medium	Gemini Neon (Medium)
+gemini-4-neon-low	Gemini Neon (Low)
+gemini-4-carbon-medium	Gemini Carbon (Medium)
+gemini-4-carbon-high	Gemini Carbon (High)
+gemini-4-carbon-low	Gemini Carbon (Low)
+gemini-helium-high	Gemini Helium (High)
+gemini-helium-xhigh	Gemini Helium (XHigh)
+gemini-helium-medium	Gemini Helium (Medium)
+gemini-helium-low	Gemini Helium (Low)
+gemini-4-hydrogen-high	Gemini Hydrogen (High)
+gemini-4-hydrogen-xhigh	Gemini Hydrogen (XHigh)
+gemini-4-hydrogen-medium	Gemini Hydrogen (Medium)
+gemini-4-hydrogen-low	Gemini Hydrogen (Low)
+gemini-pro-orchestrator-neon	Orchestrator (Neon)
+gemini-pro-orchestrator	Orchestrator (Carbon)
+claude-opus-5-5-low	Claude Opus 5.5 (Low)
+claude-opus-5-5-medium	Claude Opus 5.5 (Medium)
+claude-opus-5-5-high	Claude Opus 5.5 (High)
+claude-sonnet-5-5-low	Claude Sonnet 5.5 (Low)
+claude-sonnet-5-5-medium	Claude Sonnet 5.5 (Medium)
+claude-sonnet-5-5-high	Claude Sonnet 5.5 (High)
+`
+
+func newAgyModelsCatalogProvider(t *testing.T) *CatalogProvider {
+	t.Helper()
+	base := t.TempDir()
+	provider := NewCatalogProvider(CatalogOptions{
+		AgyBin:            "agy",
+		CodexCachePath:    filepath.Join(base, "missing-codex.json"),
+		MiniMaxConfigPath: filepath.Join(base, "missing-minimax.yaml"),
+	})
+	provider.runAgyModels = func(context.Context, string, string) ([]byte, error) {
+		return []byte(agyModelsFixture), nil
+	}
+	_ = provider.Catalog(context.Background(), false)
+	return provider
+}
+
 func writeCatalogFixture(t *testing.T, dir, name, content string) string {
 	t.Helper()
 	path := filepath.Join(dir, name)
@@ -182,5 +222,96 @@ func TestCatalogRejectsOversizedAndMalformedConfigFiles(t *testing.T) {
 				t.Fatalf("empty minimax catalog = %+v", entry)
 			}
 		}
+	}
+}
+
+func TestParseAgyModelsMergesReasoningVariants(t *testing.T) {
+	models := parseAgyModels([]byte(agyModelsFixture))
+	if len(models) != 8 {
+		t.Fatalf("merged agy models = %d: %+v", len(models), models)
+	}
+	byID := make(map[string]protocol.EngineModelOption, len(models))
+	for _, model := range models {
+		byID[model.ID] = model
+	}
+	checks := []struct {
+		id          string
+		display     string
+		defaultVal  string
+		efforts     string
+		noEffortSet bool
+	}{
+		{"gemini-4-neon", "Gemini Neon", "high", "low,medium,high,xhigh", false},
+		{"gemini-4-carbon", "Gemini Carbon", "medium", "low,medium,high", false},
+		{"gemini-helium", "Gemini Helium", "high", "low,medium,high,xhigh", false},
+		{"gemini-4-hydrogen", "Gemini Hydrogen", "high", "low,medium,high,xhigh", false},
+		{"claude-opus-5-5", "Claude Opus 5.5", "low", "low,medium,high", false},
+		{"claude-sonnet-5-5", "Claude Sonnet 5.5", "low", "low,medium,high", false},
+		{"gemini-pro-orchestrator-neon", "Orchestrator (Neon)", "", "", true},
+		{"gemini-pro-orchestrator", "Orchestrator (Carbon)", "", "", true},
+	}
+	for _, check := range checks {
+		model, ok := byID[check.id]
+		if !ok {
+			t.Fatalf("missing merged agy model %q", check.id)
+		}
+		if model.DisplayName != check.display || model.DefaultEffort != check.defaultVal ||
+			strings.Join(model.Efforts, ",") != check.efforts {
+			t.Fatalf("agy model %q = %+v", check.id, model)
+		}
+		if check.noEffortSet && (model.Efforts == nil || len(model.Efforts) != 0) {
+			t.Fatalf("independent agy model %q must expose non-nil empty efforts: %#v", check.id, model.Efforts)
+		}
+	}
+
+	provider := newAgyModelsCatalogProvider(t)
+	catalog := provider.Catalog(context.Background(), false)
+	for _, entry := range catalog.Engines {
+		if entry.Provider != "agy" {
+			continue
+		}
+		for _, model := range entry.Models {
+			if model.ID == "gemini-pro-orchestrator-neon" &&
+				(model.Efforts == nil || len(model.Efforts) != 0) {
+				t.Fatalf("catalog clone lost explicit empty efforts: %#v", model.Efforts)
+			}
+		}
+	}
+}
+
+func TestResolveAgyModelVariantCombinations(t *testing.T) {
+	provider := newAgyModelsCatalogProvider(t)
+	cases := []struct {
+		name       string
+		model      string
+		effort     string
+		wantModel  string
+		wantEffort string
+	}{
+		{"base plus requested effort", "gemini-4-neon", "xhigh", "gemini-4-neon-xhigh", ""},
+		{"base plus default effort", "gemini-4-neon", "", "gemini-4-neon-high", ""},
+		{"old suffixed variant plus new effort", "gemini-4-neon-high", "xhigh", "gemini-4-neon-xhigh", ""},
+		{"independent model ignores effort", "gemini-pro-orchestrator-neon", "high", "gemini-pro-orchestrator-neon", ""},
+		{"empty model keeps effort", "", "medium", "", "medium"},
+		{"unsupported effort falls back to family default", "gemini-4-carbon", "max", "gemini-4-carbon-medium", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			model, effort := provider.ResolveAgyModelVariant(
+				context.Background(), tc.model, tc.effort,
+			)
+			if model != tc.wantModel || effort != tc.wantEffort {
+				t.Fatalf("ResolveAgyModelVariant(%q, %q) = (%q, %q), want (%q, %q)",
+					tc.model, tc.effort, model, effort, tc.wantModel, tc.wantEffort)
+			}
+		})
+	}
+
+	offline := NewCatalogProvider(CatalogOptions{})
+	model, effort := offline.ResolveAgyModelVariant(
+		context.Background(), "gemini-4-neon-high", "xhigh",
+	)
+	if model != "gemini-4-neon-xhigh" || effort != "" {
+		t.Fatalf("offline suffix normalization = (%q, %q)", model, effort)
 	}
 }

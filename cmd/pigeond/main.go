@@ -274,7 +274,6 @@ External execution binary overrides: --codex-bin, --agy-bin, --dsh-bin and
 		AgyProxyURL: strings.TrimSpace(*agyProxy),
 	})
 	runnerManager.Register(adapter.NewCodexRunner(*codexBin))
-	runnerManager.Register(adapter.NewAgyRunner(*agyBin))
 	runnerManager.Register(adapter.NewDSHRunner(*dshBin))
 	runnerManager.Register(adapter.NewMCodeRunner(*mcodeBin))
 	catalogProvider := adapter.NewCatalogProvider(adapter.CatalogOptions{
@@ -282,6 +281,9 @@ External execution binary overrides: --codex-bin, --agy-bin, --dsh-bin and
 		AgyProxyURL:       strings.TrimSpace(*agyProxy),
 		MiniMaxConfigPath: *mcodeConfigFile,
 	})
+	agyRunner := adapter.NewAgyRunner(*agyBin)
+	agyRunner.ResolveModel = catalogProvider.ResolveAgyModelVariant
+	runnerManager.Register(agyRunner)
 	catalogProvider.Warm(ctx)
 	if !runnerManager.Attach() {
 		_ = st.Close()

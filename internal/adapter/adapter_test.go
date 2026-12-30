@@ -346,6 +346,70 @@ func TestAgyArgumentsMapPermissionTierAndOptionalFlags(t *testing.T) {
 	}
 }
 
+func TestAgyArgumentsResolveModelVariantsWithoutConflictingEffort(t *testing.T) {
+	provider := newAgyModelsCatalogProvider(t)
+	cases := []struct {
+		name       string
+		model      string
+		effort     string
+		wantModel  string
+		wantEffort string
+	}{
+		{"base plus effort", "gemini-4-neon", "xhigh", "gemini-4-neon-xhigh", ""},
+		{"base default", "gemini-4-neon", "", "gemini-4-neon-high", ""},
+		{"old variant plus effort", "gemini-4-neon-high", "xhigh", "gemini-4-neon-xhigh", ""},
+		{"independent model", "gemini-pro-orchestrator-neon", "high", "gemini-pro-orchestrator-neon", ""},
+		{"empty model", "", "high", "", "high"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := NewAgyRunner("agy")
+			runner.CLIStoreDir = t.TempDir()
+			runner.ResolveModel = provider.ResolveAgyModelVariant
+			args, err := runner.Arguments(DispatchSpec{
+				PrimaryPath: t.TempDir(), Permission: PermissionWorkspace,
+				Prompt: "inspect", Model: tc.model, ReasoningEffort: tc.effort,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantModel == "" {
+				if indexOfArg(args, "--model") >= 0 {
+					t.Fatalf("empty model should not pass --model: %v", args)
+				}
+			} else if index := indexOfArg(args, "--model"); index < 0 ||
+				index+1 >= len(args) || args[index+1] != tc.wantModel {
+				t.Fatalf("resolved agy model %q missing: %v", tc.wantModel, args)
+			}
+			if tc.wantEffort == "" {
+				if indexOfArg(args, "--effort") >= 0 {
+					t.Fatalf("resolved agy variant must not pass --effort: %v", args)
+				}
+			} else if index := indexOfArg(args, "--effort"); index < 0 ||
+				index+1 >= len(args) || args[index+1] != tc.wantEffort {
+				t.Fatalf("resolved agy effort %q missing: %v", tc.wantEffort, args)
+			}
+		})
+	}
+
+	fallback := NewAgyRunner("agy")
+	fallback.CLIStoreDir = t.TempDir()
+	args, err := fallback.Arguments(DispatchSpec{
+		PrimaryPath: t.TempDir(), Permission: PermissionWorkspace,
+		Prompt: "inspect", Model: "gemini-4-neon-high", ReasoningEffort: "xhigh",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if index := indexOfArg(args, "--model"); index < 0 || index+1 >= len(args) ||
+		args[index+1] != "gemini-4-neon-xhigh" {
+		t.Fatalf("fallback suffix normalization missing: %v", args)
+	}
+	if indexOfArg(args, "--effort") >= 0 {
+		t.Fatalf("fallback normalized model must not pass --effort: %v", args)
+	}
+}
+
 func TestAgyArgumentsKeepConversationExclusiveOfProjectAndAttachFlagLikePrompts(t *testing.T) {
 	runner := NewAgyRunner("agy")
 	runner.CLIStoreDir = t.TempDir()

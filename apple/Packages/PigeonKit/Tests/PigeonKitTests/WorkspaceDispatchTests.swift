@@ -1,4 +1,5 @@
 import XCTest
+import CoreGraphics
 @testable import PigeonKit
 
 @MainActor
@@ -2370,6 +2371,150 @@ final class WorkspaceDispatchTests: XCTestCase {
             in: "let value = 1", language: "text"
         )
         XCTAssertTrue(textTokens.allSatisfy { token in token.kind == .plain })
+    }
+
+    func testEffortOptionsRespectExplicitEmptyModelEfforts() async {
+        let catalog = EngineCatalog(engines: [
+            EngineCatalogEntry(
+                provider: "agy",
+                supportsModel: true,
+                supportsEffort: true,
+                supportsImages: true,
+                defaultEfforts: ["none", "low", "medium", "high", "xhigh", "max"],
+                models: [
+                    EngineModelOption(
+                        id: "gemini-4-neon", displayName: "Gemini Neon",
+                        defaultEffort: "high",
+                        efforts: ["low", "medium", "high", "xhigh"]
+                    ),
+                    EngineModelOption(
+                        id: "gemini-pro-orchestrator-neon",
+                        displayName: "Orchestrator (Neon)",
+                        efforts: []
+                    ),
+                ]
+            )
+        ])
+        let http = CatalogHTTPTransport(catalog: catalog)
+        http.inner.snapshotHandler = { Fixtures.snapshot() }
+        http.inner.messagesHandler = { missionID, _ in
+            Fixtures.emptyMessageList(missionID: missionID)
+        }
+        http.inner.eventsHandler = { after, _ in Fixtures.emptyEvents(after: after) }
+        http.inner.quotasHandler = { Fixtures.emptyQuotaList() }
+        let ws = FakeWSStreaming()
+        let (stream, continuation) = AsyncThrowingStream<PigeonWSFrame, Error>.makeStream()
+        continuation.yield(helloFrame())
+        ws.queued = [stream]
+        let store = PigeonStore(
+            http: http, ws: ws,
+            tokenStore: InMemoryTokenStore(initial: "token-catalog-effort"),
+            profileStore: InMemoryProfileStore(baseURL: baseURL, device: device())
+        )
+        await store.restore()
+        let catalogLoaded = await waitFor {
+            store.engineCatalogEntry(for: "agy") != nil
+        }
+        XCTAssertTrue(catalogLoaded)
+
+        let role = RoleProfile(
+            slot: "executor", displayName: "执行", providerKind: "agy"
+        )
+        let view = MissionChatView(store: store, missionID: "mis_alpha")
+        XCTAssertEqual(
+            view.effortOptions(for: role, modelID: "gemini-pro-orchestrator-neon"),
+            []
+        )
+        XCTAssertEqual(
+            view.effortOptions(for: role, modelID: "gemini-4-neon"),
+            ["low", "medium", "high", "xhigh"]
+        )
+        XCTAssertEqual(
+            view.effortOptions(for: role, modelID: nil),
+            ["none", "low", "medium", "high", "xhigh", "max"]
+        )
+
+        continuation.finish()
+        store.unpairLocal()
+    }
+
+    func testIPadSidebarWidthClampBoundaries() {
+        XCTAssertEqual(
+            clampIPadSidebarWidth(290, containerWidth: 1024), 290, accuracy: 0.001
+        )
+        XCTAssertEqual(
+            clampIPadSidebarWidth(100, containerWidth: 1024), 220, accuracy: 0.001
+        )
+        XCTAssertEqual(
+            clampIPadSidebarWidth(600, containerWidth: 1366), 420, accuracy: 0.001
+        )
+        XCTAssertEqual(
+            clampIPadSidebarWidth(300, containerWidth: 400), 260, accuracy: 0.001
+        )
+        XCTAssertEqual(
+            clampIPadSidebarWidth(-100, containerWidth: 1024), 220, accuracy: 0.001
+        )
+        XCTAssertEqual(
+            clampIPadSidebarWidth(10_000, containerWidth: 2000), 420, accuracy: 0.001
+        )
+        XCTAssertEqual(
+            clampIPadSidebarWidth(100, containerWidth: 200), 220, accuracy: 0.001
+        )
+    }
+}
+
+private final class CatalogHTTPTransport: PigeonHTTPTransport {
+    let inner = FakeHTTPTransport()
+    let catalog: EngineCatalog
+
+    init(catalog: EngineCatalog) {
+        self.catalog = catalog
+    }
+
+    var baseURL: URL? {
+        get { inner.baseURL }
+        set { inner.baseURL = newValue }
+    }
+
+    var bearerToken: String? {
+        get { inner.bearerToken }
+        set { inner.bearerToken = newValue }
+    }
+
+    func snapshot() async throws -> PigeonSnapshot {
+        try await inner.snapshot()
+    }
+
+    func events(after: Int64, limit: Int) async throws -> EventsBatch {
+        try await inner.events(after: after, limit: limit)
+    }
+
+    func messages(missionID: String, limit: Int) async throws -> MessageList {
+        try await inner.messages(missionID: missionID, limit: limit)
+    }
+
+    func artifactPreview(artifactID: String, maxBytes: Int?) async throws -> ArtifactPreview {
+        try await inner.artifactPreview(artifactID: artifactID, maxBytes: maxBytes)
+    }
+
+    func quotas() async throws -> QuotaList {
+        try await inner.quotas()
+    }
+
+    func fetchEngineCatalog(refresh: Bool) async throws -> EngineCatalog {
+        catalog
+    }
+
+    func command(_ command: DeviceCommand) async throws -> CommandResponse {
+        try await inner.command(command)
+    }
+
+    func stop(reason: String, msgID: String) async throws -> StopResponse {
+        try await inner.stop(reason: reason, msgID: msgID)
+    }
+
+    func pairComplete(code: String, name: String, platform: String) async throws -> PairCompleteResponse {
+        try await inner.pairComplete(code: code, name: name, platform: platform)
     }
 }
 

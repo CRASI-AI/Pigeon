@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -165,13 +166,22 @@ func cloneCatalog(in protocol.EngineCatalog) protocol.EngineCatalog {
 	out.Engines = make([]protocol.EngineCatalogEntry, len(in.Engines))
 	for i, engine := range in.Engines {
 		out.Engines[i] = engine
-		out.Engines[i].DefaultEfforts = append([]string(nil), engine.DefaultEfforts...)
+		out.Engines[i].DefaultEfforts = cloneStringsPreserveNil(engine.DefaultEfforts)
 		out.Engines[i].Models = make([]protocol.EngineModelOption, len(engine.Models))
 		for j, model := range engine.Models {
 			out.Engines[i].Models[j] = model
-			out.Engines[i].Models[j].Efforts = append([]string(nil), model.Efforts...)
+			out.Engines[i].Models[j].Efforts = cloneStringsPreserveNil(model.Efforts)
 		}
 	}
+	return out
+}
+
+func cloneStringsPreserveNil(in []string) []string {
+	if in == nil {
+		return nil
+	}
+	out := make([]string, len(in))
+	copy(out, in)
 	return out
 }
 
@@ -253,9 +263,57 @@ func (p *CatalogProvider) defaultAgyModels(ctx context.Context, bin, proxyURL st
 	return append([]byte(nil), stdout.buf.Bytes()...), nil
 }
 
+var agyReasoningEfforts = []string{"none", "low", "medium", "high", "xhigh", "max"}
+
+func agyEffortRank(effort string) int {
+	effort = strings.ToLower(strings.TrimSpace(effort))
+	for index, candidate := range agyReasoningEfforts {
+		if effort == candidate {
+			return index
+		}
+	}
+	return len(agyReasoningEfforts)
+}
+
+func agyEffortSuffix(id string) (string, string, bool) {
+	lower := strings.ToLower(id)
+	for _, effort := range agyReasoningEfforts {
+		suffix := "-" + effort
+		if strings.HasSuffix(lower, suffix) && len(id) > len(suffix) {
+			return id[:len(id)-len(suffix)], effort, true
+		}
+	}
+	return "", "", false
+}
+
+func agyDisplayVariant(display string) (string, string, bool) {
+	trimmed := strings.TrimSpace(display)
+	lower := strings.ToLower(trimmed)
+	for _, effort := range agyReasoningEfforts {
+		suffix := " (" + effort + ")"
+		if strings.HasSuffix(lower, suffix) {
+			clean := strings.TrimSpace(trimmed[:len(trimmed)-len(suffix)])
+			if clean != "" {
+				return clean, effort, true
+			}
+		}
+	}
+	return "", "", false
+}
+
+func appendAgyEffort(efforts []string, effort string) []string {
+	for _, existing := range efforts {
+		if existing == effort {
+			return efforts
+		}
+	}
+	return append(efforts, effort)
+}
+
 func parseAgyModels(raw []byte) []protocol.EngineModelOption {
 	models := make([]protocol.EngineModelOption, 0)
-	seen := make(map[string]struct{})
+	modelIndex := make(map[string]int)
+	seenRawIDs := make(map[string]struct{})
 	for _, line := range strings.Split(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
@@ -270,16 +328,141 @@ func parseAgyModels(raw []byte) []protocol.EngineModelOption {
 		if id == "" || strings.ContainsAny(id, "\x00\r\n") {
 			continue
 		}
-		if _, exists := seen[id]; exists {
+		if _, exists := seenRawIDs[id]; exists {
 			continue
 		}
-		seen[id] = struct{}{}
+		seenRawIDs[id] = struct{}{}
 		if display == "" {
 			display = id
 		}
-		models = append(models, protocol.EngineModelOption{ID: id, DisplayName: display})
+
+		base, suffixEffort, hasSuffix := agyEffortSuffix(id)
+		cleanDisplay, displayEffort, hasDisplayEffort := agyDisplayVariant(display)
+		if hasSuffix && hasDisplayEffort && suffixEffort == displayEffort {
+			if index, exists := modelIndex[base]; exists {
+				models[index].Efforts = appendAgyEffort(models[index].Efforts, suffixEffort)
+				if models[index].DefaultEffort == "" {
+					models[index].DefaultEffort = suffixEffort
+					models[index].DisplayName = cleanDisplay
+				}
+				continue
+			}
+			modelIndex[base] = len(models)
+			models = append(models, protocol.EngineModelOption{
+				ID:            base,
+				DisplayName:   cleanDisplay,
+				DefaultEffort: suffixEffort,
+				Efforts:       []string{suffixEffort},
+			})
+			continue
+		}
+
+		if _, exists := modelIndex[id]; exists {
+			continue
+		}
+		modelIndex[id] = len(models)
+		models = append(models, protocol.EngineModelOption{
+			ID:          id,
+			DisplayName: display,
+			Efforts:     []string{},
+		})
+	}
+	for index := range models {
+		sort.SliceStable(models[index].Efforts, func(i, j int) bool {
+			return agyEffortRank(models[index].Efforts[i]) < agyEffortRank(models[index].Efforts[j])
+		})
 	}
 	return models
+}
+
+func (p *CatalogProvider) cachedAgyModels() ([]protocol.EngineModelOption, bool) {
+	if p == nil {
+		return nil, false
+	}
+	p.mu.RLock()
+	cached, hasCached := p.cached, !p.expiresAt.IsZero()
+	p.mu.RUnlock()
+	if !hasCached {
+		return nil, false
+	}
+	for _, entry := range cached.Engines {
+		if entry.Provider == "agy" {
+			return entry.Models, true
+		}
+	}
+	return nil, false
+}
+
+func agySelectedEffort(option protocol.EngineModelOption, requested string) string {
+	requested = strings.ToLower(strings.TrimSpace(requested))
+	if requested != "" {
+		for _, available := range option.Efforts {
+			if strings.EqualFold(available, requested) {
+				return available
+			}
+		}
+	}
+	fallback := strings.ToLower(strings.TrimSpace(option.DefaultEffort))
+	if fallback != "" {
+		return fallback
+	}
+	if len(option.Efforts) > 0 {
+		return option.Efforts[0]
+	}
+	return ""
+}
+
+func normalizeAgyModelEffort(model, effort string) (string, string) {
+	model = strings.TrimSpace(model)
+	effort = strings.TrimSpace(effort)
+	if model == "" {
+		return "", effort
+	}
+	if base, _, ok := agyEffortSuffix(model); ok {
+		if effort != "" {
+			return base + "-" + strings.ToLower(effort), ""
+		}
+		return model, ""
+	}
+	return model, effort
+}
+
+// ResolveAgyModelVariant maps a catalog base model plus a requested reasoning
+// effort to one exact CLI model variant. The CLI rejects combining a suffixed
+// model with --effort, so the resolved effort is always consumed here.
+func (p *CatalogProvider) ResolveAgyModelVariant(_ context.Context, model, effort string) (string, string) {
+	model = strings.TrimSpace(model)
+	effort = strings.TrimSpace(effort)
+	if model == "" {
+		return "", effort
+	}
+	if models, ok := p.cachedAgyModels(); ok {
+		for _, option := range models {
+			if option.ID != model {
+				continue
+			}
+			if len(option.Efforts) == 0 {
+				return model, ""
+			}
+			return model + "-" + agySelectedEffort(option, effort), ""
+		}
+		if base, _, ok := agyEffortSuffix(model); ok {
+			for _, option := range models {
+				if option.ID != base {
+					continue
+				}
+				if len(option.Efforts) == 0 {
+					return base, ""
+				}
+				selected := agySelectedEffort(option, effort)
+				if selected == "" {
+					return model, ""
+				}
+				return base + "-" + selected, ""
+			}
+		}
+	}
+	return normalizeAgyModelEffort(model, effort)
 }
 
 func readBoundedFile(path string, maxBytes int64) ([]byte, error) {

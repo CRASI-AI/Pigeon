@@ -62,6 +62,7 @@ struct MissionChatView: View {
     @State private var pendingImages: [PendingChatImage] = []
     @State private var modelSelections: [String: String] = [:]
     @State private var effortSelections: [String: String] = [:]
+    private let bottomAnchorID = "mission-chat-bottom-anchor"
     #if os(iOS)
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
     @State private var showingPhotoPicker = false
@@ -92,6 +93,10 @@ struct MissionChatView: View {
             from: store.messages(for: missionID),
             sessions: store.sessions(for: missionID)
         )
+    }
+
+    private var hasLoadedMessages: Bool {
+        store.hasLoadedMessages(for: missionID)
     }
 
     /// Re-fetch per-session telemetry whenever the active session set changes
@@ -295,6 +300,9 @@ struct MissionChatView: View {
                     )
                 }
             }
+        }
+        .task(id: missionID) {
+            await store.ensureMessagesLoaded(missionID: missionID)
         }
         .onChange(of: missionExists) { _, exists in
             if store.state.control != nil && !exists { dismissIfDeleted() }
@@ -662,10 +670,17 @@ struct MissionChatView: View {
                         #endif
                         LazyVStack(alignment: .leading, spacing: 14) {
                             if messages.isEmpty {
-                                Text("还没有消息。可以在下方发送第一条，或等待团队回复。")
-                                    .font(.callout)
-                                    .foregroundStyle(.secondary)
-                                    .padding(.vertical, 20)
+                                if hasLoadedMessages {
+                                    Text("还没有消息。可以在下方发送第一条，或等待团队回复。")
+                                        .font(.callout)
+                                        .foregroundStyle(.secondary)
+                                        .padding(.vertical, 20)
+                                } else {
+                                    ProgressView("正在加载消息…")
+                                        .font(.callout)
+                                        .foregroundStyle(.secondary)
+                                        .padding(.vertical, 20)
+                                }
                             }
                             ForEach(messages) { message in
                                 MessageRow(
@@ -684,6 +699,9 @@ struct MissionChatView: View {
                                 )
                                 .id(message.id)
                             }
+                            Color.clear
+                                .frame(height: 1)
+                                .id(bottomAnchorID)
                         }
                         .padding(12)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -693,17 +711,47 @@ struct MissionChatView: View {
                 #if os(iOS)
                 .scrollDismissesKeyboard(.interactively)
                 #endif
+                .defaultScrollAnchor(.bottom)
                 .onChange(of: messages.last?.id) { _, lastID in
-                    guard let lastID else { return }
-                    withAnimation(.easeOut(duration: 0.15)) {
-                        proxy.scrollTo(lastID, anchor: .bottom)
+                    scrollToBottom(proxy, animated: lastID != nil)
+                }
+                .onChange(of: messages.count) { _, _ in
+                    scrollToBottom(proxy, animated: true)
+                }
+                .onChange(of: missionID) { _, _ in
+                    scrollToBottom(proxy, animated: false, calibrate: true)
+                }
+                .onChange(of: hasLoadedMessages) { wasLoaded, loaded in
+                    if !wasLoaded && loaded {
+                        scrollToBottom(proxy, animated: false, calibrate: true)
                     }
                 }
                 .onAppear {
-                    if let lastID = messages.last?.id {
-                        proxy.scrollTo(lastID, anchor: .bottom)
-                    }
+                    scrollToBottom(proxy, animated: false, calibrate: true)
                 }
+            }
+        }
+    }
+
+    private func scrollToBottom(
+        _ proxy: ScrollViewProxy, animated: Bool, calibrate: Bool = false
+    ) {
+        let scroll = {
+            proxy.scrollTo(bottomAnchorID, anchor: .bottom)
+        }
+        if animated {
+            withAnimation(.easeOut(duration: 0.15)) {
+                scroll()
+            }
+        } else {
+            scroll()
+        }
+        guard calibrate else { return }
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 180_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.15)) {
+                proxy.scrollTo(bottomAnchorID, anchor: .bottom)
             }
         }
     }
@@ -749,11 +797,11 @@ struct MissionChatView: View {
         return raw
     }
 
-    private func effortOptions(for role: RoleProfile, modelID: String?) -> [String] {
+    func effortOptions(for role: RoleProfile, modelID: String?) -> [String] {
         guard let entry = catalogEntry(for: role), entry.supportsEffort else { return [] }
         if let modelID,
            let model = entry.models.first(where: { option in option.id == modelID }),
-           let efforts = model.efforts, !efforts.isEmpty {
+           let efforts = model.efforts {
             return efforts
         }
         return entry.defaultEfforts ?? []

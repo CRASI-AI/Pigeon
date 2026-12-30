@@ -757,6 +757,7 @@ final class PigeonStoreTests: XCTestCase {
         XCTAssertTrue(store.state.sessions.isEmpty)
         XCTAssertTrue(store.state.gates.isEmpty)
         XCTAssertNil(store.state.messagesByMission["mis_alpha"])
+        XCTAssertFalse(store.hasLoadedMessages(for: "mis_alpha"))
         XCTAssertFalse(store.isDeletingMission)
         XCTAssertEqual(store.state.cursor, cursorBefore)
         XCTAssertEqual(http.messageCalls, 1, "deleting a mission must not refetch its history")
@@ -1031,6 +1032,132 @@ final class PigeonStoreTests: XCTestCase {
 
         store.openMissionFromNotification(missionID: "   ")
         XCTAssertNil(store.pendingNavigationMissionID)
+    }
+
+    func testResumeDuringBootstrapKeepsTargetMissionMessages() async {
+        let http = FakeHTTPTransport()
+        let betaMission = """
+        {"id":"mis_beta","title":"Beta mission","workspace_key":"repo:beta",
+         "template_ref":"core/0.1","ledger_rev":1,"state":"active","rev":1,
+         "created_at":"2026-12-25T07:10:00Z","updated_at":"2026-12-25T07:10:00Z"}
+        """
+        let snapshotJSON = Fixtures.snapshotJSON.replacingOccurrences(
+            of: "\"missions\": [",
+            with: "\"missions\": [\n        \(betaMission),"
+        )
+        let snapshot = Fixtures.decode(PigeonSnapshot.self, snapshotJSON)
+        var requestedMissions: [String] = []
+        http.snapshotHandler = { snapshot }
+        http.messagesHandler = { missionID, limit in
+            requestedMissions.append(missionID)
+            XCTAssertEqual(limit, 100)
+            if missionID == "mis_alpha" {
+                try await Task.sleep(nanoseconds: 250_000_000)
+                return Fixtures.messageList()
+            }
+            return Fixtures.emptyMessageList(missionID: missionID)
+        }
+        http.eventsHandler = { after, _ in Fixtures.emptyEvents(after: after) }
+        http.quotasHandler = { Fixtures.emptyQuotaList() }
+        let ws = FakeWSStreaming()
+        let (stream, continuation) = AsyncThrowingStream<PigeonWSFrame, Error>.makeStream()
+        continuation.yield(helloFrame())
+        ws.queued = [stream]
+        let store = PigeonStore(
+            http: http, ws: ws,
+            tokenStore: InMemoryTokenStore(initial: "token-bootstrap-resume"),
+            profileStore: InMemoryProfileStore(baseURL: baseURL, device: device())
+        )
+
+        store.openMissionFromNotification(missionID: "mis_alpha")
+        await store.restore()
+        let reachedTargetFetch = await waitFor {
+            store.state.control != nil && store.isLoadingMessages(for: "mis_alpha")
+        }
+        XCTAssertTrue(reachedTargetFetch)
+        XCTAssertEqual(requestedMissions.first, "mis_alpha")
+
+        await store.resumeFromForeground()
+        let loaded = await waitFor {
+            store.hasLoadedMessages(for: "mis_alpha") && store.hasLoadedMessages(for: "mis_beta")
+        }
+        XCTAssertTrue(loaded)
+        XCTAssertEqual(store.messages(for: "mis_alpha").count, 7)
+        XCTAssertEqual(store.pendingNavigationMissionID, "mis_alpha")
+
+        continuation.finish()
+        store.unpairLocal()
+        XCTAssertTrue(store.loadedMessageMissionIDs.isEmpty)
+        XCTAssertFalse(store.isLoadingMessages(for: "mis_alpha"))
+    }
+
+    func testEnsureMessagesLoadedFetchesMissingMissionHistory() async throws {
+        let http = FakeHTTPTransport()
+        http.snapshotHandler = { Fixtures.snapshot() }
+        let betaHistory = Fixtures.decode(MessageList.self, """
+        {"v":"0.1","stream_id":"stream-alpha","mission_id":"mis_beta","limit":100,
+         "high_water":43,"has_more":false,
+         "messages":[
+           {"id":"msg_beta","mission_id":"mis_beta","author_id":"device:mac",
+            "kind":"chat.human","body":{"text":"beta history"},
+            "created_at":"2026-12-25T08:00:11Z"}
+         ]}
+        """)
+        var requestedMissions: [String] = []
+        http.messagesHandler = { missionID, _ in
+            requestedMissions.append(missionID)
+            if missionID == "mis_beta" {
+                try await Task.sleep(nanoseconds: 120_000_000)
+                return betaHistory
+            }
+            return Fixtures.emptyMessageList(missionID: missionID)
+        }
+        http.eventsHandler = { after, _ in Fixtures.emptyEvents(after: after) }
+        http.quotasHandler = { Fixtures.emptyQuotaList() }
+        let ws = FakeWSStreaming()
+        let (stream, continuation) = AsyncThrowingStream<PigeonWSFrame, Error>.makeStream()
+        continuation.yield(helloFrame())
+        continuation.yield(Fixtures.wsFrame("""
+        {"type":"events","v":"0.1","stream_id":"stream-alpha","high_water":43,
+         "events":[
+           {"seq":43,"kind":"mission.created","entity_ref":"mis_beta","entity_rev":1,
+            "projection":{"title":"Beta mission","workspace_key":"repo:beta",
+                          "template_ref":"core/0.1"},
+            "at":"2026-12-25T08:00:10Z"}
+         ]}
+        """))
+        ws.queued = [stream]
+        let store = PigeonStore(
+            http: http, ws: ws,
+            tokenStore: InMemoryTokenStore(initial: "token-ensure-messages"),
+            profileStore: InMemoryProfileStore(baseURL: baseURL, device: device())
+        )
+
+        await store.restore()
+        let eventApplied = await waitFor {
+            store.connectionState == .online &&
+                store.missions.contains(where: { mission in mission.id == "mis_beta" })
+        }
+        XCTAssertTrue(eventApplied)
+        XCTAssertTrue(store.hasLoadedMessages(for: "mis_alpha"))
+        XCTAssertFalse(store.hasLoadedMessages(for: "mis_beta"))
+        let callsBefore = requestedMissions.filter { missionID in missionID == "mis_beta" }.count
+
+        let loadTask = Task { await store.ensureMessagesLoaded(missionID: "mis_beta") }
+        let sawLoading = await waitFor { store.isLoadingMessages(for: "mis_beta") }
+        XCTAssertTrue(sawLoading)
+        await loadTask.value
+        XCTAssertTrue(store.hasLoadedMessages(for: "mis_beta"))
+        XCTAssertEqual(store.messages(for: "mis_beta").map(\.id), ["msg_beta"])
+        let callsAfter = requestedMissions.filter { missionID in missionID == "mis_beta" }.count
+        XCTAssertEqual(callsAfter, callsBefore + 1)
+
+        await store.ensureMessagesLoaded(missionID: "mis_beta")
+        XCTAssertEqual(requestedMissions.filter { missionID in missionID == "mis_beta" }.count, callsAfter)
+
+        store.unpairLocal()
+        XCTAssertFalse(store.hasLoadedMessages(for: "mis_beta"))
+        continuation.finish()
     }
 }
 

@@ -107,6 +107,16 @@ private enum SidebarDestination: Hashable {
     case settings
 }
 
+let iPadSidebarWidthDefaultsKey = "pigeon.ipad.sidebar_width"
+let iPadSidebarDefaultWidth: CGFloat = 290
+
+func clampIPadSidebarWidth(_ width: CGFloat, containerWidth: CGFloat) -> CGFloat {
+    let minWidth: CGFloat = 220
+    let maxWidth = min(420, max(260, containerWidth * 0.48))
+    let candidate = width.isFinite ? width : iPadSidebarDefaultWidth
+    return min(max(candidate, minWidth), maxWidth)
+}
+
 /// Shared two-column shell for macOS and regular-width iPad.
 private struct SidebarShellView: View {
     @ObservedObject var store: PigeonStore
@@ -115,65 +125,23 @@ private struct SidebarShellView: View {
     @State private var showingArchived = false
 
     var body: some View {
-        NavigationSplitView {
-            List(selection: $selection) {
-                ForEach(missionGroups) { group in
-                    Section(group.id) {
-                        ForEach(group.missions) { mission in
-                            MissionListRow(store: store, mission: mission)
-                                .tag(SidebarDestination.mission(mission.id))
-                        }
-                    }
-                }
-                if activeMissions.isEmpty {
-                    Section("议题") {
-                        Text("没有活跃的议题").font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-                if !archivedMissions.isEmpty {
-                    Section {
-                        DisclosureGroup(isExpanded: $showingArchived) {
-                            ForEach(archivedMissions) { mission in
-                                MissionListRow(store: store, mission: mission)
-                                    .tag(SidebarDestination.mission(mission.id))
-                            }
-                        } label: {
-                            Label("已归档（\(archivedMissions.count)）", systemImage: "archivebox")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-                Section("全局") {
-                    Label("全局额度", systemImage: "gauge.with.needle")
-                        .tag(SidebarDestination.quotas)
-                    Label("工作区", systemImage: "folder.badge.gearshape")
-                        .tag(SidebarDestination.workspaces)
-                    Label("角色管理", systemImage: "person.2.badge.gearshape")
-                        .tag(SidebarDestination.roles)
-                    Label("设置", systemImage: "gearshape")
-                        .tag(SidebarDestination.settings)
-                }
+        Group {
+            #if os(iOS)
+            IPadSidebarShell(selection: $selection) {
+                sidebarColumn
+            } detail: {
+                detail
             }
-            .listStyle(.sidebar)
-            .navigationTitle("Pigeon")
-            .toolbar {
-                ToolbarItem(placement: .primaryAction) {
-                    Button {
-                        showingNewMission = true
-                    } label: {
-                        Label("新建议题", systemImage: "plus")
-                    }
-                    .disabled(!store.canWrite)
-                }
+            #else
+            NavigationSplitView {
+                sidebarColumn
+                    .navigationSplitViewColumnWidth(min: 220, ideal: 260, max: 400)
+            } detail: {
+                detail
             }
-            .sheet(isPresented: $showingNewMission) {
-                NewMissionSheet(store: store)
-            }
-        } detail: {
-            detail
+            .navigationSplitViewStyle(.balanced)
+            #endif
         }
-        .navigationSplitViewStyle(.balanced)
         .onAppear {
             ensureSelection(previousIDs: [], ids: store.missions.map(\.id))
             applyPendingMissionNavigation()
@@ -184,6 +152,63 @@ private struct SidebarShellView: View {
         }
         .onChange(of: store.pendingNavigationMissionID) { _, _ in
             applyPendingMissionNavigation()
+        }
+    }
+
+    private var sidebarColumn: some View {
+        List(selection: $selection) {
+            ForEach(missionGroups) { group in
+                Section(group.id) {
+                    ForEach(group.missions) { mission in
+                        MissionListRow(store: store, mission: mission)
+                            .tag(SidebarDestination.mission(mission.id))
+                    }
+                }
+            }
+            if activeMissions.isEmpty {
+                Section("议题") {
+                    Text("没有活跃的议题").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            if !archivedMissions.isEmpty {
+                Section {
+                    DisclosureGroup(isExpanded: $showingArchived) {
+                        ForEach(archivedMissions) { mission in
+                            MissionListRow(store: store, mission: mission)
+                                .tag(SidebarDestination.mission(mission.id))
+                        }
+                    } label: {
+                        Label("已归档（\(archivedMissions.count)）", systemImage: "archivebox")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            Section("全局") {
+                Label("全局额度", systemImage: "gauge.with.needle")
+                    .tag(SidebarDestination.quotas)
+                Label("工作区", systemImage: "folder.badge.gearshape")
+                    .tag(SidebarDestination.workspaces)
+                Label("角色管理", systemImage: "person.2.badge.gearshape")
+                    .tag(SidebarDestination.roles)
+                Label("设置", systemImage: "gearshape")
+                    .tag(SidebarDestination.settings)
+            }
+        }
+        .listStyle(.sidebar)
+        .navigationTitle("Pigeon")
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    showingNewMission = true
+                } label: {
+                    Label("新建议题", systemImage: "plus")
+                }
+                .disabled(!store.canWrite)
+            }
+        }
+        .sheet(isPresented: $showingNewMission) {
+            NewMissionSheet(store: store)
         }
     }
 
@@ -254,10 +279,145 @@ private struct SidebarShellView: View {
     private func applyPendingMissionNavigation() {
         guard let missionID = store.pendingNavigationMissionID else { return }
         selection = .mission(missionID)
+        guard store.state.control != nil else {
+            Task { await store.resumeFromForeground() }
+            return
+        }
+        guard store.missions.contains(where: { mission in mission.id == missionID }) else {
+            Task { await store.resumeFromForeground() }
+            return
+        }
         store.consumePendingNavigationMissionID()
-        Task { await store.resumeFromForeground() }
+        Task {
+            await store.resumeFromForeground()
+            await store.ensureMessagesLoaded(missionID: missionID)
+        }
     }
 }
+
+#if os(iOS)
+private struct IPadSidebarShell<Sidebar: View, Detail: View>: View {
+    @Binding var selection: SidebarDestination?
+    let sidebar: Sidebar
+    let detail: Detail
+    @State private var sidebarWidth: CGFloat
+    @State private var sidebarCollapsed = false
+    @State private var dragStartWidth: CGFloat?
+
+    init(
+        selection: Binding<SidebarDestination?>,
+        @ViewBuilder sidebar: () -> Sidebar,
+        @ViewBuilder detail: () -> Detail
+    ) {
+        self._selection = selection
+        self.sidebar = sidebar()
+        self.detail = detail()
+        let saved = UserDefaults.standard.double(forKey: iPadSidebarWidthDefaultsKey)
+        let initial = saved > 0 ? CGFloat(saved) : iPadSidebarDefaultWidth
+        self._sidebarWidth = State(initialValue: initial)
+    }
+
+    var body: some View {
+        GeometryReader { geometry in
+            let containerWidth = geometry.size.width
+            let width = clampIPadSidebarWidth(sidebarWidth, containerWidth: containerWidth)
+            HStack(spacing: 0) {
+                if !sidebarCollapsed {
+                    NavigationStack {
+                        sidebar
+                    }
+                    .frame(width: width)
+                    .frame(maxHeight: .infinity)
+                    .clipped()
+
+                    resizeHandle(currentWidth: width, containerWidth: containerWidth)
+                }
+
+                NavigationStack {
+                    detail
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                sidebarCollapsed.toggle()
+                            }
+                        } label: {
+                            Image(systemName: "sidebar.left")
+                        }
+                        .accessibilityLabel(sidebarCollapsed ? "展开左侧栏" : "收起左侧栏")
+                        .help(sidebarCollapsed ? "展开左侧栏" : "收起左侧栏")
+                    }
+                }
+            }
+            .onAppear {
+                sidebarWidth = width
+            }
+            .onChange(of: containerWidth) { _, newWidth in
+                let clamped = clampIPadSidebarWidth(sidebarWidth, containerWidth: newWidth)
+                if sidebarWidth != clamped {
+                    sidebarWidth = clamped
+                }
+            }
+        }
+    }
+
+    private func resizeHandle(currentWidth: CGFloat, containerWidth: CGFloat) -> some View {
+        ZStack {
+            Rectangle()
+                .fill(Color.primary.opacity(0.14))
+                .frame(width: 0.5)
+                .frame(maxHeight: .infinity)
+            Capsule()
+                .fill(Color.secondary.opacity(0.36))
+                .frame(width: 4, height: 34)
+        }
+        .frame(width: 16)
+        .frame(maxHeight: .infinity)
+        .contentShape(Rectangle())
+        .gesture(
+            DragGesture(minimumDistance: 2)
+                .onChanged { value in
+                    let start = dragStartWidth ?? currentWidth
+                    if dragStartWidth == nil { dragStartWidth = start }
+                    sidebarWidth = clampIPadSidebarWidth(
+                        start + value.translation.width,
+                        containerWidth: containerWidth
+                    )
+                }
+                .onEnded { value in
+                    let start = dragStartWidth ?? currentWidth
+                    let finalWidth = clampIPadSidebarWidth(
+                        start + value.translation.width,
+                        containerWidth: containerWidth
+                    )
+                    sidebarWidth = finalWidth
+                    dragStartWidth = nil
+                    UserDefaults.standard.set(
+                        Double(finalWidth), forKey: iPadSidebarWidthDefaultsKey
+                    )
+                }
+        )
+        .simultaneousGesture(
+            TapGesture(count: 2).onEnded {
+                let restored = clampIPadSidebarWidth(
+                    iPadSidebarDefaultWidth, containerWidth: containerWidth
+                )
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    sidebarWidth = restored
+                }
+                dragStartWidth = nil
+                UserDefaults.standard.set(
+                    Double(restored), forKey: iPadSidebarWidthDefaultsKey
+                )
+            }
+        )
+        .accessibilityLabel("调整左侧栏宽度")
+        .accessibilityHint("左右拖动调整宽度，双击恢复默认宽度")
+    }
+}
+#endif
 
 #if os(iOS)
 private struct PhoneShellView: View {
