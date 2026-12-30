@@ -221,6 +221,14 @@ extension MarkdownListItem {
 /// Pure value-type block parser. It handles the small, predictable Markdown
 /// subset used by Pigeon replies, never evaluates HTML or remote content and
 /// falls back to readable text for malformed input.
+private final class MarkdownDocumentCacheEntry {
+    let document: MarkdownDocument
+
+    init(_ document: MarkdownDocument) {
+        self.document = document
+    }
+}
+
 struct MarkdownDocument: Equatable, Sendable {
     let blocks: [MarkdownBlock]
 
@@ -229,6 +237,27 @@ struct MarkdownDocument: Equatable, Sendable {
     }
 
     static func parse(_ text: String) -> MarkdownDocument {
+        let key = text as NSString
+        if let cached = parseCache.object(forKey: key) {
+            return cached.document
+        }
+        let document = parseUncached(text)
+        parseCache.setObject(
+            MarkdownDocumentCacheEntry(document),
+            forKey: key,
+            cost: text.utf8.count
+        )
+        return document
+    }
+
+    private static let parseCache: NSCache<NSString, MarkdownDocumentCacheEntry> = {
+        let cache = NSCache<NSString, MarkdownDocumentCacheEntry>()
+        cache.countLimit = 128
+        cache.totalCostLimit = 2 * 1024 * 1024
+        return cache
+    }()
+
+    private static func parseUncached(_ text: String) -> MarkdownDocument {
         let normalized = text
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
@@ -284,7 +313,7 @@ struct MarkdownDocument: Equatable, Sendable {
                     quoteLines.append(stripped)
                     quoteIndex += 1
                 }
-                let nested = parse(quoteLines.joined(separator: "\n")).blocks
+                let nested = parseUncached(quoteLines.joined(separator: "\n")).blocks
                 blocks.append(.quote(nested))
                 index = quoteIndex
                 continue

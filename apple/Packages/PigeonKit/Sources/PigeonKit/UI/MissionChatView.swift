@@ -33,6 +33,70 @@ private struct ImageAttachmentPreviewTarget: Identifiable, Equatable {
     let id: String
 }
 
+/// Single observed snapshot of everything that can move the chat stream's
+/// bottom edge. Collapsing the former separate `messages.count` and
+/// `messages.last?.id` observations into one equatable value makes SwiftUI
+/// deliver at most one change per layout frame.
+struct MissionChatScrollTrigger: Equatable, Sendable {
+    let missionID: String
+    let hasLoadedMessages: Bool
+    let messageCount: Int
+    let lastMessageID: String?
+}
+
+struct MissionChatScrollPlan: Equatable, Sendable {
+    let targetID: String
+    let calibratesBottom: Bool
+}
+
+enum MissionChatScrollPlanner {
+    static func plan(
+        from previous: MissionChatScrollTrigger?,
+        to current: MissionChatScrollTrigger
+    ) -> MissionChatScrollPlan? {
+        guard current.hasLoadedMessages,
+              current.messageCount > 0,
+              let targetID = current.lastMessageID else {
+            return nil
+        }
+        guard let previous else {
+            return MissionChatScrollPlan(targetID: targetID, calibratesBottom: true)
+        }
+        if previous.missionID != current.missionID {
+            return MissionChatScrollPlan(targetID: targetID, calibratesBottom: true)
+        }
+        if !previous.hasLoadedMessages && current.hasLoadedMessages {
+            return MissionChatScrollPlan(targetID: targetID, calibratesBottom: true)
+        }
+        if previous.lastMessageID != current.lastMessageID
+            || previous.messageCount != current.messageCount {
+            return MissionChatScrollPlan(targetID: targetID, calibratesBottom: false)
+        }
+        return nil
+    }
+}
+
+struct MissionChatScrollTracker: Equatable, Sendable {
+    private(set) var lastTrigger: MissionChatScrollTrigger?
+
+    init(lastTrigger: MissionChatScrollTrigger? = nil) {
+        self.lastTrigger = lastTrigger
+    }
+
+    mutating func consume(
+        _ trigger: MissionChatScrollTrigger
+    ) -> MissionChatScrollPlan? {
+        let previous = lastTrigger
+        guard previous != trigger else { return nil }
+        lastTrigger = trigger
+        return MissionChatScrollPlanner.plan(from: previous, to: trigger)
+    }
+}
+
+private final class MissionChatScrollTargetBox {
+    var targetID: String?
+}
+
 struct MissionChatView: View {
     @ObservedObject var store: PigeonStore
     let missionID: String
@@ -59,7 +123,9 @@ struct MissionChatView: View {
     @State private var engineHint: String?
     @State private var didChooseTarget = false
     @State private var pendingImages: [PendingChatImage] = []
-    private let bottomAnchorID = "mission-chat-bottom-anchor"
+    @State private var scrollTask: Task<Void, Never>?
+    @State private var scrollTracker = MissionChatScrollTracker()
+    @State private var scrollTargetBox = MissionChatScrollTargetBox()
     #if os(iOS)
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
     @State private var showingPhotoPicker = false
@@ -658,58 +724,48 @@ struct MissionChatView: View {
     private var messageArea: some View {
         GeometryReader { geometry in
             let containerWidth = max(geometry.size.width - 24, 0)
+            let visibleMessages = messages
+            let trigger = MissionChatScrollTrigger(
+                missionID: missionID,
+                hasLoadedMessages: hasLoadedMessages,
+                messageCount: visibleMessages.count,
+                lastMessageID: visibleMessages.last?.id
+            )
             ScrollViewReader { proxy in
                 ScrollView {
-                    ZStack(alignment: .topLeading) {
-                        #if os(iOS)
-                        Color.clear
-                            .frame(
-                                maxWidth: .infinity,
-                                minHeight: geometry.size.height,
-                                alignment: .topLeading
-                            )
-                            .contentShape(Rectangle())
-                            .onTapGesture { composerFocused = false }
-                            .accessibilityHidden(true)
-                        #endif
-                        LazyVStack(alignment: .leading, spacing: 14) {
-                            if messages.isEmpty {
-                                if hasLoadedMessages {
-                                    Text("还没有消息。可以在下方发送第一条，或等待团队回复。")
-                                        .font(.callout)
-                                        .foregroundStyle(.secondary)
-                                        .padding(.vertical, 20)
-                                } else {
-                                    ProgressView("正在加载消息…")
-                                        .font(.callout)
-                                        .foregroundStyle(.secondary)
-                                        .padding(.vertical, 20)
-                                }
+                    LazyVStack(alignment: .leading, spacing: 14) {
+                        if visibleMessages.isEmpty {
+                            if hasLoadedMessages {
+                                Text("还没有消息。可以在下方发送第一条，或等待团队回复。")
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.vertical, 20)
+                            } else {
+                                ProgressView("正在加载消息…")
+                                    .font(.callout)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.vertical, 20)
                             }
-                            ForEach(messages) { message in
-                                MessageRow(
-                                    store: store,
-                                    message: message,
-                                    containerWidth: containerWidth,
-                                    onForward: { role, text in
-                                        forwardMessage(text, to: role)
-                                    },
-                                    onOpenFileLink: { target in
-                                        dismissKeyboard()
-                                        workspaceFileRequest = WorkspaceFilePreviewRequest(
-                                            target: target
-                                        )
-                                    }
-                                )
-                                .id(message.id)
-                            }
-                            Color.clear
-                                .frame(height: 1)
-                                .id(bottomAnchorID)
                         }
-                        .padding(12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        ForEach(visibleMessages) { message in
+                            MessageRow(
+                                store: store,
+                                message: message,
+                                containerWidth: containerWidth,
+                                onForward: { role, text in
+                                    forwardMessage(text, to: role)
+                                },
+                                onOpenFileLink: { target in
+                                    dismissKeyboard()
+                                    workspaceFileRequest = WorkspaceFilePreviewRequest(
+                                        target: target
+                                    )
+                                }
+                            )
+                            .id(message.id)
+                        }
                     }
+                    .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .refreshable {
@@ -717,50 +773,67 @@ struct MissionChatView: View {
                 }
                 #if os(iOS)
                 .scrollDismissesKeyboard(.interactively)
-                #endif
-                .defaultScrollAnchor(.bottom)
-                .onChange(of: messages.last?.id) { _, lastID in
-                    scrollToBottom(proxy, animated: lastID != nil)
-                }
-                .onChange(of: messages.count) { _, _ in
-                    scrollToBottom(proxy, animated: true)
-                }
-                .onChange(of: missionID) { _, _ in
-                    scrollToBottom(proxy, animated: false, calibrate: true)
-                }
-                .onChange(of: hasLoadedMessages) { wasLoaded, loaded in
-                    if !wasLoaded && loaded {
-                        scrollToBottom(proxy, animated: false, calibrate: true)
+                .simultaneousGesture(
+                    TapGesture().onEnded {
+                        if composerFocused {
+                            composerFocused = false
+                        }
                     }
+                )
+                #endif
+                .onChange(of: trigger) { _, newTrigger in
+                    handleScrollTrigger(newTrigger, proxy: proxy)
                 }
                 .onAppear {
-                    scrollToBottom(proxy, animated: false, calibrate: true)
+                    handleScrollTrigger(trigger, proxy: proxy)
+                }
+                .onDisappear {
+                    cancelScrollTask()
+                    scrollTracker = MissionChatScrollTracker()
+                    scrollTargetBox.targetID = nil
                 }
             }
         }
     }
 
-    private func scrollToBottom(
-        _ proxy: ScrollViewProxy, animated: Bool, calibrate: Bool = false
+    private func handleScrollTrigger(
+        _ trigger: MissionChatScrollTrigger,
+        proxy: ScrollViewProxy
     ) {
-        let scroll = {
-            proxy.scrollTo(bottomAnchorID, anchor: .bottom)
+        var tracker = scrollTracker
+        let plan = tracker.consume(trigger)
+        scrollTracker = tracker
+        guard let plan else {
+            cancelScrollTask()
+            return
         }
-        if animated {
-            withAnimation(.easeOut(duration: 0.15)) {
-                scroll()
-            }
-        } else {
-            scroll()
+        scheduleScroll(plan, proxy: proxy)
+    }
+
+    private func scheduleScroll(
+        _ plan: MissionChatScrollPlan,
+        proxy: ScrollViewProxy
+    ) {
+        scrollTask?.cancel()
+        scrollTargetBox.targetID = plan.targetID
+        let targetID = plan.targetID
+        let calibratesBottom = plan.calibratesBottom
+        scrollTask = Task { @MainActor in
+            await Task.yield()
+            guard !Task.isCancelled,
+                  scrollTargetBox.targetID == targetID else { return }
+            proxy.scrollTo(targetID, anchor: .bottom)
+            guard calibratesBottom else { return }
+            try? await Task.sleep(nanoseconds: 160_000_000)
+            guard !Task.isCancelled,
+                  scrollTargetBox.targetID == targetID else { return }
+            proxy.scrollTo(targetID, anchor: .bottom)
         }
-        guard calibrate else { return }
-        Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 180_000_000)
-            guard !Task.isCancelled else { return }
-            withAnimation(.easeOut(duration: 0.15)) {
-                proxy.scrollTo(bottomAnchorID, anchor: .bottom)
-            }
-        }
+    }
+
+    private func cancelScrollTask() {
+        scrollTask?.cancel()
+        scrollTask = nil
     }
 
     // MARK: Unified composer

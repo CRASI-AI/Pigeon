@@ -522,4 +522,47 @@ final class MarkdownMessageTests: XCTestCase {
         XCTAssertEqual(target?.startLine, 10)
         XCTAssertEqual(target?.endLine, 10)
     }
+
+    private func longMarkdownText(prefix: String) -> String {
+        var lines: [String] = ["# \(prefix) 长消息标题"]
+        for index in 0..<120 {
+            lines.append(
+                "第 \(index) 段 \(prefix) 正文，包含 **粗体**、`let value = \(index)` 与 [链接](https://example.com/\(index))。"
+            )
+            lines.append("")
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    func testParseCacheReturnsConsistentResultForSameLongText() {
+        let source = longMarkdownText(prefix: "缓存一致")
+        let first = MarkdownDocument.parse(source)
+        let second = MarkdownDocument.parse(source)
+        let third = MarkdownDocument.parse(source)
+        XCTAssertEqual(first, second)
+        XCTAssertEqual(second, third)
+        XCTAssertEqual(first.blocks.count, 121)
+        XCTAssertEqual(first.blocks.first, .heading(level: 1, text: "缓存一致 长消息标题"))
+    }
+
+    func testParseCacheSeparatesDifferentTexts() {
+        let sourceA = longMarkdownText(prefix: "文本甲")
+        let sourceB = longMarkdownText(prefix: "文本乙")
+        let firstA = MarkdownDocument.parse(sourceA)
+        let firstB = MarkdownDocument.parse(sourceB)
+        let secondA = MarkdownDocument.parse(sourceA)
+        let secondB = MarkdownDocument.parse(sourceB)
+        XCTAssertNotEqual(firstA, firstB)
+        XCTAssertEqual(firstA, secondA)
+        XCTAssertEqual(firstB, secondB)
+        XCTAssertEqual(firstA.blocks.first, .heading(level: 1, text: "文本甲 长消息标题"))
+        XCTAssertEqual(firstB.blocks.first, .heading(level: 1, text: "文本乙 长消息标题"))
+    }
+
+    func testParseHandlesTextLargerThanCacheCostLimit() {
+        let hugeCode = String(repeating: "x", count: 2 * 1024 * 1024 + 512)
+        let source = "```text\n\(hugeCode)\n```"
+        let document = MarkdownDocument.parse(source)
+        XCTAssertEqual(document.blocks, [.codeBlock(language: "text", code: hugeCode)])
+    }
 }
