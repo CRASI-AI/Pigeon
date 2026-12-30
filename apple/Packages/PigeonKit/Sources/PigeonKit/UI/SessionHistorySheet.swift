@@ -71,10 +71,7 @@ struct SessionHistorySheet: View {
             .navigationBarTitleDisplayMode(.inline)
             #endif
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
-                }
-                ToolbarItem(placement: .primaryAction) {
+                ToolbarItemGroup(placement: .pigeonSheetClose) {
                     Button {
                         Task { await reload(limit: currentLimit) }
                     } label: {
@@ -82,6 +79,7 @@ struct SessionHistorySheet: View {
                     }
                     .disabled(loading)
                     .accessibilityLabel("刷新多轮记录")
+                    SheetCloseButton()
                 }
             }
         }

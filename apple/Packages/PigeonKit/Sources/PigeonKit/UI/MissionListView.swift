@@ -255,8 +255,8 @@ struct NewMissionSheet: View {
             .listSectionSpacing(18)
             #endif
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
+                ToolbarItem(placement: .pigeonSheetClose) {
+                    SheetCloseButton()
                 }
             }
             .task {

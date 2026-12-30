@@ -3,10 +3,11 @@
 // is signed from an APNs .p8 P-256 key, cached for 45 minutes, and used for
 // HTTP/2 delivery to APNs.
 //
-// The notification payload carries only a neutral kind, a mission id, a
-// sanitized mission title (<= 36 runes) and an optional gate id. Chat text,
-// gate questions/options/reasons/replies, report outcomes, artifact bodies and
-// file paths are structurally impossible to pass to BuildPayload.
+// The notification payload carries only a neutral kind, a mission id, an
+// optional gate id and a three-part alert rendered from structurally bounded
+// metadata fields. Chat text, gate questions/options/reasons/replies, report
+// bodies, error details, balances and file paths are structurally impossible
+// to pass to BuildPayload.
 package apns
 
 import (
@@ -46,28 +47,39 @@ const (
 	providerTokenLifetime = 45 * time.Minute
 	// maxMissionTitleRunes is the hard upper bound on the title copied into a
 	// lock-screen alert.
-	maxMissionTitleRunes = 36
-	maxPayloadBytes      = 4096
-	maxCollapseIDBytes   = 64
+	maxMissionTitleRunes   = 36
+	maxWorkspaceKeyRunes   = 24
+	maxRoleNameRunes       = 16
+	maxTargetRoleNameRunes = 16
+	maxPayloadBytes        = 4096
+	maxCollapseIDBytes     = 64
 
 	sandboxEndpoint    = "https://api.sandbox.push.apple.com"
 	productionEndpoint = "https://api.push.apple.com"
 )
 
 // Notification is the complete, structurally redacted input to the payload
-// builder. It has exactly four summary fields by design: there is no way to
-// express question, options, reason, reply text, outcome, message body or a
-// filesystem path. Adding a field here is a privacy red-line regression.
+// builder. It has exactly the neutral identity and classification fields by
+// design: there is no way to express question, options, reason, reply text,
+// message body, error details, balance or a filesystem path. Adding a field
+// here is a privacy red-line regression.
 type Notification struct {
-	Kind         string
-	MissionID    string
-	MissionTitle string
-	GateID       string
+	Kind           string
+	MissionID      string
+	MissionTitle   string
+	WorkspaceKey   string
+	GateID         string
+	GateKind       string
+	RoleName       string
+	TargetRoleName string
+	OutcomeStatus  string
+	ArtifactCount  int
 }
 
 type alertPayload struct {
-	Title string `json:"title"`
-	Body  string `json:"body"`
+	Title    string `json:"title"`
+	Subtitle string `json:"subtitle,omitempty"`
+	Body     string `json:"body"`
 }
 
 type apsPayload struct {
@@ -82,32 +94,61 @@ type pushPayload struct {
 	GateID    string     `json:"gate_id,omitempty"`
 }
 
-// sanitizeMissionTitle removes control characters and line breaks (all
-// whitespace is collapsed to single spaces) and truncates by rune, not byte,
-// to at most 36 characters.
-func sanitizeMissionTitle(title string) string {
+// sanitizePushText removes control characters and line breaks (all whitespace
+// is collapsed to single spaces) and truncates by rune, not byte.
+func sanitizePushText(value string, maxRunes int) string {
 	clean := strings.Map(func(r rune) rune {
 		if unicode.IsSpace(r) || unicode.IsControl(r) {
 			return ' '
 		}
 		return r
-	}, title)
+	}, value)
 	clean = strings.Join(strings.Fields(clean), " ")
 	runes := []rune(clean)
-	if len(runes) > maxMissionTitleRunes {
-		runes = runes[:maxMissionTitleRunes]
+	if len(runes) > maxRunes {
+		runes = runes[:maxRunes]
 	}
 	return strings.TrimSpace(string(runes))
 }
 
-func alertTitleFor(kind string) string {
-	switch kind {
-	case "gate.created":
-		return "Pigeon · 需要你拍板"
-	case "report.ready":
-		return "Pigeon · 报告已就绪"
+func sanitizeMissionTitle(title string) string {
+	return sanitizePushText(title, maxMissionTitleRunes)
+}
+
+func alertTitle(n Notification) string {
+	roleName := sanitizePushText(n.RoleName, maxRoleNameRunes)
+	if roleName == "" {
+		roleName = "Pigeon"
+	}
+	switch n.Kind {
 	case "report.done":
-		return "Pigeon · 任务已完成"
+		switch n.OutcomeStatus {
+		case "failed":
+			return roleName + " · 执行失败"
+		case "external_sync":
+			return roleName + " · 有新回复"
+		default:
+			return roleName + " · 任务已完成"
+		}
+	case "report.ready":
+		return roleName + " · 报告已就绪"
+	case "gate.created":
+		switch n.GateKind {
+		case "risk":
+			return roleName + " · 请求单次提权"
+		case "handoff":
+			target := sanitizePushText(n.TargetRoleName, maxTargetRoleNameRunes)
+			if target != "" {
+				return roleName + " · 提议转派给" + target
+			}
+			return roleName + " · 提议跨角色转派"
+		case "plan":
+			return roleName + " · 计划待确认"
+		case "scope_change":
+			return roleName + " · 范围变更待确认"
+		default:
+			return roleName + " · 等待你拍板"
+		}
 	case "control.stopped":
 		return "Pigeon · 已全局急停"
 	default:
@@ -115,32 +156,64 @@ func alertTitleFor(kind string) string {
 	}
 }
 
-func alertFallbackBody(kind string) string {
-	switch kind {
-	case "gate.created":
-		return "打开 Pigeon 查看待处理审批"
-	case "report.ready":
-		return "打开 Pigeon 查看报告"
+func alertSubtitle(n Notification) string {
+	missionTitle := sanitizeMissionTitle(n.MissionTitle)
+	workspaceKey := sanitizePushText(n.WorkspaceKey, maxWorkspaceKeyRunes)
+	if workspaceKey != "" && missionTitle != "" && workspaceKey != missionTitle {
+		return workspaceKey + " · " + missionTitle
+	}
+	return missionTitle
+}
+
+func alertBody(n Notification) string {
+	artifactCount := n.ArtifactCount
+	if artifactCount < 0 {
+		artifactCount = 0
+	}
+	switch n.Kind {
 	case "report.done":
-		return "打开 Pigeon 查看结果"
+		switch n.OutcomeStatus {
+		case "external_sync":
+			return "已同步一条新回复，点击查看"
+		case "failed":
+			return "本轮执行未能完成，点击查看失败原因"
+		default:
+			if artifactCount > 0 {
+				return fmt.Sprintf("已完成本轮执行（含 %d 份产物）", artifactCount)
+			}
+			return "已完成本轮执行，点击查看"
+		}
+	case "report.ready":
+		return "报告已就绪，点击查看"
+	case "gate.created":
+		switch n.GateKind {
+		case "risk":
+			return "需要你批准单次提权后继续执行"
+		case "handoff":
+			return "等待你确认是否跨角色转派"
+		case "plan":
+			return "点击查看执行计划并拍板"
+		default:
+			return "点击查看待处理审批"
+		}
 	case "control.stopped":
-		return "打开 Pigeon 查看或恢复"
+		return "所有写任务与待审批门禁已中止"
 	default:
 		return "打开 Pigeon 查看"
 	}
 }
 
-// BuildPayload constructs the lock-screen JSON from the four redacted summary
-// fields only. The mission title is sanitized and rune-truncated to <= 36.
+// BuildPayload constructs the lock-screen JSON from the redacted metadata
+// fields only. Each display field is sanitized and rune-truncated to its
+// structural bound; CollapseID stays derived from identity fields only.
 func BuildPayload(n Notification) ([]byte, error) {
-	title := sanitizeMissionTitle(n.MissionTitle)
-	body := title
-	if body == "" {
-		body = alertFallbackBody(n.Kind)
-	}
 	p := pushPayload{
 		APS: apsPayload{
-			Alert: alertPayload{Title: alertTitleFor(n.Kind), Body: body},
+			Alert: alertPayload{
+				Title:    alertTitle(n),
+				Subtitle: alertSubtitle(n),
+				Body:     alertBody(n),
+			},
 			Sound: "default",
 		},
 		Kind:      n.Kind,

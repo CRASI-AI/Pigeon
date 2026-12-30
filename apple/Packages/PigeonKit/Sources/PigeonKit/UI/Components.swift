@@ -29,6 +29,47 @@ func pigeonPlatformImage(from data: Data) -> PigeonPlatformImage? {
     #endif
 }
 
+/// Shared top-right close control for every sheet. Sheets keep native
+/// swipe-down / click-outside dismissal enabled without any dismissal blocker.
+struct SheetCloseButton: View {
+    @Environment(\.dismiss) private var dismiss
+
+    private var hitSide: CGFloat {
+        #if os(iOS)
+        return 44
+        #else
+        return 32
+        #endif
+    }
+
+    var body: some View {
+        Button {
+            dismiss()
+        } label: {
+            Image(systemName: "xmark")
+                .font(.system(size: 12, weight: .bold))
+                .foregroundStyle(.primary)
+                .frame(width: 26, height: 26)
+                .background(Color.secondary.opacity(0.12), in: Circle())
+                .frame(width: hitSide, height: hitSide)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("关闭")
+    }
+}
+
+extension ToolbarItemPlacement {
+    /// Cross-platform top-right placement for the shared sheet close control.
+    static var pigeonSheetClose: ToolbarItemPlacement {
+        #if os(iOS)
+        return .topBarTrailing
+        #else
+        return .confirmationAction
+        #endif
+    }
+}
+
 private func resizedPigeonImage(
     _ image: PigeonPlatformImage, maxDimension: CGFloat, quality: CGFloat
 ) -> (Data, PigeonPlatformImage)? {
@@ -140,22 +181,11 @@ struct PigeonArtifactImage: View {
 struct PigeonImagePreviewSheet: View {
     @ObservedObject var store: PigeonStore
     let artifactID: String
-    @Environment(\.dismiss) private var dismiss
     @State private var data: Data?
     @State private var isLoading = true
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                Text("图片预览")
-                    .font(.headline)
-                Spacer(minLength: 8)
-                Button("关闭") { dismiss() }
-                    .buttonStyle(.bordered)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            Divider()
+        NavigationStack {
             ZStack {
                 Color.black.opacity(0.92)
                 if let data, let image = pigeonPlatformImage(from: data) {
@@ -177,6 +207,15 @@ struct PigeonImagePreviewSheet: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .navigationTitle("图片预览")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .pigeonSheetClose) {
+                    SheetCloseButton()
+                }
+            }
         }
         .frame(minWidth: 320, minHeight: 380)
         .task(id: artifactID) {

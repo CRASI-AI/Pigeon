@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -202,6 +203,187 @@ func (h *Hub) MissionTitle(ctx context.Context, missionID string) (string, bool)
 		return "", false
 	}
 	return title, true
+}
+
+// PushEventMetadata returns the narrow, read-only structural summary used by
+// the optional lock-screen push hook. It reads mission identity, gate kind and
+// owner role, handoff target role, report author role and report outcome class
+// in one read transaction. It never copies message bodies, gate questions,
+// options, reasons, paths, error details, balances or tokens into the result.
+func (h *Hub) PushEventMetadata(ctx context.Context, ev protocol.EventView) protocol.PushMetadata {
+	var meta protocol.PushMetadata
+	if ev.MissionID != "" && !protocol.IsSafeRef(ev.MissionID, 128) {
+		return meta
+	}
+	err := h.st.Read(ctx, func(q *store.Queries) error {
+		if ev.MissionID != "" {
+			if m, err := q.GetMission(ctx, ev.MissionID); err == nil {
+				meta.MissionTitle = m.Title
+				meta.WorkspaceKey = m.WorkspaceKey
+			}
+		}
+		switch ev.Kind {
+		case "gate.created":
+			fillGatePushMetadata(ctx, q, ev, &meta)
+		case "report.ready", "report.done":
+			fillReportPushMetadata(ctx, q, ev, &meta)
+		}
+		return nil
+	})
+	if err != nil {
+		return protocol.PushMetadata{}
+	}
+	return meta
+}
+
+func fillGatePushMetadata(ctx context.Context, q *store.Queries, ev protocol.EventView, meta *protocol.PushMetadata) {
+	gateID := strings.TrimSpace(ev.EntityRef)
+	if gateID == "" || !protocol.IsSafeRef(gateID, 256) {
+		return
+	}
+	gate, err := q.GetGate(ctx, gateID)
+	if err != nil || (ev.MissionID != "" && gate.MissionID != ev.MissionID) {
+		return
+	}
+	meta.GateKind = normalizePushGateKind(gate.Kind)
+	if gate.OwnerSession != "" && protocol.IsSafeRef(gate.OwnerSession, 256) {
+		if sess, err := q.GetSession(ctx, gate.OwnerSession); err == nil {
+			meta.RoleName = pushRoleDisplayName(ctx, q, sess.Slot)
+		}
+	}
+	if gate.Kind != "handoff" {
+		return
+	}
+	var payload struct {
+		TargetSlot string `json:"target_slot"`
+	}
+	if err := json.Unmarshal([]byte(gate.PayloadJSON), &payload); err != nil {
+		return
+	}
+	targetSlot := strings.TrimSpace(payload.TargetSlot)
+	if targetSlot == "" || !protocol.ValidSlot(targetSlot) {
+		return
+	}
+	meta.TargetRoleName = pushRoleDisplayName(ctx, q, targetSlot)
+}
+
+func fillReportPushMetadata(ctx context.Context, q *store.Queries, ev protocol.EventView, meta *protocol.PushMetadata) {
+	msg, ok := lookupPushReportMessage(ctx, q, ev)
+	if !ok {
+		return
+	}
+	slot := ""
+	if msg.SessionID != "" && protocol.IsSafeRef(msg.SessionID, 256) {
+		if sess, err := q.GetSession(ctx, msg.SessionID); err == nil {
+			slot = sess.Slot
+		}
+	}
+	if slot == "" {
+		slot = strings.TrimSpace(msg.AuthorID)
+	}
+	meta.RoleName = pushRoleDisplayName(ctx, q, slot)
+	if ev.Kind != "report.done" {
+		return
+	}
+	var body map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(msg.BodyJSON), &body); err != nil {
+		return
+	}
+	if raw, ok := body["artifact_ids"]; ok {
+		var ids []json.RawMessage
+		if json.Unmarshal(raw, &ids) == nil {
+			meta.ArtifactCount = len(ids)
+		}
+	}
+	meta.OutcomeStatus = classifyPushOutcome(body)
+}
+
+func lookupPushReportMessage(ctx context.Context, q *store.Queries, ev protocol.EventView) (store.Message, bool) {
+	matchesEvent := func(m store.Message) bool {
+		return m.Kind == ev.Kind && (ev.MissionID == "" || m.MissionID == ev.MissionID)
+	}
+	if id := strings.TrimSpace(ev.EntityRef); id != "" && protocol.IsSafeRef(id, 256) {
+		if m, err := q.GetMessage(ctx, id); err == nil && matchesEvent(m) {
+			return m, true
+		}
+	}
+	if ev.OpID == "" || ev.MissionID == "" || !protocol.IsSafeRef(ev.MissionID, 128) {
+		return store.Message{}, false
+	}
+	messages, err := q.ListMessagesByMission(ctx, ev.MissionID)
+	if err != nil {
+		return store.Message{}, false
+	}
+	for i := len(messages) - 1; i >= 0; i-- {
+		m := messages[i]
+		if m.OpID == ev.OpID && matchesEvent(m) {
+			return m, true
+		}
+	}
+	return store.Message{}, false
+}
+
+func classifyPushOutcome(body map[string]json.RawMessage) string {
+	bodyKind := pushRawString(body["kind"])
+	status := strings.ToLower(strings.TrimSpace(pushRawString(body["status"])))
+	outcome := pushRawString(body["outcome"])
+	externalMarker := pushRawBool(body["external_sync"]) ||
+		strings.EqualFold(strings.TrimSpace(pushRawString(body["external_sync"])), "external_sync") ||
+		status == "external_sync" ||
+		strings.EqualFold(strings.TrimSpace(bodyKind), "external_sync") ||
+		strings.Contains(outcome, "【外部会话同步】") ||
+		strings.Contains(strings.ToLower(outcome), "external_sync")
+	if externalMarker {
+		return "external_sync"
+	}
+	if pushRawBool(body["failed"]) || status == "failed" || status == "error" ||
+		strings.HasPrefix(strings.TrimSpace(outcome), "执行失败") {
+		return "failed"
+	}
+	return "done"
+}
+
+func pushRawString(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var value string
+	if json.Unmarshal(raw, &value) != nil {
+		return ""
+	}
+	return value
+}
+
+func pushRawBool(raw json.RawMessage) bool {
+	if len(raw) == 0 {
+		return false
+	}
+	var value bool
+	if json.Unmarshal(raw, &value) != nil {
+		return false
+	}
+	return value
+}
+
+func normalizePushGateKind(kind string) string {
+	switch strings.TrimSpace(kind) {
+	case "risk", "handoff", "plan", "scope_change", "question":
+		return strings.TrimSpace(kind)
+	default:
+		return "question"
+	}
+}
+
+func pushRoleDisplayName(ctx context.Context, q *store.Queries, slot string) string {
+	slot = strings.TrimSpace(slot)
+	if slot == "" || !protocol.ValidSlot(slot) {
+		return ""
+	}
+	role, err := q.GetRole(ctx, slot)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(role.DisplayName)
 }
 
 // Call is the single business entry point for all four upstream tools. Auth

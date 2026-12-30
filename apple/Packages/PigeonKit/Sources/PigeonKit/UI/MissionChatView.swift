@@ -336,10 +336,8 @@ struct MissionChatView: View {
                         .navigationTitle("当前会话上下文健康度")
                         .navigationBarTitleDisplayMode(.inline)
                         .toolbar {
-                            ToolbarItem(placement: .confirmationAction) {
-                                Button("完成") {
-                                    telemetryPopoverTarget = nil
-                                }
+                            ToolbarItem(placement: .pigeonSheetClose) {
+                                SheetCloseButton()
                             }
                         }
                     }

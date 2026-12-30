@@ -1,6 +1,6 @@
 # Pigeon 当前系统权威现状（schema v6）
 
-> 口径日期：**2026-12-30** · 分支 `develop` · Wave 6a 收口。
+> 口径日期：**2026-12-30** · 分支 `develop` · Wave 6b 收口。
 > 本文逐项对照当前源码，是当前系统现状的**单一权威入口**。
 > 历史设计定稿 [architecture-baseline-v1.md](architecture-baseline-v1.md) 仍有价值，但其中
 > 命令集、路由数、schema 版本与部分 Wave 4 衔接项已被后续波次取代，**冲突时以本文为准**。
@@ -55,6 +55,14 @@ iPad 常规宽度与 Mac 共用 `SidebarShellView` 双栏侧边栏（按 `worksp
   幂等 POST，一次性配对及 4xx/5xx/取消/解码错误不重试）；WebSocket 35 秒心跳看门狗主动
   中止半开死链；Store 按切网事件防抖重连，传输类命令报错触发重连并在同步成功后自动清除；
   离线横幅支持手动重试、错误条支持关闭与手动清除。
+- **Wave 6b 新增**：APNs 锁屏推送升级为结构化元信息方案 A（零正文上云）。
+  `Hub.PushEventMetadata` 在单读事务内只提取议题标题、工作区键、角色展示名、转派目标角色名、
+  门禁类型、报告成败态（含外部会话同步）与产物数量；`internal/apns` 仅将这些白名单字段渲染成
+  标题 / 副标题 / 中性短说明，并统一清洗换行与控制字符、按 rune 截断，`CollapseID` 仍只由
+  `kind` / `mission_id` / `gate_id` 派生。全端弹窗统一右上角 `×` 关闭（保留原生下拉 / 点空白区
+  dismiss 与系统破坏性确认框）；已有角色与工作区编辑改为即选即生效自动保存（选择类立即保存、
+  文本类 500ms 防抖并在关闭时补存，角色保存使用串行合并队列且每次从 `store.roles` 读取最新
+  `rev` 乐观锁；新建仍保留明确主按钮）。
 
 ```text
 四家 Harness（MCP 上行 / CLI 下行 / 本地只读存储）
@@ -374,8 +382,14 @@ Capability Token 由 `pigeond admin attach-observe` 签发（默认 300 秒，`-
   非空时前四个必填；`.p8` 永远不入仓库。实现为 Go 标准库 ES256 provider JWT
   （45 分钟缓存、HTTP/2、64 容量异步队列、10 秒单请求超时、无效 token 自动清空）。
 - 只有 4 类事件触发：`gate.created`、`report.ready`、`report.done`、`control.stopped`。
-  载荷仅固定类别标题、去除换行并按 rune 截断 ≤36 字的 mission 标题、`kind`、`mission_id`、
-  可选 `gate_id`；**不含**问题/选项/原因/回复/正文/路径/余额。
+  载荷只包含身份字段（`kind`、`mission_id`、可选 `gate_id`）与 `aps.alert` 三段文案
+  （`title`/`subtitle`/可选 `body`）；标题按角色展示名与结构化状态生成，副标题为工作区键与
+  议题标题（不同时拼接），正文为中性结构化短说明。`PushEventMetadata` 在单读事务内只提取
+  议题标题、工作区键、角色/转派目标角色展示名、门禁类型、报告成败态（`done`/`failed`/
+  `external_sync`）与 `artifact_ids` 数量；`internal/apns` 将 `MissionTitle`（≤36 runes）、
+  `WorkspaceKey`（≤24）、`RoleName`（≤16）、`TargetRoleName`（≤16）统一去换行/控制字符并按
+  rune 截断；`CollapseID` 仍只由 `kind`/`mission_id`/`gate_id` 派生。**不含**问题/选项/原因/
+  回复/正文/路径/错误详情/余额/Token。
 - 客户端 entitlement 只有两份平台文件：iOS `aps-environment = development`、macOS
   `com.apple.developer.aps-environment = development`；当前是开发环境，未做生产分发切换。
   `POST /v0/devices/apns` 只能改当前设备自己的 token。设备表只存 `apns_token` 值（服务端
@@ -591,6 +605,40 @@ Capability Token 由 `pigeond admin attach-observe` 签发（默认 300 秒，`-
 - **测试**：`adapter` 覆盖零/单在途任务的排空时机、重复调用幂等与排空期间新派发
   `RELOADING`；`uds` 覆盖 `/v0/admin/reload` 未注册与成功/失败回调；`core` 覆盖遗留
   `running` 会话复位、断尾进度补写、归档跳过、正常历史不重复与二次恢复幂等。
+
+## 16. 结构化推送与即选即生效弹窗（Wave 6b 细节）
+
+- **APNs 方案 A（零正文上云）**：`protocol.PushMetadata` 只含 `MissionTitle`、`WorkspaceKey`、
+  `RoleName`、`TargetRoleName`、`GateKind`、`OutcomeStatus`、`ArtifactCount` 等中性结构化字段；
+  `Hub.PushEventMetadata` 在单读事务内按 `mission_id`/`entity_ref`/`kind` 读取 `missions`、
+  `gates`、`sessions`、`role_profiles` 与 `messages`，`gate.created` 只解析 `target_slot` 映射
+  转派目标角色，`report.done` 仅从 `body_json` 分类外部同步/失败/完成并统计 `artifact_ids`，
+  绝不复制正文、问题、选项、原因、路径、错误详情、余额或 Token。`apns.Notification` 保持严格
+  白名单字段（`Kind`、`MissionID`、`MissionTitle`、`WorkspaceKey`、`GateID`、`GateKind`、
+  `RoleName`、`TargetRoleName`、`OutcomeStatus`、`ArtifactCount`），`BuildPayload` 生成
+  `title`/`subtitle`/`body` 三段文案并做字段级 rune 截断与换行/控制字符清洗。
+- **统一关闭**：`Components.swift` 新增共享 `SheetCloseButton`（`xmark` 图标、iOS 44pt /
+  macOS 32pt 热区、`.accessibilityLabel("关闭")`）与 `.pigeonSheetClose` 工具栏位置（iOS
+  `.topBarTrailing`、macOS `.confirmationAction`）；`BindSessionSheet`、
+  `WorkspaceBindingView`、`SessionHistorySheet`、`ArtifactPreviewSheet`、
+  `WorkspaceFilePreviewSheet`、`MissionChatView` 会话健康度弹窗、`PigeonImagePreviewSheet` 与
+  `NewMissionSheet` 的原文字关闭/取消按钮统一替换为右上角 `×`；未设置
+  任何交互式关闭拦截，保留原生下拉与 iPad 点空白区关闭；删除议题/归档议题/删除角色/
+  删除工作区/撤销设备等系统确认框及重命名 Alert 保留原生「取消」安全护栏。
+- **角色编辑即选即生效**：`RoleEditorSheet` 对已有角色移除底部取消/保存按钮栏，仅在同步中、
+  已自动保存或校验/保存错误时显示轻量提示；色标、绑定引擎、默认模型菜单选择、默认推理层级、
+  默认授权档位、默认会话续接与启用开关变更立即自动保存；名称、职责说明与自由输入模型名
+  500ms 防抖保存；`onDisappear` 对仍未落盘的合法改动触发一次最终自动保存。保存队列串行合并
+  （在途时记录 pending，结束后取最新表单快照继续），且每次调用 `store.upsertRole` 都从
+  `store.roles` 读取该 slot 的最新 `rev`。新建角色保留底部「创建角色」主按钮与右上角 `×`。
+- **工作区编辑即选即生效**：`WorkspaceEditorSheet` 对已有工作区移除保存按钮，默认权限档位
+  一选即保存，主目录/附加目录/项目提示在合法变更后 500ms 防抖保存并在关闭前补存，显示轻量
+  「已保存」提示；新建工作区保留表单内「添加工作区」主按钮与右上角 `×`。
+- **验收**：`internal/apns` 覆盖 `Notification` 字段反射白名单、`aps.alert` 键白名单
+  （`title`/`subtitle`/`body`）、完成/失败/外部同步/风险/转派/计划/产物数量等场景与禁词检查；
+  `internal/core` 覆盖角色与转派目标展示名、议题标题/工作区键、门禁类型、报告成败态（含按
+  `op_id` 回退）与产物计数，且不泄露正文；全量 `go test -race -count=1 ./...` 与 `swift test`
+  通过。
 
 口径来源：`internal/store/schema.go`、`internal/api/server.go`、`internal/protocol/*`、
 `internal/core/*`、`internal/adapter/*`、`internal/discovery/*`、`internal/observer/*`、

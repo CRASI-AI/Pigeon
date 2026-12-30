@@ -120,6 +120,20 @@ type EventsBatch struct {
 	Events    []EventView `json:"events"`
 }
 
+// PushMetadata is the neutral, bounded structured summary used to render a
+// lock-screen notification. It carries only identity and classification
+// fields: never chat text, questions, options, reasons, paths, error details,
+// balances or tokens.
+type PushMetadata struct {
+	MissionTitle   string `json:"mission_title,omitempty"`
+	WorkspaceKey   string `json:"workspace_key,omitempty"`
+	RoleName       string `json:"role_name,omitempty"`
+	TargetRoleName string `json:"target_role_name,omitempty"`
+	GateKind       string `json:"gate_kind,omitempty"`
+	OutcomeStatus  string `json:"outcome_status,omitempty"`
+	ArtifactCount  int    `json:"artifact_count,omitempty"`
+}
+
 // ArtifactPreview is a bounded, read-only text view of an immutable object.
 type ArtifactPreview struct {
 	V             string `json:"v"`

@@ -455,9 +455,9 @@ External execution binary overrides: --codex-bin, --agy-bin, --dsh-bin and
 }
 
 // dispatchAPNSPushEvent is the composition-layer bridge from the core's
-// neutral event summaries to APNs. It never reads gate/message projection
-// bodies: only the event kind, mission id, entity ref and the mission title
-// (already bounded and sanitized by internal/apns) are used.
+// neutral event summaries to APNs. It asks the hub for a narrow read-only
+// metadata summary and never reads raw message bodies, gate questions or
+// filesystem paths; internal/apns bounds and sanitizes every display field.
 func dispatchAPNSPushEvent(hub *core.Hub, client *apns.Client, logger *log.Logger, ev protocol.EventView) {
 	if client == nil {
 		return
@@ -470,12 +470,7 @@ func dispatchAPNSPushEvent(hub *core.Hub, client *apns.Client, logger *log.Logge
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	missionTitle := ""
-	if ev.MissionID != "" {
-		if title, ok := hub.MissionTitle(ctx, ev.MissionID); ok {
-			missionTitle = title
-		}
-	}
+	meta := hub.PushEventMetadata(ctx, ev)
 	gateID := ""
 	if ev.Kind == "gate.created" {
 		gateID = ev.EntityRef
@@ -486,7 +481,10 @@ func dispatchAPNSPushEvent(hub *core.Hub, client *apns.Client, logger *log.Logge
 		return
 	}
 	n := apns.Notification{
-		Kind: ev.Kind, MissionID: ev.MissionID, MissionTitle: missionTitle, GateID: gateID,
+		Kind: ev.Kind, MissionID: ev.MissionID, MissionTitle: meta.MissionTitle,
+		WorkspaceKey: meta.WorkspaceKey, GateID: gateID, GateKind: meta.GateKind,
+		RoleName: meta.RoleName, TargetRoleName: meta.TargetRoleName,
+		OutcomeStatus: meta.OutcomeStatus, ArtifactCount: meta.ArtifactCount,
 	}
 	for _, device := range devices {
 		if !device.Active || device.APNSToken == "" {

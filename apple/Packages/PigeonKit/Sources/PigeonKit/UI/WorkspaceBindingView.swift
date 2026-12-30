@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 #if os(macOS)
 import UniformTypeIdentifiers
@@ -16,7 +17,6 @@ struct WorkspaceBindingView: View {
     @ObservedObject var store: PigeonStore
     let focusWorkspaceKey: String?
     let showsDismissButton: Bool
-    @Environment(\.dismiss) private var dismiss
 
     @State private var editorContext: WorkspaceEditorContext?
     @State private var deleteTarget: WorkspaceBinding?
@@ -54,18 +54,16 @@ struct WorkspaceBindingView: View {
         }
         .navigationTitle("项目工作区绑定")
         .toolbar {
-            if showsDismissButton {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("完成") { dismiss() }
-                }
-            }
-            ToolbarItem(placement: .primaryAction) {
+            ToolbarItemGroup(placement: .pigeonSheetClose) {
                 Button {
                     editorContext = WorkspaceEditorContext(existing: nil, initialWorkspaceKey: focusWorkspaceKey)
                 } label: {
                     Label("新建绑定", systemImage: "plus")
                 }
                 .disabled(!store.canWrite || store.isMutatingWorkspace)
+                if showsDismissButton {
+                    SheetCloseButton()
+                }
             }
         }
         .sheet(item: $editorContext) { context in
@@ -222,6 +220,72 @@ struct WorkspaceBindingView: View {
     }
 }
 
+private struct WorkspaceAutoSaveDraft: Equatable {
+    let workspaceKey: String
+    let primaryPath: String
+    let extraPaths: [String]
+    let providerHints: [String: String]
+    let defaultPermission: String
+}
+
+@MainActor
+private final class WorkspaceAutoSaveQueue: ObservableObject {
+    enum Status: Equatable {
+        case idle
+        case saving
+        case saved
+        case failed(String)
+    }
+
+    @Published private(set) var status: Status = .idle
+
+    private let store: PigeonStore
+    private var lastSaved: WorkspaceAutoSaveDraft
+    private var pending: WorkspaceAutoSaveDraft?
+    private var inFlight = false
+
+    init(store: PigeonStore, initialSaved: WorkspaceAutoSaveDraft) {
+        self.store = store
+        self.lastSaved = initialSaved
+    }
+
+    func enqueue(_ draft: WorkspaceAutoSaveDraft) {
+        pending = draft
+        startNextIfNeeded()
+    }
+
+    private func startNextIfNeeded() {
+        guard !inFlight, let draft = pending else { return }
+        pending = nil
+        guard draft != lastSaved else { return }
+        guard store.canWrite else {
+            status = .failed("当前离线或急停中，无法自动保存工作区绑定。")
+            return
+        }
+        inFlight = true
+        status = .saving
+        Task { @MainActor in
+            let ok = await self.store.upsertWorkspace(
+                workspaceKey: draft.workspaceKey,
+                primaryPath: draft.primaryPath,
+                extraPaths: draft.extraPaths,
+                providerHints: draft.providerHints,
+                defaultPermission: WorkspacePermissionTier(
+                    rawValue: draft.defaultPermission
+                ) ?? .readonly
+            )
+            self.inFlight = false
+            if ok {
+                self.lastSaved = draft
+                self.status = .saved
+                self.startNextIfNeeded()
+            } else {
+                self.status = .failed(self.store.lastCommandErrorMessage ?? "保存失败，请稍后再试。")
+            }
+        }
+    }
+}
+
 private struct WorkspaceEditorSheet: View {
     private enum Field: Hashable {
         case workspaceKey
@@ -241,6 +305,9 @@ private struct WorkspaceEditorSheet: View {
     @State private var defaultPermission: WorkspacePermissionTier
     @State private var submitting = false
     @State private var selectedDiscoveredPath: String?
+    @State private var localValidationMessage: String?
+    @State private var debounceTask: Task<Void, Never>?
+    @StateObject private var autoSave: WorkspaceAutoSaveQueue
     #if os(macOS)
     @State private var pickingPrimaryFolder = false
     @State private var pickingExtraFolders = false
@@ -250,13 +317,27 @@ private struct WorkspaceEditorSheet: View {
     init(store: PigeonStore, existing: WorkspaceBinding?, initialWorkspaceKey: String?) {
         self.store = store
         self.existing = existing
-        _workspaceKey = State(initialValue: existing?.workspaceKey ?? initialWorkspaceKey ?? "")
+        let initialKey = existing?.workspaceKey ?? initialWorkspaceKey ?? ""
+        let stored = existing?.defaultPermission ?? "readonly"
+        let initialPermission = WorkspacePermissionTier(rawValue: stored) == .workspace
+            ? WorkspacePermissionTier.workspace : WorkspacePermissionTier.readonly
+        _workspaceKey = State(initialValue: initialKey)
         _primaryPath = State(initialValue: existing?.primaryPath ?? "")
         _extraPathsText = State(initialValue: (existing?.extraPaths ?? []).joined(separator: "\n"))
         _antigravityProject = State(initialValue: existing?.providerHints["agy"] ?? "")
-        let stored = existing?.defaultPermission ?? "readonly"
-        _defaultPermission = State(
-            initialValue: WorkspacePermissionTier(rawValue: stored) == .workspace ? .workspace : .readonly
+        _defaultPermission = State(initialValue: initialPermission)
+        _autoSave = StateObject(
+            wrappedValue: WorkspaceAutoSaveQueue(
+                store: store,
+                initialSaved: WorkspaceAutoSaveDraft(
+                    workspaceKey: initialKey.trimmingCharacters(in: .whitespacesAndNewlines),
+                    primaryPath: (existing?.primaryPath ?? "")
+                        .trimmingCharacters(in: .whitespacesAndNewlines),
+                    extraPaths: existing?.extraPaths ?? [],
+                    providerHints: existing?.providerHints ?? [:],
+                    defaultPermission: initialPermission.rawValue
+                )
+            )
         )
     }
 
@@ -390,25 +471,52 @@ private struct WorkspaceEditorSheet: View {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                if existing != nil, let hint = existingSaveHint {
+                    Section {
+                        HStack(spacing: 6) {
+                            switch hint {
+                            case .error(let message):
+                                Text(message)
+                                    .font(.caption)
+                                    .foregroundStyle(.red)
+                            case .saving:
+                                ProgressView().controlSize(.small)
+                                Text("同步中…")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            case .saved:
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.green)
+                                Text("已保存")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                    }
+                }
                 if let error = store.lastCommandErrorMessage, !error.isEmpty {
                     Section {
                         ErrorLine(text: error, onDismiss: { store.clearCommandError() })
                     }
                 }
-                Section {
-                    Button {
-                        save()
-                    } label: {
-                        HStack(spacing: 6) {
-                            if submitting || store.isMutatingWorkspace {
-                                ProgressView().controlSize(.small)
+                if existing == nil {
+                    Section {
+                        Button {
+                            save()
+                        } label: {
+                            HStack(spacing: 6) {
+                                if submitting || store.isMutatingWorkspace {
+                                    ProgressView().controlSize(.small)
+                                }
+                                Text("添加工作区")
+                                    .frame(maxWidth: .infinity)
                             }
-                            Text(existing == nil ? "保存工作区绑定" : "保存修改")
                         }
-                        .frame(maxWidth: .infinity)
+                        .buttonStyle(.borderedProminent)
+                        .disabled(!canSubmit)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(!canSubmit)
                 }
             }
             .formStyle(.grouped)
@@ -447,11 +555,8 @@ private struct WorkspaceEditorSheet: View {
             #endif
             .navigationTitle(existing == nil ? "新建工作区绑定" : "编辑工作区绑定")
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") {
-                        focusedField = nil
-                        dismiss()
-                    }
+                ToolbarItem(placement: .pigeonSheetClose) {
+                    SheetCloseButton()
                 }
             }
             #if os(macOS)
@@ -468,6 +573,19 @@ private struct WorkspaceEditorSheet: View {
             .onChange(of: workspaceKey) { _, newValue in
                 clearDiscoverySelectionIfEdited(key: newValue)
             }
+            .onChange(of: primaryPath) { _, _ in
+                handleWorkspaceTextChange()
+            }
+            .onChange(of: extraPathsText) { _, _ in
+                handleWorkspaceTextChange()
+            }
+            .onChange(of: antigravityProject) { _, _ in
+                handleWorkspaceTextChange()
+            }
+            .onChange(of: defaultPermission) { _, _ in
+                handleWorkspaceImmediateChange()
+            }
+            .onDisappear { flushWorkspaceAutoSave() }
         }
     }
 
@@ -662,18 +780,33 @@ private struct WorkspaceEditorSheet: View {
     }
     #endif
 
-    private func fieldCaption(_ text: String) -> some View {
-        Text(text)
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(.secondary)
+    private enum ExistingSaveHint {
+        case error(String)
+        case saving
+        case saved
     }
 
-    private func save() {
-        guard canSubmit else { return }
-        focusedField = nil
-        let parts = extraPathsText.components(separatedBy: CharacterSet(charactersIn: ",\n"))
+    private var existingSaveHint: ExistingSaveHint? {
+        if let localValidationMessage { return .error(localValidationMessage) }
+        switch autoSave.status {
+        case .idle:
+            return nil
+        case .saving:
+            return .saving
+        case .saved:
+            return .saved
+        case .failed(let message):
+            return .error(message)
+        }
+    }
+
+    private var parsedExtraPaths: [String] {
+        extraPathsText.components(separatedBy: CharacterSet(charactersIn: ",\n"))
             .map { part in part.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { part in !part.isEmpty }
+    }
+
+    private var currentProviderHints: [String: String] {
         var hints = existing?.providerHints ?? [:]
         let project = antigravityProject.trimmingCharacters(in: .whitespacesAndNewlines)
         if project.isEmpty {
@@ -681,6 +814,98 @@ private struct WorkspaceEditorSheet: View {
         } else {
             hints["agy"] = project
         }
+        return hints
+    }
+
+    private var currentWorkspaceDraft: WorkspaceAutoSaveDraft {
+        WorkspaceAutoSaveDraft(
+            workspaceKey: trimmedKey,
+            primaryPath: trimmedPrimary,
+            extraPaths: parsedExtraPaths,
+            providerHints: currentProviderHints,
+            defaultPermission: defaultPermission.rawValue
+        )
+    }
+
+    private func workspaceValidationMessage() -> String? {
+        if trimmedKey.isEmpty { return "请填写项目标签。" }
+        if trimmedPrimary.isEmpty { return "请填写主目录。" }
+        if trimmedPrimary.contains(where: { character in character.isNewline }) {
+            return "主目录不能包含换行。"
+        }
+        if !trimmedPrimary.hasPrefix("/") {
+            return "主目录需填写绝对路径。"
+        }
+        if parsedExtraPaths.contains(where: { path in !path.hasPrefix("/") }) {
+            return "附加目录需填写绝对路径。"
+        }
+        let project = antigravityProject.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !project.isEmpty {
+            if project.utf8.count > 256 {
+                return "Antigravity 项目名不能超过 256 字节。"
+            }
+            if project.unicodeScalars.contains(where: { scalar in
+                scalar.value < 0x20 || scalar.value == 0x7f
+            }) {
+                return "Antigravity 项目名不能包含控制字符。"
+            }
+        }
+        return nil
+    }
+
+    private func handleWorkspaceTextChange() {
+        guard existing != nil else { return }
+        debounceTask?.cancel()
+        debounceTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard !Task.isCancelled else { return }
+            enqueueWorkspaceAutoSave()
+        }
+    }
+
+    private func handleWorkspaceImmediateChange() {
+        guard existing != nil else { return }
+        debounceTask?.cancel()
+        debounceTask = nil
+        enqueueWorkspaceAutoSave()
+    }
+
+    @MainActor
+    private func enqueueWorkspaceAutoSave() {
+        guard existing != nil else { return }
+        if let message = workspaceValidationMessage() {
+            localValidationMessage = message
+            return
+        }
+        localValidationMessage = nil
+        autoSave.enqueue(currentWorkspaceDraft)
+    }
+
+    @MainActor
+    private func flushWorkspaceAutoSave() {
+        guard existing != nil else { return }
+        debounceTask?.cancel()
+        debounceTask = nil
+        if let message = workspaceValidationMessage() {
+            localValidationMessage = message
+            return
+        }
+        localValidationMessage = nil
+        autoSave.enqueue(currentWorkspaceDraft)
+    }
+
+    private func fieldCaption(_ text: String) -> some View {
+        Text(text)
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.secondary)
+    }
+
+    private func save() {
+        guard existing == nil else { return }
+        guard canSubmit else { return }
+        focusedField = nil
+        let parts = parsedExtraPaths
+        let hints = currentProviderHints
         submitting = true
         Task {
             let ok = await store.upsertWorkspace(

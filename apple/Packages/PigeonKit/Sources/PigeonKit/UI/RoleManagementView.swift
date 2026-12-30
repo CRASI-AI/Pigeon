@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 import SwiftUI
 
 private struct RoleEngineOption: Identifiable {
@@ -160,7 +161,7 @@ struct RoleManagementView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("自定义每个角色的展示、额度来源与默认执行配置")
                     .font(.title3.weight(.semibold))
-                Text("角色名、色标、绑定引擎与默认执行配置会同步到议题与额度页，保存后立即生效。")
+                Text("角色名、色标、绑定引擎与默认执行配置会同步到议题与额度页，修改后立即生效。")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
@@ -326,6 +327,89 @@ private struct RoleManagementCard: View {
     }
 }
 
+private struct RoleAutoSaveDraft: Equatable {
+    let slot: String
+    let displayName: String
+    let descriptionText: String
+    let colorToken: String
+    let providerKind: String
+    let defaultModel: String
+    let defaultReasoningEffort: String
+    let defaultPermission: String
+    let defaultSessionMode: String
+    let enabled: Bool
+}
+
+@MainActor
+private final class RoleAutoSaveQueue: ObservableObject {
+    enum Status: Equatable {
+        case idle
+        case saving
+        case saved
+        case failed(String)
+    }
+
+    @Published private(set) var status: Status = .idle
+
+    private let store: PigeonStore
+    private let slot: String
+    private var lastSaved: RoleAutoSaveDraft
+    private var pending: RoleAutoSaveDraft?
+    private var inFlight = false
+
+    init(store: PigeonStore, slot: String, initialSaved: RoleAutoSaveDraft) {
+        self.store = store
+        self.slot = slot
+        self.lastSaved = initialSaved
+    }
+
+    func enqueue(_ draft: RoleAutoSaveDraft) {
+        pending = draft
+        startNextIfNeeded()
+    }
+
+    private func startNextIfNeeded() {
+        guard !inFlight, let draft = pending else { return }
+        pending = nil
+        guard draft != lastSaved else { return }
+        guard store.canWrite else {
+            status = .failed(roleWriteBlockedNotice(store) ?? "当前不可修改角色。")
+            return
+        }
+        inFlight = true
+        status = .saving
+        Task { @MainActor in
+            guard let current = self.store.roles.first(where: { role in role.slot == self.slot }) else {
+                self.inFlight = false
+                self.status = .failed("角色不存在或尚未同步。")
+                return
+            }
+            let ok = await self.store.upsertRole(
+                slot: self.slot,
+                displayName: draft.displayName,
+                description: draft.descriptionText,
+                colorToken: draft.colorToken,
+                providerKind: draft.providerKind,
+                sortOrder: current.sortOrder,
+                enabled: draft.enabled,
+                expectedRev: current.rev,
+                defaultModel: draft.defaultModel,
+                defaultReasoningEffort: draft.defaultReasoningEffort,
+                defaultPermission: draft.defaultPermission,
+                defaultSessionMode: draft.defaultSessionMode
+            )
+            self.inFlight = false
+            if ok {
+                self.lastSaved = draft
+                self.status = .saved
+                self.startNextIfNeeded()
+            } else {
+                self.status = .failed(self.store.lastCommandErrorMessage ?? "保存失败，请稍后再试。")
+            }
+        }
+    }
+}
+
 private struct RoleEditorSheet: View {
     @ObservedObject var store: PigeonStore
     let original: RoleProfile?
@@ -343,29 +427,51 @@ private struct RoleEditorSheet: View {
     @State private var slot: String
     @State private var showAdvanced: Bool
     @State private var validationMessage: String?
-    @State private var saving = false
+    @State private var creating = false
+    @State private var debounceTask: Task<Void, Never>?
+    @StateObject private var autoSave: RoleAutoSaveQueue
 
     init(store: PigeonStore, original: RoleProfile?) {
         self.store = store
         self.original = original
         let token = original?.colorToken ?? "blue"
+        let normalizedToken = RoleTone(rawValue: token) == nil ? "blue" : token
         let kind = original?.providerKind ?? ""
-        _displayName = State(initialValue: original?.displayName ?? "")
-        _descriptionText = State(initialValue: original?.description ?? "")
-        _colorToken = State(initialValue: RoleTone(rawValue: token) == nil ? "blue" : token)
-        _providerKind = State(initialValue: kind.lowercased() == "none" ? "" : kind)
-        _defaultModel = State(initialValue: original?.defaultModel ?? "")
-        _defaultReasoningEffort = State(initialValue: original?.defaultReasoningEffort ?? "")
+        let normalizedKind = kind.lowercased() == "none" ? "" : kind
         let permission = original?.defaultPermission ?? ""
         let validPermissions = ["", "readonly", "workspace", "elevated_once"]
-        _defaultPermission = State(initialValue: validPermissions.contains(permission) ? permission : "")
+        let normalizedPermission = validPermissions.contains(permission) ? permission : ""
         let sessionMode = original?.defaultSessionMode ?? ""
-        _defaultSessionMode = State(
-            initialValue: RoleSessionMode(rawValue: sessionMode)?.rawValue ?? ""
-        )
+        let normalizedSessionMode = RoleSessionMode(rawValue: sessionMode)?.rawValue ?? ""
+        let resolvedSlot = original?.slot ?? Self.makeSlot()
+        _displayName = State(initialValue: original?.displayName ?? "")
+        _descriptionText = State(initialValue: original?.description ?? "")
+        _colorToken = State(initialValue: normalizedToken)
+        _providerKind = State(initialValue: normalizedKind)
+        _defaultModel = State(initialValue: original?.defaultModel ?? "")
+        _defaultReasoningEffort = State(initialValue: original?.defaultReasoningEffort ?? "")
+        _defaultPermission = State(initialValue: normalizedPermission)
+        _defaultSessionMode = State(initialValue: normalizedSessionMode)
         _enabled = State(initialValue: original?.enabled ?? true)
-        _slot = State(initialValue: original?.slot ?? Self.makeSlot())
+        _slot = State(initialValue: resolvedSlot)
         _showAdvanced = State(initialValue: false)
+        let baseline = RoleAutoSaveDraft(
+            slot: resolvedSlot,
+            displayName: (original?.displayName ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+            descriptionText: (original?.description ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+            colorToken: normalizedToken,
+            providerKind: normalizedKind,
+            defaultModel: (original?.defaultModel ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+            defaultReasoningEffort: (original?.defaultReasoningEffort ?? "").trimmingCharacters(in: .whitespacesAndNewlines),
+            defaultPermission: normalizedPermission,
+            defaultSessionMode: normalizedSessionMode,
+            enabled: original?.enabled ?? true
+        )
+        _autoSave = StateObject(
+            wrappedValue: RoleAutoSaveQueue(
+                store: store, slot: resolvedSlot, initialSaved: baseline
+            )
+        )
     }
 
     private static func makeSlot() -> String {
@@ -374,14 +480,15 @@ private struct RoleEditorSheet: View {
     }
 
     var body: some View {
-        #if os(macOS)
-        content
-            .frame(minWidth: 560, idealWidth: 620, minHeight: 600, idealHeight: 680)
-            .task { await store.loadEngineCatalog() }
-        #else
-        content
-            .task { await store.loadEngineCatalog() }
-        #endif
+        NavigationStack {
+            #if os(macOS)
+            content
+                .frame(minWidth: 560, idealWidth: 620, minHeight: 600, idealHeight: 680)
+            #else
+            content
+            #endif
+        }
+        .task { await store.loadEngineCatalog() }
     }
 
     private var title: String {
@@ -487,18 +594,6 @@ private struct RoleEditorSheet: View {
 
     private var content: some View {
         VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title)
-                    .font(.title2.weight(.semibold))
-                Text(original == nil ? "为新角色设定展示方式与额度来源。" : "保存后双端立即更新，角色标识保持不变。")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 20)
-            .padding(.top, 18)
-            .padding(.bottom, 6)
-
             if let notice = roleWriteBlockedNotice(store) {
                 Label(notice, systemImage: "info.circle")
                     .font(.callout)
@@ -509,12 +604,21 @@ private struct RoleEditorSheet: View {
             }
 
             Form {
-                Section("角色") {
+                Section {
                     TextField("角色名称", text: $displayName, prompt: Text("例如：架构评审、测试官"))
                         .accessibilityLabel("角色名称")
                     TextField("职责说明", text: $descriptionText, prompt: Text("可选，简述这个角色负责什么"), axis: .vertical)
                         .lineLimit(2...5)
                         .accessibilityLabel("职责说明")
+                } header: {
+                    Text("角色")
+                } footer: {
+                    Text(
+                        original == nil
+                            ? "为新角色设定展示方式与额度来源。"
+                            : "修改会自动保存并同步到双端，角色标识保持不变。"
+                    )
+                    .fixedSize(horizontal: false, vertical: true)
                 }
 
                 Section("头像色标") {
@@ -576,6 +680,7 @@ private struct RoleEditorSheet: View {
                 }
             }
             .formStyle(.grouped)
+            .disabled(original != nil && !store.canWrite)
             .onAppear {
                 if selectedCatalogEntry != nil, !showsDefaultEffortControl {
                     defaultReasoningEffort = ""
@@ -586,17 +691,83 @@ private struct RoleEditorSheet: View {
                     defaultReasoningEffort = ""
                 }
             }
+            .onChange(of: displayName) { _, _ in
+                handleTextChange()
+            }
+            .onChange(of: descriptionText) { _, _ in
+                handleTextChange()
+            }
+            .onChange(of: colorToken) { _, _ in
+                handleImmediateChange()
+            }
             .onChange(of: providerKind) { _, _ in
                 if !showsDefaultEffortControl {
                     defaultReasoningEffort = ""
                 }
+                handleImmediateChange()
             }
             .onChange(of: defaultModel) { _, _ in
                 if !showsDefaultEffortControl {
                     defaultReasoningEffort = ""
                 }
+                if usesModelTextField {
+                    handleTextChange()
+                } else {
+                    handleImmediateChange()
+                }
+            }
+            .onChange(of: defaultReasoningEffort) { _, _ in
+                if showsDefaultEffortControl {
+                    handleImmediateChange()
+                }
+            }
+            .onChange(of: defaultPermission) { _, _ in
+                handleImmediateChange()
+            }
+            .onChange(of: defaultSessionMode) { _, _ in
+                handleImmediateChange()
+            }
+            .onChange(of: enabled) { _, _ in
+                handleImmediateChange()
             }
 
+            footer
+        }
+        .navigationTitle(title)
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .toolbar {
+            ToolbarItem(placement: .pigeonSheetClose) {
+                SheetCloseButton()
+            }
+        }
+        .onDisappear { flushPendingAutoSave() }
+    }
+
+    private enum ExistingHint {
+        case error(String)
+        case saving
+        case saved
+    }
+
+    private var existingHint: ExistingHint? {
+        if let validationMessage { return .error(validationMessage) }
+        switch autoSave.status {
+        case .idle:
+            return nil
+        case .saving:
+            return .saving
+        case .saved:
+            return .saved
+        case .failed(let message):
+            return .error(message)
+        }
+    }
+
+    @ViewBuilder
+    private var footer: some View {
+        if original == nil {
             Divider()
             HStack(alignment: .center, spacing: 12) {
                 if let validationMessage {
@@ -608,19 +779,45 @@ private struct RoleEditorSheet: View {
                 } else {
                     Spacer(minLength: 0)
                 }
-                Button("取消") { dismiss() }
-                    .keyboardShortcut(.cancelAction)
                 Button {
-                    save()
+                    createRole()
                 } label: {
-                    Text(saving ? "保存中…" : "保存")
+                    Text(creating ? "创建中…" : "创建角色")
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(!store.canWrite || saving)
+                .disabled(!store.canWrite || creating)
                 .keyboardShortcut(.defaultAction)
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
+        } else if let existingHint {
+            HStack(spacing: 6) {
+                switch existingHint {
+                case .error(let message):
+                    Text(message)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .lineLimit(2)
+                case .saving:
+                    ProgressView().controlSize(.small)
+                    Text("同步中…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                case .saved:
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.green)
+                    Text("已自动保存")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color.secondary.opacity(0.05))
+            .overlay(alignment: .top) { Divider() }
         }
     }
 
@@ -686,8 +883,74 @@ private struct RoleEditorSheet: View {
         return nil
     }
 
+    private var usesModelTextField: Bool {
+        selectedCatalogEntry?.supportsModel != false && roleModelOptions.isEmpty
+    }
+
+    private var currentDraft: RoleAutoSaveDraft {
+        let name = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let detail = descriptionText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let model = defaultModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effort = showsDefaultEffortControl
+            ? defaultReasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines)
+            : ""
+        return RoleAutoSaveDraft(
+            slot: original?.slot ?? slot.trimmingCharacters(in: .whitespacesAndNewlines),
+            displayName: name,
+            descriptionText: detail,
+            colorToken: colorToken,
+            providerKind: providerKind,
+            defaultModel: model,
+            defaultReasoningEffort: effort,
+            defaultPermission: defaultPermission,
+            defaultSessionMode: defaultSessionMode,
+            enabled: enabled
+        )
+    }
+
+    private func handleTextChange() {
+        guard original != nil else { return }
+        debounceTask?.cancel()
+        debounceTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard !Task.isCancelled else { return }
+            enqueueAutoSave()
+        }
+    }
+
+    private func handleImmediateChange() {
+        guard original != nil else { return }
+        debounceTask?.cancel()
+        debounceTask = nil
+        enqueueAutoSave()
+    }
+
     @MainActor
-    private func save() {
+    private func enqueueAutoSave() {
+        guard original != nil else { return }
+        if let message = validationError() {
+            validationMessage = message
+            return
+        }
+        validationMessage = nil
+        autoSave.enqueue(currentDraft)
+    }
+
+    @MainActor
+    private func flushPendingAutoSave() {
+        guard original != nil else { return }
+        debounceTask?.cancel()
+        debounceTask = nil
+        if let message = validationError() {
+            validationMessage = message
+            return
+        }
+        validationMessage = nil
+        autoSave.enqueue(currentDraft)
+    }
+
+    @MainActor
+    private func createRole() {
         validationMessage = nil
         if let message = validationError() {
             validationMessage = message
@@ -697,36 +960,31 @@ private struct RoleEditorSheet: View {
             validationMessage = roleWriteBlockedNotice(store) ?? "当前不可修改角色。"
             return
         }
-        guard !saving else { return }
-        saving = true
-        let name = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let detail = descriptionText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let model = defaultModel.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effort = showsDefaultEffortControl
-            ? defaultReasoningEffort.trimmingCharacters(in: .whitespacesAndNewlines)
-            : ""
+        guard !creating else { return }
+        creating = true
+        let draft = currentDraft
         let resolvedSlot = original?.slot ?? slot.trimmingCharacters(in: .whitespacesAndNewlines)
-        let order = original?.sortOrder ?? ((store.roles.map(\.sortOrder).max() ?? -1) + 1)
+        let order = (store.roles.map(\.sortOrder).max() ?? -1) + 1
         Task {
             let ok = await store.upsertRole(
                 slot: resolvedSlot,
-                displayName: name,
-                description: detail,
-                colorToken: colorToken,
-                providerKind: providerKind,
+                displayName: draft.displayName,
+                description: draft.descriptionText,
+                colorToken: draft.colorToken,
+                providerKind: draft.providerKind,
                 sortOrder: order,
-                enabled: enabled,
-                expectedRev: original?.rev ?? 0,
-                defaultModel: model,
-                defaultReasoningEffort: effort,
-                defaultPermission: defaultPermission,
-                defaultSessionMode: defaultSessionMode
+                enabled: draft.enabled,
+                expectedRev: 0,
+                defaultModel: draft.defaultModel,
+                defaultReasoningEffort: draft.defaultReasoningEffort,
+                defaultPermission: draft.defaultPermission,
+                defaultSessionMode: draft.defaultSessionMode
             )
-            saving = false
+            creating = false
             if ok {
                 dismiss()
             } else {
-                validationMessage = store.lastCommandErrorMessage ?? "保存失败，请稍后再试。"
+                validationMessage = store.lastCommandErrorMessage ?? "创建失败，请稍后再试。"
             }
         }
     }

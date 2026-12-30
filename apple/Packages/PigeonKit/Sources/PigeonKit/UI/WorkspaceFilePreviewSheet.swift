@@ -431,15 +431,14 @@ struct WorkspaceFilePreviewSheet: View {
                         .accessibilityLabel("返回到上一个文件")
                     }
                 }
-                ToolbarItemGroup(placement: .primaryAction) {
+                ToolbarItemGroup(placement: .pigeonSheetClose) {
                     PigeonCopyButton(
                         text: preview?.content ?? "",
                         title: "复制",
                         copiedTitle: "已复制"
                     )
                     .disabled(preview == nil)
-                    Button("完成") { dismiss() }
-                        .accessibilityLabel("关闭文件预览")
+                    SheetCloseButton()
                 }
             }
         }

@@ -164,8 +164,8 @@ struct BindSessionSheet: View {
             }
             .navigationTitle("关联或新建会话")
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("完成") { dismiss() }
+                ToolbarItem(placement: .pigeonSheetClose) {
+                    SheetCloseButton()
                 }
             }
         }

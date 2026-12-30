@@ -196,8 +196,8 @@ struct ArtifactPreviewSheet: View {
             }
             .navigationTitle("产物预览")
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
+                ToolbarItem(placement: .pigeonSheetClose) {
+                    SheetCloseButton()
                 }
             }
         }

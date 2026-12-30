@@ -231,15 +231,32 @@ func mustBuildPayload(t *testing.T, n Notification) []byte {
 }
 
 func TestPayloadIsStructurallyRedactedAndTitleIsSanitized(t *testing.T) {
-	// The constructor's input type must expose exactly the four summary fields.
+	// The constructor's input type must expose exactly the neutral summary fields.
 	typ := reflect.TypeOf(Notification{})
-	if typ.NumField() != 4 {
-		t.Fatalf("Notification has %d fields, want exactly 4", typ.NumField())
+	if typ.NumField() != 10 {
+		t.Fatalf("Notification has %d fields, want exactly 10", typ.NumField())
 	}
-	wantFields := []string{"Kind", "MissionID", "MissionTitle", "GateID"}
+	wantFields := []struct {
+		name string
+		kind reflect.Kind
+	}{
+		{"Kind", reflect.String},
+		{"MissionID", reflect.String},
+		{"MissionTitle", reflect.String},
+		{"WorkspaceKey", reflect.String},
+		{"GateID", reflect.String},
+		{"GateKind", reflect.String},
+		{"RoleName", reflect.String},
+		{"TargetRoleName", reflect.String},
+		{"OutcomeStatus", reflect.String},
+		{"ArtifactCount", reflect.Int},
+	}
 	for i, want := range wantFields {
-		if typ.Field(i).Name != want || typ.Field(i).Type.Kind() != reflect.String {
-			t.Fatalf("Notification field %d = %s %s, want %s string", i, typ.Field(i).Name, typ.Field(i).Type, want)
+		if typ.Field(i).Name != want.name || typ.Field(i).Type.Kind() != want.kind {
+			t.Fatalf(
+				"Notification field %d = %s %s, want %s %s",
+				i, typ.Field(i).Name, typ.Field(i).Type, want.name, want.kind,
+			)
 		}
 	}
 	bp := reflect.TypeOf(BuildPayload)
@@ -248,7 +265,14 @@ func TestPayloadIsStructurallyRedactedAndTitleIsSanitized(t *testing.T) {
 	}
 
 	secretTitle := "  第一行\n第二行\r\n" + strings.Repeat("长", 40) + "  "
-	n := Notification{Kind: "gate.created", MissionID: "mis_alpha", MissionTitle: secretTitle, GateID: "gate_1"}
+	secretWorkspace := "ws\n" + strings.Repeat("w", 30)
+	secretRole := "角\n色" + strings.Repeat("员", 24)
+	secretTarget := "目\n标" + strings.Repeat("标", 24)
+	n := Notification{
+		Kind: "gate.created", MissionID: "mis_alpha", MissionTitle: secretTitle,
+		WorkspaceKey: secretWorkspace, GateID: "gate_1", GateKind: "handoff",
+		RoleName: secretRole, TargetRoleName: secretTarget,
+	}
 	payload, err := BuildPayload(n)
 	if err != nil {
 		t.Fatalf("BuildPayload: %v", err)
@@ -259,8 +283,9 @@ func TestPayloadIsStructurallyRedactedAndTitleIsSanitized(t *testing.T) {
 	var decoded struct {
 		APS struct {
 			Alert struct {
-				Title string `json:"title"`
-				Body  string `json:"body"`
+				Title    string `json:"title"`
+				Subtitle string `json:"subtitle"`
+				Body     string `json:"body"`
 			} `json:"alert"`
 			Sound string `json:"sound"`
 		} `json:"aps"`
@@ -271,11 +296,22 @@ func TestPayloadIsStructurallyRedactedAndTitleIsSanitized(t *testing.T) {
 	if err := json.Unmarshal(payload, &decoded); err != nil {
 		t.Fatalf("decode payload: %v", err)
 	}
-	if utf8.RuneCountInString(decoded.APS.Alert.Body) > 36 {
-		t.Fatalf("alert body has %d runes, want <= 36", utf8.RuneCountInString(decoded.APS.Alert.Body))
+	expectedRole := string([]rune("角 色" + strings.Repeat("员", 24))[:16])
+	expectedTarget := string([]rune("目 标" + strings.Repeat("标", 24))[:16])
+	if decoded.APS.Alert.Title != expectedRole+" · 提议转派给"+expectedTarget {
+		t.Fatalf("sanitized title = %q", decoded.APS.Alert.Title)
 	}
-	if !strings.HasPrefix(decoded.APS.Alert.Body, "第一行 第二行 长") {
-		t.Fatalf("sanitized title = %q", decoded.APS.Alert.Body)
+	expectedWorkspace := string([]rune("ws " + strings.Repeat("w", 30))[:24])
+	expectedMission := string([]rune("第一行 第二行 " + strings.Repeat("长", 40))[:36])
+	if decoded.APS.Alert.Subtitle != expectedWorkspace+" · "+expectedMission {
+		t.Fatalf("sanitized subtitle = %q", decoded.APS.Alert.Subtitle)
+	}
+	if decoded.APS.Alert.Body != "等待你确认是否跨角色转派" {
+		t.Fatalf("sanitized body = %q", decoded.APS.Alert.Body)
+	}
+	if utf8.RuneCountInString(expectedRole) != 16 || utf8.RuneCountInString(expectedTarget) != 16 ||
+		utf8.RuneCountInString(expectedWorkspace) != 24 || utf8.RuneCountInString(expectedMission) != 36 {
+		t.Fatal("sanitized metadata bounds did not match the structural limits")
 	}
 	if decoded.Kind != "gate.created" || decoded.MissionID != "mis_alpha" || decoded.GateID != "gate_1" {
 		t.Fatalf("decoded summary fields = %+v", decoded)
@@ -304,7 +340,7 @@ func TestPayloadIsStructurallyRedactedAndTitleIsSanitized(t *testing.T) {
 	}
 	alert := aps["alert"].(map[string]any)
 	for key := range alert {
-		if key != "title" && key != "body" {
+		if key != "title" && key != "subtitle" && key != "body" {
 			t.Errorf("payload alert key %q is not in the allowlist", key)
 		}
 	}
@@ -322,13 +358,225 @@ func TestPayloadIsStructurallyRedactedAndTitleIsSanitized(t *testing.T) {
 		t.Fatalf("payload is %d bytes, above the APNs limit", len(payload))
 	}
 
-	// Empty title uses the fixed neutral fallback, never an empty alert.
+	// Empty title omits the subtitle and still renders a neutral structured body.
 	fallback, err := BuildPayload(Notification{Kind: "report.done", MissionID: "mis_x"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Contains(fallback, []byte("打开 Pigeon")) {
+	if !bytes.Contains(fallback, []byte("已完成本轮执行，点击查看")) {
 		t.Fatalf("fallback payload = %s", fallback)
+	}
+	if bytes.Contains(fallback, []byte(`"subtitle"`)) {
+		t.Fatalf("empty title should omit subtitle: %s", fallback)
+	}
+}
+
+func decodeAlert(t *testing.T, n Notification) (title, subtitle, body string, payload []byte) {
+	t.Helper()
+	payload, err := BuildPayload(n)
+	if err != nil {
+		t.Fatalf("BuildPayload(%+v): %v", n, err)
+	}
+	var decoded struct {
+		APS struct {
+			Alert struct {
+				Title    string `json:"title"`
+				Subtitle string `json:"subtitle"`
+				Body     string `json:"body"`
+			} `json:"alert"`
+		} `json:"aps"`
+	}
+	if err := json.Unmarshal(payload, &decoded); err != nil {
+		t.Fatalf("decode payload: %v", err)
+	}
+	return decoded.APS.Alert.Title, decoded.APS.Alert.Subtitle, decoded.APS.Alert.Body, payload
+}
+
+func TestPayloadThreePartCopyCoversOutcomesAndGateKinds(t *testing.T) {
+	cases := []struct {
+		name     string
+		n        Notification
+		title    string
+		subtitle string
+		body     string
+	}{
+		{
+			name: "done without artifacts",
+			n: Notification{
+				Kind: "report.done", MissionTitle: "部署评审", RoleName: "执行官",
+				OutcomeStatus: "done",
+			},
+			title: "执行官 · 任务已完成", subtitle: "部署评审",
+			body: "已完成本轮执行，点击查看",
+		},
+		{
+			name: "done with artifacts",
+			n: Notification{
+				Kind: "report.done", MissionTitle: "部署评审", RoleName: "执行官",
+				OutcomeStatus: "done", ArtifactCount: 3,
+			},
+			title: "执行官 · 任务已完成", subtitle: "部署评审",
+			body: "已完成本轮执行（含 3 份产物）",
+		},
+		{
+			name: "done without role",
+			n: Notification{
+				Kind: "report.done", MissionTitle: "部署评审", OutcomeStatus: "done",
+			},
+			title: "Pigeon · 任务已完成", subtitle: "部署评审",
+			body: "已完成本轮执行，点击查看",
+		},
+		{
+			name: "failed",
+			n: Notification{
+				Kind: "report.done", MissionTitle: "部署评审", RoleName: "执行官",
+				OutcomeStatus: "failed",
+			},
+			title: "执行官 · 执行失败", subtitle: "部署评审",
+			body: "本轮执行未能完成，点击查看失败原因",
+		},
+		{
+			name: "external sync",
+			n: Notification{
+				Kind: "report.done", MissionTitle: "部署评审", RoleName: "评审",
+				OutcomeStatus: "external_sync", ArtifactCount: 1,
+			},
+			title: "评审 · 有新回复", subtitle: "部署评审",
+			body: "已同步一条新回复，点击查看",
+		},
+		{
+			name: "ready",
+			n: Notification{
+				Kind: "report.ready", MissionTitle: "部署评审", RoleName: "评审",
+			},
+			title: "评审 · 报告已就绪", subtitle: "部署评审",
+			body: "报告已就绪，点击查看",
+		},
+		{
+			name: "risk gate",
+			n: Notification{
+				Kind: "gate.created", MissionTitle: "部署评审", RoleName: "执行官",
+				GateKind: "risk",
+			},
+			title: "执行官 · 请求单次提权", subtitle: "部署评审",
+			body: "需要你批准单次提权后继续执行",
+		},
+		{
+			name: "handoff with target role",
+			n: Notification{
+				Kind: "gate.created", MissionTitle: "部署评审", RoleName: "执行官",
+				GateKind: "handoff", TargetRoleName: "评审",
+			},
+			title: "执行官 · 提议转派给评审", subtitle: "部署评审",
+			body: "等待你确认是否跨角色转派",
+		},
+		{
+			name: "handoff without target role",
+			n: Notification{
+				Kind: "gate.created", MissionTitle: "部署评审", RoleName: "执行官",
+				GateKind: "handoff",
+			},
+			title: "执行官 · 提议跨角色转派", subtitle: "部署评审",
+			body: "等待你确认是否跨角色转派",
+		},
+		{
+			name: "plan gate",
+			n: Notification{
+				Kind: "gate.created", MissionTitle: "部署评审", RoleName: "执行官",
+				GateKind: "plan",
+			},
+			title: "执行官 · 计划待确认", subtitle: "部署评审",
+			body: "点击查看执行计划并拍板",
+		},
+		{
+			name: "scope change gate",
+			n: Notification{
+				Kind: "gate.created", MissionTitle: "部署评审", RoleName: "执行官",
+				GateKind: "scope_change",
+			},
+			title: "执行官 · 范围变更待确认", subtitle: "部署评审",
+			body: "点击查看待处理审批",
+		},
+		{
+			name: "question gate",
+			n: Notification{
+				Kind: "gate.created", MissionTitle: "部署评审", RoleName: "执行官",
+				GateKind: "question",
+			},
+			title: "执行官 · 等待你拍板", subtitle: "部署评审",
+			body: "点击查看待处理审批",
+		},
+		{
+			name: "global stop",
+			n: Notification{
+				Kind: "control.stopped", RoleName: "执行官", MissionTitle: "部署评审",
+				GateKind: "risk",
+			},
+			title: "Pigeon · 已全局急停", subtitle: "部署评审",
+			body: "所有写任务与待审批门禁已中止",
+		},
+		{
+			name: "workspace subtitle",
+			n: Notification{
+				Kind: "report.done", MissionTitle: "部署评审", WorkspaceKey: "repo:alpha",
+				RoleName: "执行官", OutcomeStatus: "done",
+			},
+			title: "执行官 · 任务已完成", subtitle: "repo:alpha · 部署评审",
+			body: "已完成本轮执行，点击查看",
+		},
+		{
+			name: "workspace equals mission title",
+			n: Notification{
+				Kind: "report.done", MissionTitle: "repo:alpha", WorkspaceKey: "repo:alpha",
+				OutcomeStatus: "done",
+			},
+			title: "Pigeon · 任务已完成", subtitle: "repo:alpha",
+			body: "已完成本轮执行，点击查看",
+		},
+		{
+			name: "empty title omits subtitle",
+			n: Notification{
+				Kind: "report.done", OutcomeStatus: "done",
+			},
+			title: "Pigeon · 任务已完成", subtitle: "",
+			body: "已完成本轮执行，点击查看",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			title, subtitle, body, payload := decodeAlert(t, tc.n)
+			if title != tc.title {
+				t.Errorf("title = %q, want %q", title, tc.title)
+			}
+			if subtitle != tc.subtitle {
+				t.Errorf("subtitle = %q, want %q", subtitle, tc.subtitle)
+			}
+			if body != tc.body {
+				t.Errorf("body = %q, want %q", body, tc.body)
+			}
+			if tc.subtitle == "" && bytes.Contains(payload, []byte(`"subtitle"`)) {
+				t.Errorf("empty subtitle should be omitted: %s", payload)
+			}
+			if bytes.ContainsAny(payload, "\r\n") {
+				t.Errorf("payload contains a raw line break: %s", payload)
+			}
+		})
+	}
+}
+
+func TestCollapseIDIgnoresStructuredMetadata(t *testing.T) {
+	base := Notification{Kind: "gate.created", MissionID: "mis_1", GateID: "gate_1"}
+	enriched := base
+	enriched.MissionTitle = "部署评审"
+	enriched.WorkspaceKey = "repo:alpha"
+	enriched.GateKind = "handoff"
+	enriched.RoleName = "执行官"
+	enriched.TargetRoleName = "评审"
+	if CollapseID(base) != CollapseID(enriched) {
+		t.Fatal("CollapseID changed when only structured metadata changed")
+	}
+	if CollapseID(base) == CollapseID(Notification{Kind: "gate.created", MissionID: "mis_1", GateID: "gate_2"}) {
+		t.Fatal("CollapseID ignored gate id")
 	}
 }
 
