@@ -2392,6 +2392,10 @@ final class WorkspaceDispatchTests: XCTestCase {
                         displayName: "Orchestrator (Neon)",
                         efforts: []
                     ),
+                    EngineModelOption(
+                        id: "gemini-pro-orchestrator",
+                        displayName: "Orchestrator (Carbon)"
+                    ),
                 ]
             )
         ])
@@ -2423,6 +2427,10 @@ final class WorkspaceDispatchTests: XCTestCase {
         let view = MissionChatView(store: store, missionID: "mis_alpha")
         XCTAssertEqual(
             view.effortOptions(for: role, modelID: "gemini-pro-orchestrator-neon"),
+            []
+        )
+        XCTAssertEqual(
+            view.effortOptions(for: role, modelID: "gemini-pro-orchestrator"),
             []
         )
         XCTAssertEqual(

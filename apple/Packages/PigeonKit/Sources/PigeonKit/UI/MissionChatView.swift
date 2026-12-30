@@ -800,9 +800,16 @@ struct MissionChatView: View {
     func effortOptions(for role: RoleProfile, modelID: String?) -> [String] {
         guard let entry = catalogEntry(for: role), entry.supportsEffort else { return [] }
         if let modelID,
-           let model = entry.models.first(where: { option in option.id == modelID }),
-           let efforts = model.efforts {
-            return efforts
+           let model = entry.models.first(where: { option in option.id == modelID }) {
+            if let efforts = model.efforts {
+                return efforts
+            }
+            // The Go catalog struct carries an explicit empty slice for an
+            // independent agy model, while its omitempty JSON tag drops that
+            // key on the wire. Treat that nil as no reasoning choices too.
+            if entry.provider.lowercased() == "agy", model.defaultEffort == nil {
+                return []
+            }
         }
         return entry.defaultEfforts ?? []
     }
