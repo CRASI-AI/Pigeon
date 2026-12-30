@@ -148,38 +148,46 @@ struct BindSessionSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
-            Group {
-                if let mission {
-                    if binding == nil {
-                        unboundContent(mission: mission)
-                    } else {
-                        formContent(mission: mission)
+        Group {
+            #if os(macOS)
+            VStack(spacing: 0) {
+                MacSheetHeaderBar(title: "关联或新建会话", onClose: { dismiss() })
+                sheetContent
+            }
+            #else
+            NavigationStack {
+                sheetContent
+                    .navigationTitle("关联或新建会话")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            SheetCloseButton(action: { dismiss() })
+                        }
                     }
-                } else {
-                    ContentUnavailableView(
-                        "议题不存在", systemImage: "bubble.left.and.exclamationmark.bubble.left"
-                    )
-                }
             }
-            .navigationTitle("关联或新建会话")
-            .toolbar {
-                ToolbarItem(placement: .pigeonSheetClose) {
-                    SheetCloseButton()
-                }
-            }
+            #endif
         }
         #if os(macOS)
         .frame(minWidth: 660, minHeight: 700)
         #endif
         .sheet(isPresented: $showingWorkspaceBinding) {
+            #if os(iOS)
             NavigationStack {
                 WorkspaceBindingView(
                     store: store,
                     focusWorkspaceKey: workspaceKey,
-                    showsDismissButton: true
+                    showsDismissButton: true,
+                    onClose: { showingWorkspaceBinding = false }
                 )
             }
+            #else
+            WorkspaceBindingView(
+                store: store,
+                focusWorkspaceKey: workspaceKey,
+                showsDismissButton: true,
+                onClose: { showingWorkspaceBinding = false }
+            )
+            #endif
         }
         .onAppear(perform: initializeSelection)
         .onChange(of: selectedSlot) { _, _ in
@@ -194,6 +202,22 @@ struct BindSessionSheet: View {
         }
         .onChange(of: binding?.defaultPermission) { _, _ in
             synchronizeDefaultPermission()
+        }
+    }
+
+    private var sheetContent: some View {
+        Group {
+            if let mission {
+                if binding == nil {
+                    unboundContent(mission: mission)
+                } else {
+                    formContent(mission: mission)
+                }
+            } else {
+                ContentUnavailableView(
+                    "议题不存在", systemImage: "bubble.left.and.exclamationmark.bubble.left"
+                )
+            }
         }
     }
 

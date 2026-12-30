@@ -32,7 +32,7 @@ func pigeonPlatformImage(from data: Data) -> PigeonPlatformImage? {
 /// Shared top-right close control for every sheet. Sheets keep native
 /// swipe-down / click-outside dismissal enabled without any dismissal blocker.
 struct SheetCloseButton: View {
-    @Environment(\.dismiss) private var dismiss
+    let action: () -> Void
 
     private var hitSide: CGFloat {
         #if os(iOS)
@@ -43,9 +43,7 @@ struct SheetCloseButton: View {
     }
 
     var body: some View {
-        Button {
-            dismiss()
-        } label: {
+        Button(action: action) {
             Image(systemName: "xmark")
                 .font(.system(size: 12, weight: .bold))
                 .foregroundStyle(.primary)
@@ -56,19 +54,81 @@ struct SheetCloseButton: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel("关闭")
+        .keyboardShortcut(.cancelAction)
     }
 }
 
-extension ToolbarItemPlacement {
-    /// Cross-platform top-right placement for the shared sheet close control.
-    static var pigeonSheetClose: ToolbarItemPlacement {
-        #if os(iOS)
-        return .topBarTrailing
-        #else
-        return .confirmationAction
-        #endif
+#if os(macOS)
+/// Native-style top header for macOS sheets. Keeps the title, optional back
+/// control, optional trailing tools and the shared close button in one row at
+/// the top of the sheet, with a divider underneath.
+struct MacSheetHeaderBar<Trailing: View>: View {
+    let title: String
+    let onClose: () -> Void
+    let onBack: (() -> Void)?
+    let backAccessibilityLabel: String
+    let trailing: Trailing
+
+    init(
+        title: String,
+        onClose: @escaping () -> Void,
+        onBack: (() -> Void)? = nil,
+        backAccessibilityLabel: String = "返回",
+        @ViewBuilder trailing: () -> Trailing
+    ) {
+        self.title = title
+        self.onClose = onClose
+        self.onBack = onBack
+        self.backAccessibilityLabel = backAccessibilityLabel
+        self.trailing = trailing()
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            if let onBack {
+                Button(action: onBack) {
+                    Label("返回", systemImage: "chevron.left")
+                        .labelStyle(.titleAndIcon)
+                        .font(.callout)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel(backAccessibilityLabel)
+            }
+            Text(title)
+                .font(.headline)
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Spacer(minLength: 8)
+            trailing
+                .buttonStyle(.borderless)
+            SheetCloseButton(action: onClose)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.bar)
+        .overlay(alignment: .bottom) { Divider() }
     }
 }
+
+extension MacSheetHeaderBar where Trailing == EmptyView {
+    init(
+        title: String,
+        onClose: @escaping () -> Void,
+        onBack: (() -> Void)? = nil,
+        backAccessibilityLabel: String = "返回"
+    ) {
+        self.init(
+            title: title,
+            onClose: onClose,
+            onBack: onBack,
+            backAccessibilityLabel: backAccessibilityLabel
+        ) {
+            EmptyView()
+        }
+    }
+}
+#endif
 
 private func resizedPigeonImage(
     _ image: PigeonPlatformImage, maxDimension: CGFloat, quality: CGFloat
@@ -181,47 +241,59 @@ struct PigeonArtifactImage: View {
 struct PigeonImagePreviewSheet: View {
     @ObservedObject var store: PigeonStore
     let artifactID: String
+    @Environment(\.dismiss) private var dismiss
     @State private var data: Data?
     @State private var isLoading = true
 
     var body: some View {
-        NavigationStack {
-            ZStack {
-                Color.black.opacity(0.92)
-                if let data, let image = pigeonPlatformImage(from: data) {
-                    Image(pigeonImage: image)
-                        .resizable()
-                        .scaledToFit()
-                        .padding(10)
-                } else if isLoading {
-                    ProgressView()
-                        .tint(.white)
-                } else {
-                    VStack(spacing: 8) {
-                        Image(systemName: "photo.badge.exclamationmark")
-                            .font(.largeTitle)
-                        Text("图片暂不可用")
-                            .font(.callout)
+        Group {
+            #if os(macOS)
+            VStack(spacing: 0) {
+                MacSheetHeaderBar(title: "图片预览", onClose: { dismiss() })
+                imageContent
+            }
+            #else
+            NavigationStack {
+                imageContent
+                    .navigationTitle("图片预览")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            SheetCloseButton(action: { dismiss() })
+                        }
                     }
-                    .foregroundStyle(.white.opacity(0.8))
-                }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .navigationTitle("图片预览")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
             #endif
-            .toolbar {
-                ToolbarItem(placement: .pigeonSheetClose) {
-                    SheetCloseButton()
-                }
-            }
         }
         .frame(minWidth: 320, minHeight: 380)
         .task(id: artifactID) {
             data = await store.loadImageData(artifactID: artifactID)
             isLoading = false
         }
+    }
+
+    private var imageContent: some View {
+        ZStack {
+            Color.black.opacity(0.92)
+            if let data, let image = pigeonPlatformImage(from: data) {
+                Image(pigeonImage: image)
+                    .resizable()
+                    .scaledToFit()
+                    .padding(10)
+            } else if isLoading {
+                ProgressView()
+                    .tint(.white)
+            } else {
+                VStack(spacing: 8) {
+                    Image(systemName: "photo.badge.exclamationmark")
+                        .font(.largeTitle)
+                    Text("图片暂不可用")
+                        .font(.callout)
+                }
+                .foregroundStyle(.white.opacity(0.8))
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 

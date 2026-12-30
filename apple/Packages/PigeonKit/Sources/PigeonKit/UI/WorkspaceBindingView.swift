@@ -17,54 +17,56 @@ struct WorkspaceBindingView: View {
     @ObservedObject var store: PigeonStore
     let focusWorkspaceKey: String?
     let showsDismissButton: Bool
+    let onClose: (() -> Void)?
+    @Environment(\.dismiss) private var dismiss
 
     @State private var editorContext: WorkspaceEditorContext?
     @State private var deleteTarget: WorkspaceBinding?
 
-    init(store: PigeonStore, focusWorkspaceKey: String? = nil, showsDismissButton: Bool = false) {
+    init(
+        store: PigeonStore,
+        focusWorkspaceKey: String? = nil,
+        showsDismissButton: Bool = false,
+        onClose: (() -> Void)? = nil
+    ) {
         self.store = store
         self.focusWorkspaceKey = focusWorkspaceKey
         self.showsDismissButton = showsDismissButton
+        self.onClose = onClose
     }
 
     var body: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 14) {
-                header
-                if let notice = writeBlockedNotice {
-                    Label(notice, systemImage: "info.circle")
-                        .font(.callout)
-                        .foregroundStyle(.orange)
-                        .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+        Group {
+            #if os(macOS)
+            if showsDismissButton {
+                VStack(spacing: 0) {
+                    MacSheetHeaderBar(title: "项目工作区绑定", onClose: { closeSheet() }) {
+                        newBindingToolbarButton
+                    }
+                    listContent
                 }
-                if let error = store.lastCommandErrorMessage, !error.isEmpty {
-                    ErrorLine(text: error, onDismiss: { store.clearCommandError() })
-                }
-                if store.workspaceBindings.isEmpty {
-                    emptyState
-                } else {
-                    ForEach(store.workspaceBindings) { binding in
-                        bindingCard(binding)
+            } else {
+                listContent
+                    .navigationTitle("项目工作区绑定")
+                    .toolbar {
+                        ToolbarItem(placement: .primaryAction) {
+                            newBindingToolbarButton
+                        }
+                    }
+            }
+            #else
+            listContent
+                .navigationTitle("项目工作区绑定")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItemGroup(placement: .topBarTrailing) {
+                        newBindingToolbarButton
+                        if showsDismissButton {
+                            SheetCloseButton(action: { closeSheet() })
+                        }
                     }
                 }
-            }
-            .padding()
-        }
-        .navigationTitle("项目工作区绑定")
-        .toolbar {
-            ToolbarItemGroup(placement: .pigeonSheetClose) {
-                Button {
-                    editorContext = WorkspaceEditorContext(existing: nil, initialWorkspaceKey: focusWorkspaceKey)
-                } label: {
-                    Label("新建绑定", systemImage: "plus")
-                }
-                .disabled(!store.canWrite || store.isMutatingWorkspace)
-                if showsDismissButton {
-                    SheetCloseButton()
-                }
-            }
+            #endif
         }
         .sheet(item: $editorContext) { context in
             WorkspaceEditorSheet(
@@ -96,6 +98,50 @@ struct WorkspaceBindingView: View {
             minHeight: showsDismissButton ? 480 : nil
         )
         #endif
+    }
+
+    private var listContent: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 14) {
+                header
+                if let notice = writeBlockedNotice {
+                    Label(notice, systemImage: "info.circle")
+                        .font(.callout)
+                        .foregroundStyle(.orange)
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
+                }
+                if let error = store.lastCommandErrorMessage, !error.isEmpty {
+                    ErrorLine(text: error, onDismiss: { store.clearCommandError() })
+                }
+                if store.workspaceBindings.isEmpty {
+                    emptyState
+                } else {
+                    ForEach(store.workspaceBindings) { binding in
+                        bindingCard(binding)
+                    }
+                }
+            }
+            .padding()
+        }
+    }
+
+    private var newBindingToolbarButton: some View {
+        Button {
+            editorContext = WorkspaceEditorContext(existing: nil, initialWorkspaceKey: focusWorkspaceKey)
+        } label: {
+            Label("新建绑定", systemImage: "plus")
+        }
+        .disabled(!store.canWrite || store.isMutatingWorkspace)
+    }
+
+    private func closeSheet() {
+        if let onClose {
+            onClose()
+        } else {
+            dismiss()
+        }
     }
 
     private var header: some View {
@@ -349,8 +395,39 @@ private struct WorkspaceEditorSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
-            Form {
+        Group {
+            #if os(macOS)
+            VStack(spacing: 0) {
+                MacSheetHeaderBar(
+                    title: existing == nil ? "新建工作区绑定" : "编辑工作区绑定",
+                    onClose: {
+                        flushWorkspaceAutoSave()
+                        dismiss()
+                    }
+                )
+                workspaceForm
+            }
+            .frame(minWidth: 520, minHeight: 480)
+            #else
+            NavigationStack {
+                workspaceForm
+                    .navigationTitle(existing == nil ? "新建工作区绑定" : "编辑工作区绑定")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            SheetCloseButton(action: {
+                                flushWorkspaceAutoSave()
+                                dismiss()
+                            })
+                        }
+                    }
+            }
+            #endif
+        }
+    }
+
+    private var workspaceForm: some View {
+        Form {
                 if existing == nil {
                     discoveredProjectSection
                 }
@@ -553,15 +630,6 @@ private struct WorkspaceEditorSheet: View {
                 }
             }
             #endif
-            .navigationTitle(existing == nil ? "新建工作区绑定" : "编辑工作区绑定")
-            .toolbar {
-                ToolbarItem(placement: .pigeonSheetClose) {
-                    SheetCloseButton()
-                }
-            }
-            #if os(macOS)
-            .frame(minWidth: 520, minHeight: 480)
-            #endif
             .task {
                 if existing == nil {
                     await store.loadDiscoveredProjects(force: true)
@@ -586,7 +654,6 @@ private struct WorkspaceEditorSheet: View {
                 handleWorkspaceImmediateChange()
             }
             .onDisappear { flushWorkspaceAutoSave() }
-        }
     }
 
     private var discoveredProjectSection: some View {

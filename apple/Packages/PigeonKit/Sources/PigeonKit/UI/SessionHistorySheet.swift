@@ -60,28 +60,27 @@ struct SessionHistorySheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        Group {
+            #if os(macOS)
             VStack(spacing: 0) {
-                infoBar
-                Divider()
-                content
-            }
-            .navigationTitle("\(roleName) · 多轮记录")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItemGroup(placement: .pigeonSheetClose) {
-                    Button {
-                        Task { await reload(limit: currentLimit) }
-                    } label: {
-                        Label("刷新", systemImage: "arrow.clockwise")
-                    }
-                    .disabled(loading)
-                    .accessibilityLabel("刷新多轮记录")
-                    SheetCloseButton()
+                MacSheetHeaderBar(title: "\(roleName) · 多轮记录", onClose: { dismiss() }) {
+                    refreshButton
                 }
+                historyBody
             }
+            #else
+            NavigationStack {
+                historyBody
+                    .navigationTitle("\(roleName) · 多轮记录")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItemGroup(placement: .topBarTrailing) {
+                            refreshButton
+                            SheetCloseButton(action: { dismiss() })
+                        }
+                    }
+            }
+            #endif
         }
         .task(id: "\(missionID)|\(slot)") {
             await reload(limit: 40)
@@ -99,6 +98,24 @@ struct SessionHistorySheet: View {
                 }
             )
         }
+    }
+
+    private var historyBody: some View {
+        VStack(spacing: 0) {
+            infoBar
+            Divider()
+            content
+        }
+    }
+
+    private var refreshButton: some View {
+        Button {
+            Task { await reload(limit: currentLimit) }
+        } label: {
+            Label("刷新", systemImage: "arrow.clockwise")
+        }
+        .disabled(loading)
+        .accessibilityLabel("刷新多轮记录")
     }
 
     private var infoBar: some View {

@@ -177,31 +177,45 @@ struct ArtifactPreviewSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
-            Group {
-                if loading {
-                    ProgressView("正在加载只读预览…")
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if let preview {
-                    previewContent(preview)
-                } else {
-                    VStack(spacing: 8) {
-                        Image(systemName: "exclamationmark.triangle")
-                            .foregroundStyle(.orange)
-                        Text(errorText ?? store.lastArtifactError ?? "无法加载产物预览")
-                            .multilineTextAlignment(.center)
+        Group {
+            #if os(macOS)
+            VStack(spacing: 0) {
+                MacSheetHeaderBar(title: "产物预览", onClose: { dismiss() })
+                previewBody
+            }
+            #else
+            NavigationStack {
+                previewBody
+                    .navigationTitle("产物预览")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            SheetCloseButton(action: { dismiss() })
+                        }
                     }
-                    .padding()
-                }
             }
-            .navigationTitle("产物预览")
-            .toolbar {
-                ToolbarItem(placement: .pigeonSheetClose) {
-                    SheetCloseButton()
-                }
-            }
+            #endif
         }
         .task(id: artifactID) { await load() }
+    }
+
+    private var previewBody: some View {
+        Group {
+            if loading {
+                ProgressView("正在加载只读预览…")
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if let preview {
+                previewContent(preview)
+            } else {
+                VStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                    Text(errorText ?? store.lastArtifactError ?? "无法加载产物预览")
+                        .multilineTextAlignment(.center)
+                }
+                .padding()
+            }
+        }
     }
 
     @MainActor

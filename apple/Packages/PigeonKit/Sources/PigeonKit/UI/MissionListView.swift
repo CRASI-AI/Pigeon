@@ -163,8 +163,30 @@ struct NewMissionSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
-            Form {
+        Group {
+            #if os(macOS)
+            VStack(spacing: 0) {
+                MacSheetHeaderBar(title: "新建议题", onClose: { dismiss() })
+                newMissionForm
+            }
+            .frame(minWidth: 440, minHeight: 360)
+            #else
+            NavigationStack {
+                newMissionForm
+                    .navigationTitle("新建议题")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            SheetCloseButton(action: { dismiss() })
+                        }
+                    }
+            }
+            #endif
+        }
+    }
+
+    private var newMissionForm: some View {
+        Form {
                 Section {
                     TextField("议题名称", text: $title, prompt: Text("例如：Pigeon 界面打磨"))
                     TextField("所属项目", text: $workspaceKey, prompt: Text("例如：Pigeon"))
@@ -247,18 +269,12 @@ struct NewMissionSheet: View {
                               || workspaceKey.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
             }
-            .navigationTitle("新建议题")
             #if os(macOS)
             .formStyle(.grouped)
             #endif
             #if os(iOS)
             .listSectionSpacing(18)
             #endif
-            .toolbar {
-                ToolbarItem(placement: .pigeonSheetClose) {
-                    SheetCloseButton()
-                }
-            }
             .task {
                 await store.loadDiscoveredProjects(force: true)
             }
@@ -273,10 +289,6 @@ struct NewMissionSheet: View {
                     selectedDiscoveredPath = nil
                 }
             }
-        }
-        #if os(macOS)
-        .frame(minWidth: 440, minHeight: 360)
-        #endif
     }
 
     private var projectPicker: some View {

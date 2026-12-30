@@ -480,12 +480,33 @@ private struct RoleEditorSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        Group {
             #if os(macOS)
-            content
-                .frame(minWidth: 560, idealWidth: 620, minHeight: 600, idealHeight: 680)
+            VStack(spacing: 0) {
+                MacSheetHeaderBar(
+                    title: title,
+                    onClose: {
+                        flushPendingAutoSave()
+                        dismiss()
+                    }
+                )
+                content
+            }
+            .frame(minWidth: 560, idealWidth: 620, minHeight: 600, idealHeight: 680)
             #else
-            content
+            NavigationStack {
+                content
+                    .navigationTitle(title)
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            SheetCloseButton(action: {
+                                flushPendingAutoSave()
+                                dismiss()
+                            })
+                        }
+                    }
+            }
             #endif
         }
         .task { await store.loadEngineCatalog() }
@@ -732,15 +753,6 @@ private struct RoleEditorSheet: View {
             }
 
             footer
-        }
-        .navigationTitle(title)
-        #if os(iOS)
-        .navigationBarTitleDisplayMode(.inline)
-        #endif
-        .toolbar {
-            ToolbarItem(placement: .pigeonSheetClose) {
-                SheetCloseButton()
-            }
         }
         .onDisappear { flushPendingAutoSave() }
     }

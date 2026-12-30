@@ -407,44 +407,70 @@ struct WorkspaceFilePreviewSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        Group {
+            #if os(macOS)
             VStack(spacing: 0) {
-                header
-                if preview?.truncated == true {
-                    truncatedBanner
+                MacSheetHeaderBar(
+                    title: preview?.displayName ?? fallbackName,
+                    onClose: { dismiss() },
+                    onBack: backStack.isEmpty ? nil : { goBack() },
+                    backAccessibilityLabel: "返回到上一个文件"
+                ) {
+                    copyButton
                 }
-                Divider().opacity(0.4)
-                content
+                previewBody
             }
-            .navigationTitle(preview?.displayName ?? fallbackName)
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    if !backStack.isEmpty {
-                        Button {
-                            goBack()
-                        } label: {
-                            Label("返回", systemImage: "chevron.left")
+            #else
+            NavigationStack {
+                previewBody
+                    .navigationTitle(preview?.displayName ?? fallbackName)
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarLeading) {
+                            if !backStack.isEmpty {
+                                backButton
+                            }
                         }
-                        .accessibilityLabel("返回到上一个文件")
+                        ToolbarItemGroup(placement: .topBarTrailing) {
+                            copyButton
+                            SheetCloseButton(action: { dismiss() })
+                        }
                     }
-                }
-                ToolbarItemGroup(placement: .pigeonSheetClose) {
-                    PigeonCopyButton(
-                        text: preview?.content ?? "",
-                        title: "复制",
-                        copiedTitle: "已复制"
-                    )
-                    .disabled(preview == nil)
-                    SheetCloseButton()
-                }
             }
+            #endif
         }
         .task(id: loadKey) {
             await loadTarget()
         }
+    }
+
+    private var previewBody: some View {
+        VStack(spacing: 0) {
+            header
+            if preview?.truncated == true {
+                truncatedBanner
+            }
+            Divider().opacity(0.4)
+            content
+        }
+    }
+
+    private var copyButton: some View {
+        PigeonCopyButton(
+            text: preview?.content ?? "",
+            title: "复制",
+            copiedTitle: "已复制"
+        )
+        .disabled(preview == nil)
+    }
+
+    private var backButton: some View {
+        Button {
+            goBack()
+        } label: {
+            Label("返回", systemImage: "chevron.left")
+        }
+        .accessibilityLabel("返回到上一个文件")
     }
 
     private var header: some View {

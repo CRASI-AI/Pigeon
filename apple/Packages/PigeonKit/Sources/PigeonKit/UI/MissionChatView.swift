@@ -287,12 +287,21 @@ struct MissionChatView: View {
                     )
                 }
                 .sheet(isPresented: $showingWorkspaceBinding) {
+                    #if os(iOS)
                     NavigationStack {
                         WorkspaceBindingView(
                             store: store, focusWorkspaceKey: mission.workspaceKey,
-                            showsDismissButton: true
+                            showsDismissButton: true,
+                            onClose: { showingWorkspaceBinding = false }
                         )
                     }
+                    #else
+                    WorkspaceBindingView(
+                        store: store, focusWorkspaceKey: mission.workspaceKey,
+                        showsDismissButton: true,
+                        onClose: { showingWorkspaceBinding = false }
+                    )
+                    #endif
                 }
                 .sheet(item: $historyTarget) { target in
                     SessionHistorySheet(
@@ -336,8 +345,8 @@ struct MissionChatView: View {
                         .navigationTitle("当前会话上下文健康度")
                         .navigationBarTitleDisplayMode(.inline)
                         .toolbar {
-                            ToolbarItem(placement: .pigeonSheetClose) {
-                                SheetCloseButton()
+                            ToolbarItem(placement: .topBarTrailing) {
+                                SheetCloseButton(action: { telemetryPopoverTarget = nil })
                             }
                         }
                     }
