@@ -1,4 +1,9 @@
 import SwiftUI
+#if os(macOS)
+import AppKit
+#elseif os(iOS)
+import UIKit
+#endif
 
 /// The single shared SwiftUI entry point. macOS uses a two-column
 /// NavigationSplitView; iOS uses a TabView with a NavigationStack per tab.
@@ -27,6 +32,12 @@ public struct PigeonRootView: View {
             }
         }
         .preferredColorScheme(store.appearancePreference.colorScheme)
+        .onAppear {
+            applyPlatformAppearance(store.appearancePreference)
+        }
+        .onChange(of: store.appearancePreference) { _, preference in
+            applyPlatformAppearance(preference)
+        }
         .task {
             guard !didStart else { return }
             didStart = true
@@ -38,6 +49,39 @@ public struct PigeonRootView: View {
                 Task { await store.resumeFromForeground() }
             }
         }
+    }
+
+    /// Keep native window chrome, sheets/popovers and the keyboard in sync
+    /// with the in-app preference, including returning to follow the system.
+    private func applyPlatformAppearance(_ preference: PigeonAppearancePreference) {
+        #if os(macOS)
+        let appearance: NSAppearance?
+        switch preference {
+        case .system:
+            appearance = nil
+        case .light:
+            appearance = NSAppearance(named: .aqua)
+        case .dark:
+            appearance = NSAppearance(named: .darkAqua)
+        }
+        NSApp?.appearance = appearance
+        #elseif os(iOS)
+        let style: UIUserInterfaceStyle
+        switch preference {
+        case .system:
+            style = .unspecified
+        case .light:
+            style = .light
+        case .dark:
+            style = .dark
+        }
+        let windows = UIApplication.shared.connectedScenes
+            .compactMap { scene in scene as? UIWindowScene }
+            .flatMap(\.windows)
+        for window in windows {
+            window.overrideUserInterfaceStyle = style
+        }
+        #endif
     }
 }
 
