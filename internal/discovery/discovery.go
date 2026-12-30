@@ -1907,11 +1907,73 @@ func (s *Scanner) discoverMCode(ctx context.Context, match workspaceMatcher) []p
 
 // --- Antigravity summaries discovery --------------------------------------
 
+type agyDiscoveredSession struct {
+	ref protocol.WorkspaceSessionRef
+	mod time.Time
+}
+
 func (s *Scanner) discoverAgy(ctx context.Context, match workspaceMatcher) []protocol.WorkspaceSessionRef {
-	path := s.defaultPath(s.options.AgySQLitePath, ".gemini", "antigravity", "conversation_summaries.db")
-	if path == "" {
-		return nil
+	type agyDatabase struct {
+		path    string
+		fromCLI bool
 	}
+	candidates := []agyDatabase{
+		{path: s.defaultPath(s.options.AgySQLitePath, ".gemini", "antigravity", "conversation_summaries.db")},
+		{path: s.defaultPath(s.options.AgyCLISQLitePath, ".gemini", "antigravity-cli", "conversation_summaries.db"), fromCLI: true},
+	}
+	seenPaths := make(map[string]struct{}, len(candidates))
+	merged := make(map[string]agyDiscoveredSession)
+	for _, candidate := range candidates {
+		if ctx.Err() != nil {
+			break
+		}
+		path := strings.TrimSpace(candidate.path)
+		if path == "" {
+			continue
+		}
+		path = filepath.Clean(path)
+		if _, duplicate := seenPaths[path]; duplicate {
+			continue
+		}
+		seenPaths[path] = struct{}{}
+		for _, item := range scanAgySummariesDatabase(ctx, path, match, candidate.fromCLI) {
+			existing, ok := merged[item.ref.SessionID]
+			if !ok || preferAgyDiscoveredSession(item, existing) {
+				merged[item.ref.SessionID] = item
+			}
+		}
+	}
+	items := make([]agyDiscoveredSession, 0, len(merged))
+	for _, item := range merged {
+		items = append(items, item)
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		if items[i].mod.Equal(items[j].mod) {
+			return items[i].ref.SessionID > items[j].ref.SessionID
+		}
+		return items[i].mod.After(items[j].mod)
+	})
+	out := make([]protocol.WorkspaceSessionRef, 0, maxPerProvider)
+	for _, item := range items {
+		if len(out) >= maxPerProvider {
+			break
+		}
+		out = append(out, item.ref)
+	}
+	return out
+}
+
+func preferAgyDiscoveredSession(candidate, existing agyDiscoveredSession) bool {
+	if candidate.ref.Resumable != existing.ref.Resumable {
+		return candidate.ref.Resumable
+	}
+	if !candidate.mod.Equal(existing.mod) {
+		return candidate.mod.After(existing.mod)
+	}
+	return false
+}
+
+func scanAgySummariesDatabase(ctx context.Context, path string, match workspaceMatcher, fromCLI bool) []agyDiscoveredSession {
 	if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
 		return nil
 	}
@@ -1944,11 +2006,7 @@ func (s *Scanner) discoverAgy(ctx context.Context, match workspaceMatcher) []pro
 		return nil
 	}
 	defer rows.Close()
-	type item struct {
-		ref protocol.WorkspaceSessionRef
-		mod time.Time
-	}
-	items := make([]item, 0)
+	items := make([]agyDiscoveredSession, 0)
 	hint := match.hint("agy")
 	for rows.Next() {
 		if ctx.Err() != nil {
@@ -1983,14 +2041,14 @@ func (s *Scanner) discoverAgy(ctx context.Context, match workspaceMatcher) []pro
 			continue
 		}
 		mod := parseSQLiteTime(rawTime)
-		resumable, origin := agySessionOrigin(appDataDir.String, source.String)
+		resumable, origin := agySessionOriginForDatabase(appDataDir.String, source.String, fromCLI)
 		sessionTitle := safeTitleLimited(title.String, "", maxAgyTitleRunes)
 		if sessionTitle == "" {
 			sessionTitle = safeTitleLimited(
 				stripLeadingTitleNoise(preview.String), "Antigravity 会话", maxAgyTitleRunes,
 			)
 		}
-		items = append(items, item{
+		items = append(items, agyDiscoveredSession{
 			ref: protocol.WorkspaceSessionRef{
 				Provider: "agy", SessionID: sessionID, ShortRef: shortSessionRef(sessionID),
 				Title: sessionTitle, UpdatedAt: formatTimestamp(mod),
@@ -1999,20 +2057,14 @@ func (s *Scanner) discoverAgy(ctx context.Context, match workspaceMatcher) []pro
 			mod: mod,
 		})
 	}
-	sort.SliceStable(items, func(i, j int) bool {
-		if items[i].mod.Equal(items[j].mod) {
-			return items[i].ref.SessionID > items[j].ref.SessionID
-		}
-		return items[i].mod.After(items[j].mod)
-	})
-	out := make([]protocol.WorkspaceSessionRef, 0, maxPerProvider)
-	for _, item := range items {
-		if len(out) >= maxPerProvider {
-			break
-		}
-		out = append(out, item.ref)
+	return items
+}
+
+func agySessionOriginForDatabase(appDataDir, source string, fromCLI bool) (resumable bool, origin string) {
+	if fromCLI && strings.TrimSpace(appDataDir) == "" && strings.TrimSpace(source) == "" {
+		return true, "cli"
 	}
-	return out
+	return agySessionOrigin(appDataDir, source)
 }
 
 func agySessionOrigin(appDataDir, source string) (resumable bool, origin string) {

@@ -281,6 +281,18 @@ type WorkspaceLease struct {
 	Rev          int64  `json:"rev"`
 }
 
+// RunningWorkspaceSession is the neutral, path-free description of one active
+// session that is currently running in a bound workspace. It lets the adapter
+// refuse a new write dispatch without disclosing host paths or transcript data.
+type RunningWorkspaceSession struct {
+	MissionID    string `json:"mission_id"`
+	MissionTitle string `json:"mission_title,omitempty"`
+	Slot         string `json:"slot"`
+	DisplayName  string `json:"display_name,omitempty"`
+	SessionID    string `json:"session_id,omitempty"`
+	State        string `json:"state,omitempty"`
+}
+
 // RunProgressReport appends one bounded progress message for an execution.
 type RunProgressReport struct {
 	MissionID string `json:"mission_id"`

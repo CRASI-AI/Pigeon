@@ -21,6 +21,8 @@ const (
 	maxChatSummaryBytes         = 128 << 10
 	executionOutputArtifactName = "execution-output.md"
 	managerStartupProgressText  = "正在思考并处理中…"
+	siblingContextHeader        = "【同议题其他角色近期动态（只读参考）】\n"
+	currentInstructionHeader    = "\n\n【当前新指令】\n"
 )
 
 // Hub is the neutral execution bridge implemented structurally by core.Hub.
@@ -48,6 +50,20 @@ type EscalationProposer interface {
 
 type attachmentResolver interface {
 	ResolveAttachmentArtifacts(ctx context.Context, missionID string, ids []string) ([]protocol.ImageAttachment, error)
+}
+
+// siblingContextProvider is the optional Hub capability that supplies bounded
+// recent conclusions from other roles in the same mission. Narrow fake Hubs
+// are not required to implement it.
+type siblingContextProvider interface {
+	RecentSiblingContext(ctx context.Context, missionID, excludeSlot string) (string, error)
+}
+
+// runningWorkspaceSessionFinder is the optional Hub capability that detects an
+// external session already running in the same workspace. Narrow fake Hubs are
+// not required to implement it.
+type runningWorkspaceSessionFinder interface {
+	FindRunningWorkspaceSession(ctx context.Context, workspaceKey, excludeMissionID, excludeSlot string) (protocol.RunningWorkspaceSession, bool, error)
 }
 
 func imageExtension(mediaType string) string {
@@ -410,6 +426,30 @@ func (m *Manager) execute(ctx context.Context, handle *runHandle, job protocol.D
 		m.reportFailure(job, "", "WORKSPACE_UNAVAILABLE", "工作区主目录当前不可访问，请重新核对绑定")
 		return
 	}
+	if permission == PermissionWorkspace || permission == PermissionElevatedOnce {
+		if finder, ok := m.hub.(runningWorkspaceSessionFinder); ok {
+			running, found, findErr := finder.FindRunningWorkspaceSession(ctx,
+				job.WorkspaceKey, job.MissionID, job.Slot)
+			if findErr != nil {
+				code, detail := protocolFailure(findErr, "WORKSPACE_STATUS_UNAVAILABLE",
+					"无法确认工作区是否存在其他运行中的会话，写任务未执行")
+				m.reportFailure(job, "", code, detail)
+				return
+			}
+			if found {
+				name := strings.TrimSpace(running.DisplayName)
+				if name == "" {
+					name = strings.TrimSpace(running.Slot)
+				}
+				if name == "" {
+					name = "其他角色"
+				}
+				m.reportFailure(job, "", protocol.CodeLeaseBusy,
+					fmt.Sprintf("角色「%s」正在该工作区运行，请待其空闲后再派发写任务", name))
+				return
+			}
+		}
+	}
 	var attachmentDir string
 	var attachmentPaths []string
 	if len(job.AttachmentIDs) > 0 {
@@ -479,13 +519,21 @@ func (m *Manager) execute(ctx context.Context, handle *runHandle, job protocol.D
 		go m.renewLease(renewCtx, handle, job, execSession, interval)
 	}
 	sink.announceProgress(managerStartupProgressText)
+	prompt := job.Prompt
+	if provider, ok := m.hub.(siblingContextProvider); ok {
+		if summary, summaryErr := provider.RecentSiblingContext(ctx, job.MissionID, job.Slot); summaryErr == nil {
+			if trimmed := strings.TrimSpace(summary); trimmed != "" {
+				prompt = siblingContextHeader + trimmed + currentInstructionHeader + prompt
+			}
+		}
+	}
 	spec := DispatchSpec{
 		MissionID: job.MissionID, RunID: job.RunID, OperationID: job.OperationID,
 		SessionID: execSession.SessionID, Slot: job.Slot, ProviderKind: job.ProviderKind,
 		WorkspaceKey: job.WorkspaceKey, PrimaryPath: binding.PrimaryPath,
 		ExtraPaths:    append([]string(nil), binding.ExtraPaths...),
 		ProviderHints: cloneHints(binding.ProviderHints), Permission: permission,
-		Prompt: job.Prompt, NativeSessionID: job.NativeSessionID,
+		Prompt: prompt, NativeSessionID: job.NativeSessionID,
 		ProxyURL: strings.TrimSpace(m.options.AgyProxyURL),
 		Model:    strings.TrimSpace(job.Model), ReasoningEffort: strings.TrimSpace(job.ReasoningEffort),
 		AttachmentPaths: append([]string(nil), attachmentPaths...), AttachmentDir: attachmentDir,
