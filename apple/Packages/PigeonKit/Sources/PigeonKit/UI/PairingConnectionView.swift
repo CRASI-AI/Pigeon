@@ -351,7 +351,13 @@ struct PairingConnectionView: View {
                 }
                 diagnosticRow("最后同步", store.lastSyncedText)
                 if let offline = store.offlineSummary {
-                    OfflineBanner(text: offline)
+                    OfflineBanner(
+                        text: offline,
+                        isReconnecting: store.connectionState == .connecting,
+                        onRetry: {
+                            Task { await store.reconnectNow(resetTransport: true) }
+                        }
+                    )
                 }
 
                 Divider()

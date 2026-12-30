@@ -188,7 +188,13 @@ struct MissionChatView: View {
                         archivedBanner
                     }
                     if let offline = store.offlineSummary {
-                        OfflineBanner(text: offline)
+                        OfflineBanner(
+                            text: offline,
+                            isReconnecting: store.connectionState == .connecting,
+                            onRetry: {
+                                Task { await store.reconnectNow(resetTransport: true) }
+                            }
+                        )
                     }
                     StoppedBanner(store: store)
                     Divider()
@@ -1102,11 +1108,11 @@ struct MissionChatView: View {
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if let composerError, !composerError.isEmpty {
-                ErrorLine(text: composerError)
+            if let message = composerError, !message.isEmpty {
+                ErrorLine(text: message, onDismiss: { composerError = nil })
             }
             if let error = store.lastCommandErrorMessage, !error.isEmpty {
-                ErrorLine(text: error)
+                ErrorLine(text: error, onDismiss: { store.clearCommandError() })
             }
             if !pendingImages.isEmpty {
                 pendingImageStrip

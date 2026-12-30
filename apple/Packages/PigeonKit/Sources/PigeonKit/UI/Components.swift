@@ -490,6 +490,8 @@ struct StoppedBanner: View {
 
 struct OfflineBanner: View {
     let text: String
+    var isReconnecting: Bool = false
+    var onRetry: (() -> Void)? = nil
 
     private var detail: String {
         let prefix = "离线 · "
@@ -513,6 +515,21 @@ struct OfflineBanner: View {
                 }
             }
             Spacer(minLength: 0)
+            if let onRetry {
+                Button(action: onRetry) {
+                    if isReconnecting {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Text("重试")
+                            .font(.caption.weight(.semibold))
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(isReconnecting)
+                .accessibilityLabel(isReconnecting ? "正在重连" : "重试")
+            }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
@@ -541,13 +558,25 @@ struct ConnectionLight: View {
 
 struct ErrorLine: View {
     let text: String?
+    var onDismiss: (() -> Void)? = nil
 
     var body: some View {
         if let text, !text.isEmpty {
-            Text(text)
-                .font(.caption)
-                .foregroundStyle(.red)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(text)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if let onDismiss {
+                    Button(action: onDismiss) {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .controlSize(.small)
+                    .accessibilityLabel("关闭提示")
+                }
+            }
         }
     }
 }

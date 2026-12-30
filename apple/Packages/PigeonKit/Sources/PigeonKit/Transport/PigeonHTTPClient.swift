@@ -16,6 +16,13 @@ public enum PigeonClientError: Error, Equatable, Sendable, LocalizedError {
         return false
     }
 
+    public var isTransport: Bool {
+        switch self {
+        case .transport, .offline: return true
+        default: return false
+        }
+    }
+
     public var errorDescription: String? {
         switch self {
         case .invalidConfiguration(let message): return message
@@ -41,6 +48,7 @@ public protocol PigeonHTTPTransport: AnyObject {
     var baseURL: URL? { get set }
     var bearerToken: String? { get set }
 
+    func resetConnections()
     func snapshot() async throws -> PigeonSnapshot
     func events(after: Int64, limit: Int) async throws -> EventsBatch
     func messages(missionID: String, limit: Int) async throws -> MessageList
@@ -66,6 +74,8 @@ public protocol PigeonHTTPTransport: AnyObject {
 }
 
 public extension PigeonHTTPTransport {
+    func resetConnections() {}
+
     /// Test transports that do not model local telemetry inherit an empty
     /// list. Production `PigeonHTTPClient` overrides this with the real
     /// authenticated `GET /v0/telemetry` request.
@@ -166,26 +176,57 @@ public final class PigeonHTTPClient: PigeonHTTPTransport {
     public var baseURL: URL?
     public var bearerToken: String?
 
-    private let session: URLSession
+    private let sessionLock = NSLock()
+    private var session: URLSession
+    private let managesSession: Bool
+    private let retryDelaysNanoseconds: [UInt64]
 
-    public init(baseURL: URL? = nil, bearerToken: String? = nil, session: URLSession? = nil) {
+    public init(
+        baseURL: URL? = nil,
+        bearerToken: String? = nil,
+        session: URLSession? = nil,
+        retryDelaysNanoseconds: [UInt64] = [400_000_000, 1_200_000_000]
+    ) {
         self.baseURL = baseURL
         self.bearerToken = bearerToken
+        self.retryDelaysNanoseconds = retryDelaysNanoseconds
         if let session {
             self.session = session
+            self.managesSession = false
         } else {
-            let configuration = URLSessionConfiguration.ephemeral
-            configuration.connectionProxyDictionary = [:]
-            configuration.urlCache = nil
-            configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-            configuration.httpShouldSetCookies = false
-            configuration.httpCookieStorage = nil
-            configuration.urlCredentialStorage = nil
-            configuration.timeoutIntervalForRequest = 15
-            configuration.timeoutIntervalForResource = 30
-            configuration.waitsForConnectivity = false
-            self.session = URLSession(configuration: configuration)
+            self.session = Self.makeSession()
+            self.managesSession = true
         }
+    }
+
+    public func resetConnections() {
+        guard managesSession else { return }
+        sessionLock.lock()
+        let previous = session
+        session = Self.makeSession()
+        sessionLock.unlock()
+        previous.invalidateAndCancel()
+    }
+
+    private static func makeSession() -> URLSession {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.connectionProxyDictionary = [:]
+        configuration.urlCache = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        configuration.httpShouldSetCookies = false
+        configuration.httpCookieStorage = nil
+        configuration.urlCredentialStorage = nil
+        configuration.timeoutIntervalForRequest = 15
+        configuration.timeoutIntervalForResource = 30
+        configuration.waitsForConnectivity = false
+        return URLSession(configuration: configuration)
+    }
+
+    private func currentSession() -> URLSession {
+        sessionLock.lock()
+        let current = session
+        sessionLock.unlock()
+        return current
     }
 
     public func snapshot() async throws -> PigeonSnapshot {
@@ -286,21 +327,22 @@ public final class PigeonHTTPClient: PigeonHTTPTransport {
         }
         return try await send(
             method: "POST", path: "/v0/missions/\(escape(id))/attachments",
-            bodyData: data, contentType: mediaType, authenticated: true
+            bodyData: data, contentType: mediaType, authenticated: true, idempotent: true
         )
     }
 
     public func fetchRawArtifactData(artifactID: String) async throws -> Data {
         try await perform(
             method: "GET", path: "/v0/artifacts/\(escape(artifactID))/raw",
-            query: [], bodyData: nil, contentType: nil, authenticated: true
+            query: [], bodyData: nil, contentType: nil, authenticated: true, idempotent: true
         )
     }
 
     public func command(_ command: DeviceCommand) async throws -> CommandResponse {
         let body = try JSONEncoder().encode(command)
         let response: CommandResponse = try await send(
-            method: "POST", path: "/v0/commands", bodyData: body, authenticated: true
+            method: "POST", path: "/v0/commands", bodyData: body,
+            authenticated: true, idempotent: true
         )
         if response.status == "ok" || response.status == "pending" || response.status == "queued" {
             return response
@@ -326,7 +368,8 @@ public final class PigeonHTTPClient: PigeonHTTPTransport {
         }
         let body = try JSONEncoder().encode(StopRequest(reason: reason, msgID: msgID))
         let response: StopResponse = try await send(
-            method: "POST", path: "/v0/stop", bodyData: body, authenticated: true
+            method: "POST", path: "/v0/stop", bodyData: body,
+            authenticated: true, idempotent: true
         )
         guard response.status == "ok" else {
             throw PigeonClientError.http(status: 200, code: response.status, message: "stop rejected")
@@ -339,7 +382,8 @@ public final class PigeonHTTPClient: PigeonHTTPTransport {
             PairCompleteRequest(code: code, name: name, platform: platform)
         )
         return try await send(
-            method: "POST", path: "/v0/pair/complete", bodyData: body, authenticated: false
+            method: "POST", path: "/v0/pair/complete", bodyData: body,
+            authenticated: false, idempotent: false
         )
     }
 
@@ -349,7 +393,8 @@ public final class PigeonHTTPClient: PigeonHTTPTransport {
     public func updateAPNSToken(_ token: String) async throws {
         let body = try JSONEncoder().encode(UpdateAPNSRequest(apnsToken: token))
         let _: DeviceView = try await send(
-            method: "POST", path: "/v0/devices/apns", bodyData: body, authenticated: true
+            method: "POST", path: "/v0/devices/apns", bodyData: body,
+            authenticated: true, idempotent: true
         )
     }
 
@@ -363,7 +408,7 @@ public final class PigeonHTTPClient: PigeonHTTPTransport {
         }
         let response: SyncExternalResponse = try await send(
             method: "POST", path: "/v0/missions/\(escape(id))/sync-external",
-            bodyData: nil, authenticated: true
+            bodyData: nil, authenticated: true, idempotent: true
         )
         guard response.ok else {
             throw PigeonClientError.http(
@@ -382,7 +427,10 @@ public final class PigeonHTTPClient: PigeonHTTPTransport {
     }
 
     private func get<T: Decodable>(_ path: String, query: [URLQueryItem] = []) async throws -> T {
-        try await send(method: "GET", path: path, query: query, bodyData: nil, authenticated: true)
+        try await send(
+            method: "GET", path: path, query: query, bodyData: nil,
+            authenticated: true, idempotent: true
+        )
     }
 
     private struct ErrorEnvelope: Decodable {
@@ -392,11 +440,13 @@ public final class PigeonHTTPClient: PigeonHTTPTransport {
 
     private func send<T: Decodable>(
         method: String, path: String, query: [URLQueryItem] = [],
-        bodyData: Data?, contentType: String? = nil, authenticated: Bool
+        bodyData: Data?, contentType: String? = nil, authenticated: Bool,
+        idempotent: Bool
     ) async throws -> T {
         let data = try await perform(
             method: method, path: path, query: query, bodyData: bodyData,
-            contentType: contentType, authenticated: authenticated
+            contentType: contentType, authenticated: authenticated,
+            idempotent: idempotent
         )
         do {
             return try JSONDecoder().decode(T.self, from: data)
@@ -407,7 +457,8 @@ public final class PigeonHTTPClient: PigeonHTTPTransport {
 
     private func perform(
         method: String, path: String, query: [URLQueryItem] = [],
-        bodyData: Data?, contentType: String?, authenticated: Bool
+        bodyData: Data?, contentType: String?, authenticated: Bool,
+        idempotent: Bool
     ) async throws -> Data {
         guard let baseURL else {
             throw PigeonClientError.invalidConfiguration("服务端地址尚未设置")
@@ -437,19 +488,39 @@ public final class PigeonHTTPClient: PigeonHTTPTransport {
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
 
-        let data: Data
-        let response: URLResponse
-        do {
-            (data, response) = try await session.data(for: request)
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch let error as URLError where error.code == .cancelled {
-            throw CancellationError()
-        } catch let error as URLError {
-            throw PigeonClientError.transport(error.localizedDescription)
-        } catch {
-            throw PigeonClientError.transport(error.localizedDescription)
+        let retryDelays = Array(retryDelaysNanoseconds.prefix(2))
+        var attempt = 0
+        while true {
+            do {
+                let (data, response) = try await currentSession().data(for: request)
+                return try Self.validated(data: data, response: response)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let error as URLError where error.code == .cancelled {
+                throw CancellationError()
+            } catch let error as URLError {
+                guard idempotent,
+                      Self.isTransientURLError(error.code),
+                      attempt < retryDelays.count else {
+                    throw PigeonClientError.transport(error.localizedDescription)
+                }
+                let delay = retryDelays[attempt]
+                attempt += 1
+                resetConnections()
+                do {
+                    try await Task.sleep(nanoseconds: delay)
+                } catch {
+                    throw CancellationError()
+                }
+            } catch let error as PigeonClientError {
+                throw error
+            } catch {
+                throw PigeonClientError.transport(error.localizedDescription)
+            }
         }
+    }
+
+    private static func validated(data: Data, response: URLResponse) throws -> Data {
         guard let http = response as? HTTPURLResponse else { throw PigeonClientError.invalidResponse }
         let envelope = try? JSONDecoder().decode(ErrorEnvelope.self, from: data)
 
@@ -462,6 +533,21 @@ public final class PigeonHTTPClient: PigeonHTTPTransport {
             )
         }
         return data
+    }
+
+    private static func isTransientURLError(_ code: URLError.Code) -> Bool {
+        switch code {
+        case .networkConnectionLost,
+             .timedOut,
+             .cannotConnectToHost,
+             .cannotFindHost,
+             .dnsLookupFailed,
+             .notConnectedToInternet,
+             .secureConnectionFailed:
+            return true
+        default:
+            return false
+        }
     }
 }
 

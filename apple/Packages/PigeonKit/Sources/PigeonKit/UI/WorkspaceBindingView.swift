@@ -40,7 +40,7 @@ struct WorkspaceBindingView: View {
                         .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
                 }
                 if let error = store.lastCommandErrorMessage, !error.isEmpty {
-                    ErrorLine(text: error)
+                    ErrorLine(text: error, onDismiss: { store.clearCommandError() })
                 }
                 if store.workspaceBindings.isEmpty {
                     emptyState
@@ -392,7 +392,7 @@ private struct WorkspaceEditorSheet: View {
                 }
                 if let error = store.lastCommandErrorMessage, !error.isEmpty {
                     Section {
-                        ErrorLine(text: error)
+                        ErrorLine(text: error, onDismiss: { store.clearCommandError() })
                     }
                 }
                 Section {

@@ -100,7 +100,13 @@ public final class PigeonStore: ObservableObject {
     private let tokenStore: any TokenStore
     private let profileStore: any ConnectionProfileStore
     private let apnsTokenTransportFactory: (URL, String) -> any PigeonHTTPTransport
+    private let networkMonitor: (any NetworkPathMonitoring)?
+    private let networkDebounceNanoseconds: UInt64
     private var syncTask: Task<Void, Never>?
+    private var networkDebounceTask: Task<Void, Never>?
+    private var networkMonitorActive = false
+    private var lastNetworkSnapshot: NetworkPathSnapshot?
+    private var lastCommandErrorIsTransport = false
     private var generation: UInt64 = 0
     private var messageLoadCounts: [String: Int] = [:]
     private var pendingSnapshotRefresh = false
@@ -118,7 +124,9 @@ public final class PigeonStore: ObservableObject {
         ws: any PigeonWSStreaming = PigeonWSClient(),
         tokenStore: any TokenStore,
         profileStore: any ConnectionProfileStore = InMemoryProfileStore(),
-        apnsTokenTransportFactory: ((URL, String) -> any PigeonHTTPTransport)? = nil
+        apnsTokenTransportFactory: ((URL, String) -> any PigeonHTTPTransport)? = nil,
+        networkMonitor: (any NetworkPathMonitoring)? = nil,
+        networkDebounceNanoseconds: UInt64 = 300_000_000
     ) {
         self.http = http
         self.ws = ws
@@ -127,8 +135,15 @@ public final class PigeonStore: ObservableObject {
         self.apnsTokenTransportFactory = apnsTokenTransportFactory ?? { url, token in
             PigeonHTTPClient(baseURL: url, bearerToken: token)
         }
+        self.networkMonitor = networkMonitor
+        self.networkDebounceNanoseconds = networkDebounceNanoseconds
         self.appearancePreference = profileStore.loadAppearance()
         self.missionRolePreferences = profileStore.loadMissionRolePreferences()
+    }
+
+    deinit {
+        networkDebounceTask?.cancel()
+        networkMonitor?.stop()
     }
 
     /// Production wiring: Keychain for the bearer token, UserDefaults only for
@@ -136,7 +151,8 @@ public final class PigeonStore: ObservableObject {
     public static func live() -> PigeonStore {
         PigeonStore(
             tokenStore: KeychainTokenStore(),
-            profileStore: UserDefaultsProfileStore()
+            profileStore: UserDefaultsProfileStore(),
+            networkMonitor: SystemNetworkPathMonitor()
         )
     }
 
@@ -235,6 +251,11 @@ public final class PigeonStore: ObservableObject {
         case .offline: return "离线 · 最后同步 \(lastSyncedText)"
         case .revoked: return "设备已撤销"
         }
+    }
+
+    public func clearCommandError() {
+        lastCommandErrorMessage = nil
+        lastCommandErrorIsTransport = false
     }
 
     /// Current appearance choice. Kept as an alias for callers that read the
@@ -383,6 +404,8 @@ public final class PigeonStore: ObservableObject {
         http.bearerToken = token
         pairedDevice = profileStore.loadDevice()
         connectionState = .connecting
+        lastCommandErrorIsTransport = false
+        startNetworkMonitoring()
         startSyncLoop()
         uploadedAPNSToken = nil
         Task { [weak self] in await self?.uploadAPNSTokenIfPossible() }
@@ -444,11 +467,15 @@ public final class PigeonStore: ObservableObject {
             workspaceTelemetryError = nil
             lastSyncedAt = nil
             connectionState = .connecting
+            lastCommandErrorMessage = nil
+            lastCommandErrorIsTransport = false
+            startNetworkMonitoring()
             startSyncLoop()
             uploadedAPNSToken = nil
             Task { [weak self] in await self?.uploadAPNSTokenIfPossible() }
             return true
         } catch {
+            stopNetworkMonitoring()
             lastErrorMessage = Self.message(for: error)
             connectionState = .unpaired
             return false
@@ -461,6 +488,7 @@ public final class PigeonStore: ObservableObject {
     public func unpairLocal() {
         bestEffortClearServerAPNSToken()
         cancelSyncLoop()
+        stopNetworkMonitoring()
         tokenStore.clear()
         http.bearerToken = nil
         profileStore.saveDevice(nil)
@@ -474,6 +502,7 @@ public final class PigeonStore: ObservableObject {
         lastSyncedAt = nil
         lastErrorMessage = nil
         lastCommandErrorMessage = nil
+        lastCommandErrorIsTransport = false
         artifactPreviews = [:]
         engineCatalog = [:]
         engineCatalogError = nil
@@ -515,6 +544,79 @@ public final class PigeonStore: ObservableObject {
         // GET /v0/events?after=<state.cursor> (and message refresh where
         // needed), then GET /v0/events/ws?after=<cursor> again.
         startSyncLoop()
+    }
+
+    /// Restart the sync loop immediately without the foreground-resume
+    /// bootstrap guard. Used by manual retry, network path recovery and
+    /// transport failures to break a half-open connection instead of waiting
+    /// for the exponential backoff to expire.
+    public func reconnectNow(resetTransport: Bool = true) async {
+        guard connectionState != .unpaired, connectionState != .revoked,
+              serverURL != nil,
+              let token = http.bearerToken, !token.isEmpty else { return }
+        if isBootstrapping && !resetTransport { return }
+        if resetTransport {
+            http.resetConnections()
+            ws.resetConnections()
+            if isBootstrapping {
+                isBootstrapping = false
+            }
+        }
+        startSyncLoop()
+    }
+
+    func handleNetworkPathChange(_ snapshot: NetworkPathSnapshot) {
+        guard networkMonitorActive else { return }
+        if let lastNetworkSnapshot {
+            guard snapshot != lastNetworkSnapshot else { return }
+        } else {
+            lastNetworkSnapshot = snapshot
+            return
+        }
+        lastNetworkSnapshot = snapshot
+        if !snapshot.isSatisfied {
+            networkDebounceTask?.cancel()
+            networkDebounceTask = nil
+            ws.resetConnections()
+            http.resetConnections()
+            if connectionState != .unpaired && connectionState != .revoked {
+                connectionState = .offline
+            }
+            return
+        }
+        networkDebounceTask?.cancel()
+        let delay = networkDebounceNanoseconds
+        networkDebounceTask = Task { [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: delay)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            await self?.reconnectNow(resetTransport: true)
+        }
+    }
+
+    private func startNetworkMonitoring() {
+        guard let networkMonitor else { return }
+        networkDebounceTask?.cancel()
+        networkDebounceTask = nil
+        lastNetworkSnapshot = nil
+        networkMonitorActive = true
+        networkMonitor.start { [weak self] snapshot in
+            Task { @MainActor [weak self] in
+                guard let self, self.networkMonitorActive else { return }
+                self.handleNetworkPathChange(snapshot)
+            }
+        }
+    }
+
+    private func stopNetworkMonitoring() {
+        networkDebounceTask?.cancel()
+        networkDebounceTask = nil
+        networkMonitorActive = false
+        lastNetworkSnapshot = nil
+        networkMonitor?.stop()
     }
 
     // MARK: APNs registration and notification navigation
@@ -729,6 +831,7 @@ public final class PigeonStore: ObservableObject {
         }
         lastSyncedAt = Date()
         lastErrorMessage = nil
+        clearTransportCommandErrorIfNeeded()
         // Quota and local telemetry are separate non-blocking reads; neither
         // must ever hold the WebSocket.
         Task { [weak self] in await self?.refreshQuotas() }
@@ -763,6 +866,7 @@ public final class PigeonStore: ObservableObject {
         }
         lastSyncedAt = Date()
         lastErrorMessage = nil
+        clearTransportCommandErrorIfNeeded()
         Task { [weak self] in await self?.uploadAPNSTokenIfPossible() }
     }
 
@@ -923,6 +1027,7 @@ public final class PigeonStore: ObservableObject {
             case .hello:
                 connectionState = .online
                 lastErrorMessage = nil
+                clearTransportCommandErrorIfNeeded()
                 Task { [weak self] in await self?.loadDiscoveredProjects() }
             case .events:
                 connectionState = .online
@@ -940,6 +1045,7 @@ public final class PigeonStore: ObservableObject {
 
     private func handleUnauthorized() {
         cancelSyncLoop()
+        stopNetworkMonitoring()
         http.bearerToken = nil
         tokenStore.clear()
         profileStore.saveDevice(nil)
@@ -961,6 +1067,7 @@ public final class PigeonStore: ObservableObject {
         workspaceTelemetryError = nil
         lastSyncedAt = nil
         lastCommandErrorMessage = nil
+        lastCommandErrorIsTransport = false
         artifactPreviews = [:]
         engineCatalog = [:]
         engineCatalogError = nil
@@ -1956,15 +2063,35 @@ public final class PigeonStore: ObservableObject {
 
     private func handleCommandError(_ error: Error, missionID: String? = nil) -> Bool {
         if let clientError = error as? PigeonClientError, clientError.isUnauthorized {
+            lastCommandErrorIsTransport = false
             handleUnauthorized()
         } else if Self.isStaleRevision(error) {
+            lastCommandErrorIsTransport = false
             lastCommandErrorMessage = "状态刚刚已变化，已为你同步最新结果，请核对后再操作。"
             refreshAuthoritativeState(afterStaleRevisionFor: missionID)
         } else {
             lastCommandErrorMessage = Self.message(for: error)
-            if case PigeonClientError.offline = error { connectionState = .offline }
+            if let clientError = error as? PigeonClientError, clientError.isTransport {
+                lastCommandErrorIsTransport = true
+                http.resetConnections()
+                if connectionState != .unpaired && connectionState != .revoked {
+                    connectionState = .offline
+                    Task { [weak self] in
+                        await self?.reconnectNow(resetTransport: false)
+                    }
+                }
+            } else {
+                lastCommandErrorIsTransport = false
+                if case PigeonClientError.offline = error { connectionState = .offline }
+            }
         }
         return false
+    }
+
+    private func clearTransportCommandErrorIfNeeded() {
+        guard lastCommandErrorIsTransport else { return }
+        lastCommandErrorMessage = nil
+        lastCommandErrorIsTransport = false
     }
 
     private static func isStaleRevision(_ error: Error) -> Bool {

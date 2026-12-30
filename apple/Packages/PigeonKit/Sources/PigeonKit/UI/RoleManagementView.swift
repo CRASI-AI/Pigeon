@@ -106,7 +106,7 @@ struct RoleManagementView: View {
                         .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
                 }
                 if let error = store.lastCommandErrorMessage, !error.isEmpty {
-                    ErrorLine(text: error)
+                    ErrorLine(text: error, onDismiss: { store.clearCommandError() })
                 }
                 if roles.isEmpty {
                     emptyState

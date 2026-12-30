@@ -255,7 +255,7 @@ struct BindSessionSheet: View {
                 .buttonStyle(.borderedProminent)
                 .disabled(!store.canWrite || store.isMutatingWorkspace)
                 if let error = store.lastCommandErrorMessage, !error.isEmpty {
-                    ErrorLine(text: error)
+                    ErrorLine(text: error, onDismiss: { store.clearCommandError() })
                 }
             }
             .padding(20)
@@ -270,7 +270,7 @@ struct BindSessionSheet: View {
                 feedbackBanner(feedback)
             }
             if let error = store.lastCommandErrorMessage, !error.isEmpty {
-                ErrorLine(text: error)
+                ErrorLine(text: error, onDismiss: { store.clearCommandError() })
                     .padding(.horizontal, 16)
                     .padding(.top, 8)
             }

@@ -1,6 +1,6 @@
 # Pigeon 当前系统权威现状（schema v6）
 
-> 口径日期：**2026-12-30** · 分支 `develop` · Wave 5p 收口。
+> 口径日期：**2026-12-30** · 分支 `develop` · Wave 6a 收口。
 > 本文逐项对照当前源码，是当前系统现状的**单一权威入口**。
 > 历史设计定稿 [architecture-baseline-v1.md](architecture-baseline-v1.md) 仍有价值，但其中
 > 命令集、路由数、schema 版本与部分 Wave 4 衔接项已被后续波次取代，**冲突时以本文为准**。
@@ -50,6 +50,11 @@ iPad 常规宽度与 Mac 共用 `SidebarShellView` 双栏侧边栏（按 `worksp
 - **Wave 5o-A 新增**：同议题兄弟上下文注入、外部运行写冲突防护与 Antigravity CLI 会话库扫描。
 - **Wave 5p 新增**：自动发现默认跳过 macOS TCC 受保护目录（显式绑定豁免），并新增
   `scripts/pigeon-build-reload.sh` 实现本机稳定签名构建、原子替换与 `admin reload` 热更。
+- **Wave 6a 新增**：纯客户端弱网自愈与全天候连接稳定性。新增 `NetworkPathMonitor.swift`
+  感知 Wi-Fi / 蜂窝 / VPN 接口切换；HTTP 托管连接池支持即时重置与幂等安全重试（仅 GET 与
+  幂等 POST，一次性配对及 4xx/5xx/取消/解码错误不重试）；WebSocket 35 秒心跳看门狗主动
+  中止半开死链；Store 按切网事件防抖重连，传输类命令报错触发重连并在同步成功后自动清除；
+  离线横幅支持手动重试、错误条支持关闭与手动清除。
 
 ```text
 四家 Harness（MCP 上行 / CLI 下行 / 本地只读存储）
@@ -274,10 +279,10 @@ Capability Token 由 `pigeond admin attach-observe` 签发（默认 300 秒，`-
 |---|---|---|
 | `Models/` | `JSONValue.swift`、`MessageSemantics.swift`、`PigeonModels.swift`、`PigeonWSFrame.swift` | 冻结协议模型（含 `WorkspaceFilePreview`、`WorkspaceBinding`、`EngineCatalog`、`SessionHistoryList`、图片附件回执）与消息语义解析 |
 | `State/` | `ComposerRouting.swift`、`HumanPresentation.swift`、`PigeonReducer.swift`、`PigeonStore.swift`、`QuotaPresentation.swift` | 事件归并器、`@MainActor` Store（含外观偏好状态）、`@角色` 解析、输入栏路由、人类化文案与额度状态映射 |
-| `Transport/` | `PigeonHTTPClient.swift`、`PigeonWSClient.swift` | 鉴权 HTTP 客户端（含 `fetchWorkspaceFile`、图片上传、同步/历史/目录读取）与 WebSocket 流 |
+| `Transport/` | `NetworkPathMonitor.swift`、`PigeonHTTPClient.swift`、`PigeonWSClient.swift` | 系统网络路径监听（Wi-Fi / 蜂窝 / VPN 变化）、可重置连接池与幂等重试的鉴权 HTTP 客户端（含 `fetchWorkspaceFile`、图片上传、同步/历史/目录读取）与带 35 秒心跳看门狗的 WebSocket 流 |
 | `Storage/` | `ConnectionProfileStore.swift`、`LocalPairingAdmin.swift`、`TokenStore.swift` | 非秘密连接元数据与外观偏好（UserDefaults）、本机配对管理模型/解析器与仅 macOS 的 `pigeond admin` 客户端（明文配对码只在内存/剪贴板）、Keychain Bearer Token（`ThisDeviceOnly`、按 Bundle ID 派生 service） |
 | `UI/` | `ArtifactPreviewSheet.swift`、`BindSessionSheet.swift`、`Components.swift`、`DispatchSheet.swift`、`GateCardView.swift`、`HandoffDispatchGateCardView.swift`、`MarkdownMessageView.swift`、`MissionChatView.swift`、`MissionListView.swift`、`PairingConnectionView.swift`、`PigeonRootView.swift`、`QuotaView.swift`、`RoleManagementView.swift`、`SessionHistorySheet.swift`、`WorkspaceBindingView.swift`、`WorkspaceFilePreviewSheet.swift` | 共享 SwiftUI 界面：议题、Markdown 嵌套渲染、工作区绑定/发现、会话绑定与多轮历史、审批卡、产物/图片/文件预览、模型与推理胶囊、角色与额度管理、三端导航、设置页、外观切换 |
-| `Tests/PigeonKitTests/` | 12 个测试文件（含 `LocalPairingAdminTests.swift`、`MarkdownMessageTests.swift`、`WorkspaceDispatchTests.swift`） | 协议解码、归并器、Store、集成、遥测/额度、Markdown/链接解析、代码高亮、工作区派发、本机配对管理与外观偏好 |
+| `Tests/PigeonKitTests/` | 测试与支撑文件（含 `LocalPairingAdminTests.swift`、`MarkdownMessageTests.swift`、`NetworkResilienceTests.swift`、`WorkspaceDispatchTests.swift`） | 协议解码、归并器、Store、集成、遥测/额度、Markdown/链接解析、代码高亮、工作区派发、本机配对管理、外观偏好与客户端网络韧性（HTTP 重试、WS 看门狗、切网重连和错误生命周期） |
 
 ### 6.2 双端能力
 
@@ -287,6 +292,7 @@ Capability Token 由 `pigeond admin attach-observe` 签发（默认 300 秒，`-
 | Mac 本机配对管理 | Mac 客户端「设置」→「设备配对管理（本机）」仅在本机检测到 `pigeond` 与私有 socket 时显示「添加其他设备（本机签发配对码）」与「已配对设备」卡片；终端 `scripts/pigeon-pair.sh` 默认签发 180 秒 `ios` 码，支持 `--list` / `--revoke`；明文码只在内存/剪贴板，过期或离开页面清空 |
 | 外观与暗黑模式 | 共享「设置」页提供「跟随系统 / 浅色 / 暗黑」分段选择；Mac / iPad / iPhone 立即生效，保存到本机 UserDefaults，重启或重新配对后保留 |
 | 同步 | 启动按 `snapshot → 每议题 messages → WS after=cursor`；回前台或断线恢复先 `GET /v0/events?after=` 补读；离线禁止排队写 |
+| 弱网自愈（Wave 6a） | `NetworkPathMonitor.swift` 监听系统网络路径并区分接口签名（含 `wifi` / `cellular` / `wiredEthernet` / `other` 及接口名）；切网时立即重置 HTTP/WS 连接，恢复后经防抖零等待重连。HTTP 对瞬时断链的 GET 与幂等 POST（含 `msg_id` 命令/急停、APNs、外部同步、附件）自动重试最多 2 次且保持同一请求，`pair/complete`、401、4xx/5xx、取消与解码错误绝不重试；WS 35 秒未收到任意消息/心跳即中止半开连接并报传输错误。传输类命令报错自动触发后台重连，同步成功后仅清除网络报错、保留业务报错；离线横幅支持「重试」，错误条支持关闭与 `clearCommandError()` |
 | 工作区与发现 | 「项目工作区绑定」可选择四家已发现项目自动带入，也可手动填写主目录/附加目录；macOS 支持文件夹选择器，iOS 手输 Mac 绝对路径；绑定 `workspace_default_permission` 与 `provider_hints` |
 | 议题与角色 | 按 `workspace_key` 分组；动态角色管理（名称/描述/色标/引擎/排序/启停/删除，以及系统默认模型/推理层级/授权档位/默认会话续接）；四家引擎在角色管理中统一展示，推理控件在不支持档位或模型无档位时给出只读说明；顶部角色状态与急停按钮；归档/删除 |
 | 输入栏 | 议题备忘（不唤醒 AI）与 `@角色` 派发；会话模式、权限档位、模型与推理强度胶囊随角色与目录动态显示；每个议题按 `(missionID, slot)` 记住最近选择，未设置时沿用角色系统默认值（会话模式再回退系统默认续接）；图片最多 4 张（相册/文件/剪贴板/拖拽） |

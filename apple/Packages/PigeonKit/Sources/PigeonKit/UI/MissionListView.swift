@@ -64,7 +64,13 @@ struct MissionListView: View {
                 StoppedBanner(store: store).listRowInsets(EdgeInsets())
             }
             if let offline = store.offlineSummary {
-                OfflineBanner(text: offline).listRowInsets(EdgeInsets())
+                OfflineBanner(
+                    text: offline,
+                    isReconnecting: store.connectionState == .connecting,
+                    onRetry: {
+                        Task { await store.reconnectNow(resetTransport: true) }
+                    }
+                ).listRowInsets(EdgeInsets())
             }
             if store.missions.isEmpty {
                 Text("还没有议题。点右上角「新建议题」创建第一个议题。")
@@ -190,7 +196,10 @@ struct NewMissionSheet: View {
                             .font(.caption)
                             .foregroundStyle(.orange)
                     }
-                    ErrorLine(text: store.lastCommandErrorMessage)
+                    ErrorLine(
+                        text: store.lastCommandErrorMessage,
+                        onDismiss: { store.clearCommandError() }
+                    )
                     Button {
                         submitting = true
                         Task {
