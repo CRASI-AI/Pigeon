@@ -490,6 +490,7 @@ func dispatchAPNSPushEvent(hub *core.Hub, client *apns.Client, logger *log.Logge
 		WorkspaceKey: meta.WorkspaceKey, GateID: gateID, GateKind: meta.GateKind,
 		RoleName: meta.RoleName, TargetRoleName: meta.TargetRoleName,
 		OutcomeStatus: meta.OutcomeStatus, ArtifactCount: meta.ArtifactCount,
+		EventSeq: ev.Seq,
 	}
 	for _, device := range devices {
 		if !device.Active || device.APNSToken == "" {

@@ -19,6 +19,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -233,8 +234,8 @@ func mustBuildPayload(t *testing.T, n Notification) []byte {
 func TestPayloadIsStructurallyRedactedAndTitleIsSanitized(t *testing.T) {
 	// The constructor's input type must expose exactly the neutral summary fields.
 	typ := reflect.TypeOf(Notification{})
-	if typ.NumField() != 10 {
-		t.Fatalf("Notification has %d fields, want exactly 10", typ.NumField())
+	if typ.NumField() != 11 {
+		t.Fatalf("Notification has %d fields, want exactly 11", typ.NumField())
 	}
 	wantFields := []struct {
 		name string
@@ -250,6 +251,7 @@ func TestPayloadIsStructurallyRedactedAndTitleIsSanitized(t *testing.T) {
 		{"TargetRoleName", reflect.String},
 		{"OutcomeStatus", reflect.String},
 		{"ArtifactCount", reflect.Int},
+		{"EventSeq", reflect.Int64},
 	}
 	for i, want := range wantFields {
 		if typ.Field(i).Name != want.name || typ.Field(i).Type.Kind() != want.kind {
@@ -580,6 +582,25 @@ func TestCollapseIDIgnoresStructuredMetadata(t *testing.T) {
 	}
 }
 
+func TestCollapseIDUsesEventSequenceForNonGateEvents(t *testing.T) {
+	for _, kind := range []string{"report.done", "report.ready", "control.stopped"} {
+		first := Notification{Kind: kind, MissionID: "mis_1", EventSeq: 41}
+		second := first
+		second.EventSeq = 42
+		if CollapseID(first) == CollapseID(second) {
+			t.Fatalf("%s CollapseID ignored the event sequence", kind)
+		}
+	}
+	gateFirst := Notification{
+		Kind: "gate.created", MissionID: "mis_1", GateID: "gate_1", EventSeq: 41,
+	}
+	gateSecond := gateFirst
+	gateSecond.EventSeq = 42
+	if CollapseID(gateFirst) != CollapseID(gateSecond) {
+		t.Fatal("gate.created CollapseID changed for the same gate")
+	}
+}
+
 func TestInvalidTokenCallbacksOn410And400Reasons(t *testing.T) {
 	cases := []struct {
 		name        string
@@ -733,6 +754,9 @@ func TestProxyIsScopedToTheAPNSTransportOnly(t *testing.T) {
 	if withoutProxy.http.Transport != withoutProxy.transport {
 		t.Fatal("APNs client transport is not the configured transport")
 	}
+	if withoutProxy.transport.DialContext == nil {
+		t.Fatal("APNs transport without a proxy has no IPv4-first dialer")
+	}
 	if got := os.Getenv("HTTPS_PROXY"); got != envProxy {
 		t.Fatalf("HTTPS_PROXY changed to %q", got)
 	}
@@ -749,6 +773,9 @@ func TestProxyIsScopedToTheAPNSTransportOnly(t *testing.T) {
 	if withProxy.transport.Proxy == nil {
 		t.Fatal("APNs transport has no Proxy when --apns-proxy is set")
 	}
+	if withProxy.transport.DialContext != nil {
+		t.Fatal("APNs proxied transport should use the standard proxy dialer")
+	}
 	req, _ := http.NewRequest(http.MethodPost, "https://api.sandbox.push.apple.com/3/device/x", nil)
 	proxied, err := withProxy.transport.Proxy(req)
 	if err != nil || proxied.Host != "127.0.0.1:7890" {
@@ -756,6 +783,66 @@ func TestProxyIsScopedToTheAPNSTransportOnly(t *testing.T) {
 	}
 	if got := os.Getenv("HTTPS_PROXY"); got != envProxy {
 		t.Fatalf("HTTPS_PROXY was mutated to %q", got)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestDeliverRetriesTransportErrorOnceAndLogsDeliveredKind(t *testing.T) {
+	_, pemBytes := newTestKey(t)
+	var serverRequests atomic.Int32
+	srv, pool := newHTTP2APNsServer(t, func(w http.ResponseWriter, r *http.Request) {
+		serverRequests.Add(1)
+		w.WriteHeader(http.StatusOK)
+	})
+	logs := &lockedBuffer{}
+	client, err := NewClient(Config{
+		KeyPEM: pemBytes, KeyID: "TESTKEY123", TeamID: "teamfixture",
+		Topic: "com.example.pigeon.app", Endpoint: srv.URL, RootCAs: pool,
+		Logger: log.New(logs, "", 0),
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	base := client.transport
+	var roundTrips atomic.Int32
+	client.http.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if roundTrips.Add(1) == 1 {
+			return nil, io.ErrUnexpectedEOF
+		}
+		return base.RoundTrip(req)
+	})
+	const token = "secret-retry-device-token"
+	const deviceID = "device-retry-secret"
+	const missionID = "mis_retry_secret"
+	const title = "绝密重试任务"
+	if !client.Enqueue(deviceID, token, Notification{
+		Kind: "report.done", MissionID: missionID, MissionTitle: title, EventSeq: 7,
+	}) {
+		t.Fatal("Enqueue returned false for an empty queue")
+	}
+	client.Close()
+	if got := roundTrips.Load(); got != 2 {
+		t.Fatalf("RoundTrip attempts = %d, want 2", got)
+	}
+	if got := serverRequests.Load(); got != 1 {
+		t.Fatalf("server requests = %d, want 1 successful delivery", got)
+	}
+	logText := logs.String()
+	if !strings.Contains(logText, "delivery failed: transport error; retrying once") {
+		t.Fatalf("retry log missing: %q", logText)
+	}
+	if !strings.Contains(logText, "delivered kind=report.done") {
+		t.Fatalf("delivered log missing: %q", logText)
+	}
+	for _, secret := range []string{token, deviceID, missionID, title} {
+		if strings.Contains(logText, secret) {
+			t.Errorf("delivery log leaked %q: %s", secret, logText)
+		}
 	}
 }
 

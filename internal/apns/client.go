@@ -27,9 +27,11 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -53,6 +55,7 @@ const (
 	maxTargetRoleNameRunes = 16
 	maxPayloadBytes        = 4096
 	maxCollapseIDBytes     = 64
+	deliveryRetryDelay     = 500 * time.Millisecond
 
 	sandboxEndpoint    = "https://api.sandbox.push.apple.com"
 	productionEndpoint = "https://api.push.apple.com"
@@ -74,6 +77,7 @@ type Notification struct {
 	TargetRoleName string
 	OutcomeStatus  string
 	ArtifactCount  int
+	EventSeq       int64
 }
 
 type alertPayload struct {
@@ -233,7 +237,11 @@ func BuildPayload(n Notification) ([]byte, error) {
 // CollapseID returns a stable, deterministic value at most 64 bytes long.
 // It is derived only from the summary identity fields, never from content.
 func CollapseID(n Notification) string {
-	sum := sha256.Sum256([]byte("pigeon|" + n.Kind + "|" + n.MissionID + "|" + n.GateID))
+	input := "pigeon|" + n.Kind + "|" + n.MissionID + "|" + n.GateID
+	if !(n.Kind == "gate.created" && n.GateID != "") && n.EventSeq > 0 {
+		input += "|" + strconv.FormatInt(n.EventSeq, 10)
+	}
+	sum := sha256.Sum256([]byte(input))
 	id := hex.EncodeToString(sum[:])
 	if len(id) > maxCollapseIDBytes {
 		id = id[:maxCollapseIDBytes]
@@ -262,6 +270,7 @@ type Config struct {
 }
 
 type job struct {
+	kind        string
 	deviceID    string
 	deviceToken string
 	payload     []byte
@@ -338,6 +347,18 @@ func NewClient(cfg Config) (*Client, error) {
 			return nil, errors.New("apns: proxy must be an http(s):// or socks5:// URL")
 		}
 		transport.Proxy = http.ProxyURL(proxyURL)
+	} else {
+		// Apple's sandbox endpoint can reset TLS over IPv6 from local
+		// networks. Prefer IPv4, then fall back to the standard dual-stack
+		// dialer so IPv6-only and local [::1] endpoints still work.
+		dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+		transport.DialContext = func(ctx context.Context, _ string, addr string) (net.Conn, error) {
+			conn, err := dialer.DialContext(ctx, "tcp4", addr)
+			if err == nil {
+				return conn, nil
+			}
+			return dialer.DialContext(ctx, "tcp", addr)
+		}
 	}
 	httpClient := &http.Client{
 		Transport: transport,
@@ -394,7 +415,7 @@ func (c *Client) Enqueue(deviceID, deviceToken string, n Notification) bool {
 		return false
 	}
 	j := job{
-		deviceID: deviceID, deviceToken: deviceToken,
+		kind: n.Kind, deviceID: deviceID, deviceToken: deviceToken,
 		payload: payload, collapseID: CollapseID(n),
 	}
 	c.mu.Lock()
@@ -435,20 +456,40 @@ func (c *Client) deliver(j job) {
 	}
 	ctx, cancel := context.WithTimeout(c.ctx, c.timeout)
 	defer cancel()
-	url := c.endpoint + "/3/device/" + url.PathEscape(j.deviceToken)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(j.payload))
+	buildRequest := func() (*http.Request, error) {
+		url := c.endpoint + "/3/device/" + url.PathEscape(j.deviceToken)
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(j.payload))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("authorization", "bearer "+providerToken)
+		req.Header.Set("content-type", "application/json")
+		req.Header.Set("apns-topic", c.topic)
+		req.Header.Set("apns-push-type", "alert")
+		req.Header.Set("apns-priority", "10")
+		req.Header.Set("apns-collapse-id", j.collapseID)
+		return req, nil
+	}
+	req, err := buildRequest()
 	if err != nil {
 		c.logger.Printf("delivery request build failed")
 		return
 	}
-	req.Header.Set("authorization", "bearer "+providerToken)
-	req.Header.Set("content-type", "application/json")
-	req.Header.Set("apns-topic", c.topic)
-	req.Header.Set("apns-push-type", "alert")
-	req.Header.Set("apns-priority", "10")
-	req.Header.Set("apns-collapse-id", j.collapseID)
 
 	resp, err := c.http.Do(req)
+	if err != nil && transportRetryable(err, ctx) {
+		c.logger.Printf("delivery failed: transport error; retrying once")
+		if !waitForRetry(ctx) {
+			c.logger.Printf("delivery failed: transport error")
+			return
+		}
+		req, err = buildRequest()
+		if err != nil {
+			c.logger.Printf("delivery request build failed")
+			return
+		}
+		resp, err = c.http.Do(req)
+	}
 	if err != nil {
 		// Never log the raw URL/error: it includes the device token path.
 		c.logger.Printf("delivery failed: transport error")
@@ -457,6 +498,7 @@ func (c *Client) deliver(j job) {
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode == http.StatusOK {
+		c.logger.Printf("delivered kind=%s", sanitizePushText(j.kind, 64))
 		return
 	}
 	var answer struct {
@@ -470,6 +512,24 @@ func (c *Client) deliver(j job) {
 		c.invalidate(j.deviceID)
 	}
 	c.logger.Printf("delivery failed: status=%d reason=%q", resp.StatusCode, reason)
+}
+
+func transportRetryable(err error, ctx context.Context) bool {
+	if err == nil || ctx.Err() != nil {
+		return false
+	}
+	return !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
+}
+
+func waitForRetry(ctx context.Context) bool {
+	timer := time.NewTimer(deliveryRetryDelay)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return true
+	case <-ctx.Done():
+		return false
+	}
 }
 
 func (c *Client) invalidate(deviceID string) {

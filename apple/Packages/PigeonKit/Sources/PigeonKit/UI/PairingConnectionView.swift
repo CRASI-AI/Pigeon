@@ -347,7 +347,10 @@ struct PairingConnectionView: View {
     }
 
     private var diagnostics: some View {
-        DisclosureGroup("诊断与高级说明", isExpanded: $showingDiagnostics) {
+        CollapsibleCardSection(
+            title: "诊断与高级说明",
+            isExpanded: $showingDiagnostics
+        ) {
             VStack(alignment: .leading, spacing: 10) {
                 if let device = store.pairedDevice {
                     diagnosticRow("设备 ID", device.id)
@@ -614,8 +617,8 @@ struct PairingConnectionView: View {
             }
             if !revokedLocalDevices.isEmpty {
                 Divider()
-                DisclosureGroup(
-                    "已撤销记录（\(revokedLocalDevices.count)）",
+                CollapsibleCardSection(
+                    title: "已撤销记录（\(revokedLocalDevices.count)）",
                     isExpanded: $showingRevokedLocalDevices
                 ) {
                     VStack(alignment: .leading, spacing: 10) {
@@ -965,4 +968,48 @@ struct PairingConnectionView: View {
         return formatter.string(from: date)
     }
     #endif
+}
+
+private struct CollapsibleCardSection<Content: View>: View {
+    let title: String
+    @Binding var isExpanded: Bool
+    let content: () -> Content
+
+    init(
+        title: String,
+        isExpanded: Binding<Bool>,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.title = title
+        self._isExpanded = isExpanded
+        self.content = content
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    isExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 12)
+                    Text(title)
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    Spacer()
+                }
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            if isExpanded {
+                content()
+            }
+        }
+    }
 }
