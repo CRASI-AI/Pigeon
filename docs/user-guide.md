@@ -2,7 +2,7 @@
 
 > 写给只想把事情推进的人。你不需要懂协议、schema 或命令行。
 > 需要精确字段、路由和边界时，再查 [current-state.md](current-state.md)。
-> 本手册口径：**2026-12-30** · `develop` · Wave 5e。
+> 本手册口径：**2026-12-30** · `develop` · Wave 5f。
 
 ## 1. 先把 Pigeon 想成三样东西
 
@@ -57,7 +57,40 @@ tailscale serve status
 
 ### 2.3 配对
 
-在 Mac 上执行：
+**Mac 客户端内置（方案 A）**：打开 Mac 版「配对与连接」页，如果本机检测到 `pigeond` 与私有
+socket，会看到两块仅 macOS 可见的卡片：
+
+1. **添加其他设备（本机签发配对码）**：选择平台（`iOS / iPadOS` 或 `macOS`），设备名可选，
+   有效期选 `60 秒` 或 `180 秒`（默认 `180 秒`），点「生成一次性配对码」。结果区显示服务端
+   地址（优先当前已配置地址，否则尝试从本机 `tailscale serve status` 检测，可一键复制）、
+   一次性配对码与「复制配对码」按钮，以及每秒刷新的剩余秒数倒计时。倒计时归零会自动从内存
+   清空明文配对码并提示已过期；点「清除」或离开页面也会立即清空内存。
+2. **已配对设备**：进入页面自动加载，可手动「刷新」。每行显示设备名、平台徽标、本机标记、
+   活跃/已撤销状态和最后在线时间；活跃设备提供「撤销」按钮，点击后先弹二次确认；如果撤销的
+   是本机，会额外提示将立即断开当前连接。
+
+这两块卡片只在这台 Mac 本机通过私有 UDS 工作，不开放任何远程 HTTP/Tailscale 路由；
+iPhone/iPad 客户端不包含本机签发或撤销入口。明文配对码只在内存与剪贴板中短暂存在，不写入
+磁盘文件、日志或管理报告。
+
+**终端脚本（方案 B）**：仓库提供 `scripts/pigeon-pair.sh`，可软链为 `pigeon-pair` 使用：
+
+```sh
+./scripts/pigeon-pair.sh                     # 无参数直接签发 180 秒 ios 配对码
+./scripts/pigeon-pair.sh "iPad Air" ios 120  # 位置参数：设备名 / 平台 / 有效期
+./scripts/pigeon-pair.sh --list              # 列出已配对设备
+./scripts/pigeon-pair.sh --revoke <device-id>
+```
+
+常用选项：`--name <名称>`、`--platform ios|macos`、`--ttl <1..180>`、`--socket <路径>`、
+`--bin <路径>`、`--no-copy`、`--list`、`--revoke <device-id>`、`-h|--help`。脚本默认按
+`$PIGEON_ADMIN_BIN` → `$HOME/.pigeon/bin/pigeond` → PATH 中的 `pigeond` 查找二进制，socket
+默认 `${PIGEON_SOCKET:-$HOME/.pigeon/pigeond.sock}`；平台默认 `ios`，有效期默认 `180` 秒并
+校验 `1..180`。它会尝试从 `tailscale serve status` 提取服务端地址一并打印；macOS 上默认用
+`pbcopy` 只复制配对码本体（加 `--no-copy` 可关闭），并打印有效期与过期时间。`--list` 以表格
+打印设备 ID、名称、平台、活跃/已撤销状态与最后在线时间。
+
+也可以直接使用底层管理命令：
 
 ```sh
 pigeond admin pair --socket ~/.pigeon/pigeond.sock \

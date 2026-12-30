@@ -1,8 +1,8 @@
 # Pigeon（信鸽）
 
 > 个人 Mac 上的群聊式 AI 研发指挥台，Mac + iPhone 原生双端。
-> 当前口径：**2026-12-30** · 分支 `develop` · SQLite **schema v4** · **Wave 5e**
-> （含 Wave 4a/4b 与 Wave 5a–5e 收口）。
+> 当前口径：**2026-12-30** · 分支 `develop` · SQLite **schema v4** · **Wave 5f**
+> （含 Wave 4a/4b 与 Wave 5a–5f 收口）。
 > 权威字段、路由与边界见 [docs/current-state.md](docs/current-state.md)；日常用法见
 > [docs/user-guide.md](docs/user-guide.md)。
 
@@ -48,7 +48,7 @@ MCP 汇报进度、提交只读产物、发起需要你拍板的门禁；你也�
 `0.0.0.0` / `::`。UDS 是本机管理面；HTTP/WS 是双端同步面；下行执行与只读观察都在本机
 运行，远程客户端不直接读宿主机任意路径。
 
-## Wave 4a/4b + Wave 5a–5e 能力一览
+## Wave 4a/4b + Wave 5a–5f 能力一览
 
 | 能力 | 当前状态 |
 |---|---|
@@ -64,6 +64,7 @@ MCP 汇报进度、提交只读产物、发起需要你拍板的门禁；你也�
 | 工作区 Markdown/代码预览 | ✅ 点击 `file://` 链接或 `#L123` 行号锚点打开只读预览；Markdown 渲染/原文切换、代码行号与行号区间高亮、文本行号与复制、128 KB 截断提示 |
 | 图片输入 | ✅ 双端相册/文件/剪贴板/拖拽发图，单条最多 4 张；服务端校验图片类型与 10 MiB 上限，并随派发传给执行器 |
 | 模型与推理选择 | ✅ `GET /v0/engines/catalog` 只读汇总四家本地模型目录；输入栏按角色显示模型与推理强度胶囊，随派发命令下发 |
+| Mac 本机配对工具 | ✅ Mac 客户端「配对与连接」内置「添加其他设备 / 已配对设备」（仅本机私有 UDS；明文码只在内存/剪贴板，过期或离开页面清空）；终端 `scripts/pigeon-pair.sh` 支持一键签发、`--list` 与 `--revoke` |
 | 群聊与审批 | ✅ 群归档/删除、角色管理、全局急停与显式恢复、只读产物预览、APNs 脱敏推送 |
 | 常驻与远程 | ✅ LaunchAgent 常驻 + Tailscale Serve（仅 tailnet）+ 5G 手机远程使用；Mac 防休眠是远程可用性关键 |
 
@@ -87,6 +88,7 @@ MCP 汇报进度、提交只读产物、发起需要你拍板的门禁；你也�
 | `internal/archguard/` | 架构边界、依赖面、脱敏红线的机械守卫测试 |
 | `apple/Packages/PigeonKit/` | macOS/iOS 共享 Swift 包：模型、归并、Store、传输、Storage、UI、单测 |
 | `apple/PigeonApp/` | 多平台 Xcode 工程、entitlements、APNs bridge |
+| `scripts/pigeon-pair.sh` | 本机 `pigeon-pair` 入口：签发一次性配对码、列出/撤销设备；只走本机 `pigeond admin` 与私有 UDS |
 | `docs/` | 现状、用户手册、模板、架构历史与各波次脱敏回执 |
 
 ## 快速启动、常驻与远程
@@ -160,6 +162,33 @@ iPhone 在 5G 下先打开 Tailscale 并确认在线，同一 tailnet 即可访�
 ./pigeond admin devices --socket ~/.pigeon/pigeond.sock
 ./pigeond admin revoke-device --socket ~/.pigeon/pigeond.sock --device-id <device-id>
 ```
+
+日常也可以直接使用本机脚本 `scripts/pigeon-pair.sh`（可软链为 `pigeon-pair`）：
+
+```sh
+./scripts/pigeon-pair.sh                     # 无参数直接签发 180 秒 ios 配对码
+./scripts/pigeon-pair.sh "iPad Air" ios 120  # 位置参数：设备名 / 平台 / 有效期
+./scripts/pigeon-pair.sh --list              # 列出已配对设备
+./scripts/pigeon-pair.sh --revoke <device-id>
+```
+
+脚本默认按 `$PIGEON_ADMIN_BIN` → `$HOME/.pigeon/bin/pigeond` → PATH 中的 `pigeond` 查找二进制，
+socket 默认 `$PIGEON_SOCKET` 或 `~/.pigeon/pigeond.sock`；支持 `--name`、`--platform ios|macos`、
+`--ttl <1..180>`、`--socket`、`--bin`、`--no-copy`。它会尝试从 `tailscale serve status` 带出
+服务端地址，并在 macOS 上默认通过 `pbcopy` 只复制配对码本体（`--no-copy` 可关闭）。明文配对码
+不会写入磁盘文件、日志或 `pigeond admin report`。
+
+Mac 客户端「配对与连接」页在本机检测到 `pigeond` 与私有 socket 时，还会显示两块仅 macOS
+可见的卡片：
+
+- **添加其他设备（本机签发配对码）**：选平台（`iOS / iPadOS` 或 `macOS`）、可选设备名与有效期
+  （`60 秒` / `180 秒`，默认 `180 秒`），一键生成；结果区展示服务端地址、等宽一次性配对码、
+  复制按钮与每秒刷新的剩余倒计时。过期或点「清除」会立即清空内存中的明文配对码；离开页面也会清空。
+- **已配对设备**：进入页面自动加载，支持刷新；每行显示设备名、平台、是否本机、活跃/已撤销状态、
+  最后在线时间；活跃设备可撤销并在确认弹窗中提示影响（撤销本机会额外提示将立即断开当前连接）。
+
+签发与撤销只限这台 Mac 本机通过私有 UDS 执行，不开放任何远程 HTTP/Tailscale 路由；
+iOS/iPadOS 客户端不包含该管理能力。
 
 ### 5. 工作区、会话与上行 MCP
 
