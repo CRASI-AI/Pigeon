@@ -234,8 +234,8 @@ func mustBuildPayload(t *testing.T, n Notification) []byte {
 func TestPayloadIsStructurallyRedactedAndTitleIsSanitized(t *testing.T) {
 	// The constructor's input type must expose exactly the neutral summary fields.
 	typ := reflect.TypeOf(Notification{})
-	if typ.NumField() != 11 {
-		t.Fatalf("Notification has %d fields, want exactly 11", typ.NumField())
+	if typ.NumField() != 12 {
+		t.Fatalf("Notification has %d fields, want exactly 12", typ.NumField())
 	}
 	wantFields := []struct {
 		name string
@@ -252,6 +252,7 @@ func TestPayloadIsStructurallyRedactedAndTitleIsSanitized(t *testing.T) {
 		{"OutcomeStatus", reflect.String},
 		{"ArtifactCount", reflect.Int},
 		{"EventSeq", reflect.Int64},
+		{"Preview", reflect.String},
 	}
 	for i, want := range wantFields {
 		if typ.Field(i).Name != want.name || typ.Field(i).Type.Kind() != want.kind {
@@ -563,6 +564,108 @@ func TestPayloadThreePartCopyCoversOutcomesAndGateKinds(t *testing.T) {
 				t.Errorf("payload contains a raw line break: %s", payload)
 			}
 		})
+	}
+}
+
+func TestPayloadPreviewModeSanitizesSensitiveContentAndFallsBack(t *testing.T) {
+	scheme := "https" + "://"
+	homePath := "/" + "Users" + "/alice/Workspaces/secret.go"
+	privatePath := "/" + "private" + "/tmp/secret.txt"
+	dollarAmount := "$" + "12.34"
+	yenAmount := "¥" + "100"
+	githubToken := "ghp_" + "abcdefghijklmnopqrstuvwxyz012345"
+	jwtToken := "eyJhbGciOiJIUzI1NiJ9." + "eyJzdWIiOiIxIn0." + "signaturevalue"
+	complexPreview := strings.Join([]string{
+		"【外部会话同步】",
+		"# **首句摘要**：[方案文档](" + homePath + ") 已更新",
+		"访问 " + scheme + "example.com/private?id=1 并读取 " + homePath + "，凭据 Bearer tok-secret-123 与 sk-secret-abcdef 及 " + githubToken + " 与 " + jwtToken + " 已撤销",
+		"花费 " + dollarAmount + " 和 " + yenAmount + " 以及 CNY 100",
+		"```sh",
+		"rm -rf " + homePath,
+		"```",
+		"这是后续不应进入锁屏摘要的长段落" + strings.Repeat("长", 100),
+	}, "\n")
+
+	title, subtitle, body, payload := decodeAlert(t, Notification{
+		Kind: "report.done", MissionID: "mis_preview", MissionTitle: "推送联调",
+		RoleName: "执行官", OutcomeStatus: "external_sync", Preview: complexPreview,
+	})
+	if title != "执行官 · 有新回复" {
+		t.Errorf("preview title = %q", title)
+	}
+	if subtitle != "推送联调" {
+		t.Errorf("preview subtitle = %q", subtitle)
+	}
+	if body == "" || utf8.RuneCountInString(body) > maxPreviewRunes {
+		t.Fatalf("preview body length = %d, body = %q", utf8.RuneCountInString(body), body)
+	}
+	if strings.ContainsAny(body, "\r\n") {
+		t.Fatalf("preview body contains a raw line break: %q", body)
+	}
+	if !strings.Contains(body, "首句摘要") || !strings.Contains(body, "已更新") {
+		t.Fatalf("preview body lost readable first sentence: %q", body)
+	}
+	for _, secret := range []string{
+		"【外部会话同步】", scheme, "example.com", homePath, privatePath,
+		"/private/", "Bearer", "tok-secret-123", "sk-secret-abcdef",
+		githubToken, jwtToken, dollarAmount, yenAmount, "CNY 100",
+		"rm -rf", "```", "这是后续不应进入锁屏摘要", "**", "](",
+	} {
+		if strings.Contains(body, secret) {
+			t.Errorf("preview body leaked %q: %s", secret, body)
+		}
+		if bytes.Contains(payload, []byte(secret)) {
+			t.Errorf("preview payload leaked %q: %s", secret, payload)
+		}
+	}
+
+	longPreview := strings.Repeat("甲", 120)
+	_, _, longBody, _ := decodeAlert(t, Notification{
+		Kind: "report.done", RoleName: "执行官", OutcomeStatus: "done", Preview: longPreview,
+	})
+	if utf8.RuneCountInString(longBody) != maxPreviewRunes {
+		t.Fatalf("truncated preview length = %d, want %d", utf8.RuneCountInString(longBody), maxPreviewRunes)
+	}
+	if !strings.HasSuffix(longBody, "…") {
+		t.Fatalf("truncated preview has no ellipsis: %q", longBody)
+	}
+
+	_, _, neutralBody, _ := decodeAlert(t, Notification{
+		Kind: "report.done", MissionTitle: "推送联调", RoleName: "执行官", OutcomeStatus: "done",
+	})
+	if neutralBody != "已完成本轮执行，点击查看" {
+		t.Fatalf("empty preview did not keep neutral body: %q", neutralBody)
+	}
+
+	_, _, codeBody, codePayload := decodeAlert(t, Notification{
+		Kind: "gate.created", MissionTitle: "推送联调", RoleName: "执行官",
+		GateKind: "handoff", Preview: "```\nSECRET_CODE_BODY\n```",
+	})
+	if codeBody != "等待你确认是否跨角色转派" {
+		t.Fatalf("code-only preview did not fall back neutrally: %q", codeBody)
+	}
+	if bytes.Contains(codePayload, []byte("SECRET_CODE_BODY")) {
+		t.Fatalf("code-only preview leaked code body: %s", codePayload)
+	}
+
+	_, _, pathBody, pathPayload := decodeAlert(t, Notification{
+		Kind: "gate.created", MissionTitle: "推送联调", RoleName: "执行官",
+		GateKind: "risk", Preview: homePath + "\n" + privatePath,
+	})
+	if pathBody != "需要你批准单次提权后继续执行" {
+		t.Fatalf("path-only preview did not fall back neutrally: %q", pathBody)
+	}
+	for _, path := range []string{homePath, privatePath} {
+		if bytes.Contains(pathPayload, []byte(path)) {
+			t.Fatalf("path-only preview leaked %q: %s", path, pathPayload)
+		}
+	}
+
+	base := Notification{Kind: "report.done", MissionID: "mis_preview", EventSeq: 9}
+	withPreview := base
+	withPreview.Preview = complexPreview
+	if CollapseID(base) != CollapseID(withPreview) {
+		t.Fatal("CollapseID changed when only the optional preview changed")
 	}
 }
 

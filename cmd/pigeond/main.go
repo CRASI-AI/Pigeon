@@ -43,7 +43,9 @@ Usage:
       HTTP/WS sync API is OFF unless --http-addr is given; wildcard binds are rejected.
       Optional APNs lock-screen hints: --apns-key-file <p8> --apns-key-id <id>
       --apns-team-id <team> --apns-topic <bundle-id> [--apns-env sandbox|production]
-      [--apns-proxy <url>]. Without --apns-key-file APNs is silently off.
+      [--apns-proxy <url>] [--apns-preview none|summary]. Without --apns-key-file
+      APNs is silently off. Preview defaults to none and may be enabled locally
+      via <data-dir>/apns-preview.mode containing summary.
   pigeond mcp --socket <path>
       Start the stateless stdio MCP server. Capability token is read from PIGEON_TOKEN.
   pigeond admin <command> --socket <path> [flags]
@@ -174,6 +176,7 @@ External execution binary overrides: --codex-bin, --agy-bin, --dsh-bin and
 	apnsTopic := fs.String("apns-topic", "", "APNs topic (the app bundle id) paired with --apns-key-file")
 	apnsEnv := fs.String("apns-env", "sandbox", "APNs environment: sandbox or production")
 	apnsProxy := fs.String("apns-proxy", "", "optional proxy URL set only on the APNs http.Transport.Proxy")
+	apnsPreview := fs.String("apns-preview", "", "optional APNs lock-screen preview mode: none or summary (default none, or summary from <data-dir>/apns-preview.mode)")
 	codexBin := fs.String("codex-bin", "", "optional Codex CLI executable override for external execution (default: codex on PATH)")
 	agyBin := fs.String("agy-bin", "", "optional Antigravity CLI executable override for external execution (default: agy on PATH)")
 	dshBin := fs.String("dsh-bin", "", "optional DSF/DSH CLI executable override for external execution (default: dsh on PATH)")
@@ -212,6 +215,10 @@ External execution binary overrides: --codex-bin, --agy-bin, --dsh-bin and
 		apnsKeyPEM = keyBytes
 	}
 	abs, err := uds.PrepareDataDir(*dataDir)
+	if err != nil {
+		return err
+	}
+	apnsPreviewValue, err := resolveAPNSPreviewMode(*apnsPreview, abs)
 	if err != nil {
 		return err
 	}
@@ -411,9 +418,9 @@ External execution binary overrides: --codex-bin, --agy-bin, --dsh-bin and
 		}
 		apnsClient = client
 		hub.SetPushEventHook(func(ev protocol.EventView) {
-			dispatchAPNSPushEvent(hub, client, logger, ev)
+			dispatchAPNSPushEvent(hub, client, logger, ev, apnsPreviewValue)
 		})
-		logger.Printf("apns push enabled (env=%s)", apnsEnvValue)
+		logger.Printf("apns push enabled (env=%s preview=%s)", apnsEnvValue, apnsPreviewValue)
 	}
 
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -461,9 +468,10 @@ External execution binary overrides: --codex-bin, --agy-bin, --dsh-bin and
 
 // dispatchAPNSPushEvent is the composition-layer bridge from the core's
 // neutral event summaries to APNs. It asks the hub for a narrow read-only
-// metadata summary and never reads raw message bodies, gate questions or
-// filesystem paths; internal/apns bounds and sanitizes every display field.
-func dispatchAPNSPushEvent(hub *core.Hub, client *apns.Client, logger *log.Logger, ev protocol.EventView) {
+// metadata summary; only when previewMode is summary does it request the
+// optional bounded preview candidate, which internal/apns force-sanitizes
+// before any display field can enter the payload.
+func dispatchAPNSPushEvent(hub *core.Hub, client *apns.Client, logger *log.Logger, ev protocol.EventView, previewMode string) {
 	if client == nil {
 		return
 	}
@@ -475,7 +483,7 @@ func dispatchAPNSPushEvent(hub *core.Hub, client *apns.Client, logger *log.Logge
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	meta := hub.PushEventMetadata(ctx, ev)
+	meta := hub.PushEventMetadataWithPreview(ctx, ev, previewMode == "summary")
 	gateID := ""
 	if ev.Kind == "gate.created" {
 		gateID = ev.EntityRef
@@ -490,7 +498,7 @@ func dispatchAPNSPushEvent(hub *core.Hub, client *apns.Client, logger *log.Logge
 		WorkspaceKey: meta.WorkspaceKey, GateID: gateID, GateKind: meta.GateKind,
 		RoleName: meta.RoleName, TargetRoleName: meta.TargetRoleName,
 		OutcomeStatus: meta.OutcomeStatus, ArtifactCount: meta.ArtifactCount,
-		EventSeq: ev.Seq,
+		EventSeq: ev.Seq, Preview: meta.Preview,
 	}
 	for _, device := range devices {
 		if !device.Active || device.APNSToken == "" {
@@ -498,6 +506,31 @@ func dispatchAPNSPushEvent(hub *core.Hub, client *apns.Client, logger *log.Logge
 		}
 		client.Enqueue(device.ID, device.APNSToken, n)
 	}
+}
+
+// resolveAPNSPreviewMode picks the APNs lock-screen preview mode. An explicit
+// --apns-preview value wins and must be none or summary; otherwise the optional
+// private <data-dir>/apns-preview.mode file is read once at startup and only
+// summary enables the sanitized preview. Missing or unrecognized file values
+// fall back to none, preserving the zero-body baseline by default.
+func resolveAPNSPreviewMode(explicit, dataDir string) (string, error) {
+	value := strings.ToLower(strings.TrimSpace(explicit))
+	if value != "" {
+		switch value {
+		case "none", "summary":
+			return value, nil
+		default:
+			return "", fmt.Errorf("--apns-preview must be none or summary, got %q", explicit)
+		}
+	}
+	raw, err := os.ReadFile(filepath.Join(dataDir, "apns-preview.mode"))
+	if err != nil {
+		return "none", nil
+	}
+	if strings.ToLower(strings.TrimSpace(string(raw))) == "summary" {
+		return "summary", nil
+	}
+	return "none", nil
 }
 
 // defaultRoleSeeds is the first-run preset written only when the durable role

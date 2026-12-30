@@ -121,9 +121,11 @@ type EventsBatch struct {
 }
 
 // PushMetadata is the neutral, bounded structured summary used to render a
-// lock-screen notification. It carries only identity and classification
-// fields: never chat text, questions, options, reasons, paths, error details,
-// balances or tokens.
+// lock-screen notification. By default it carries only identity and
+// classification fields: never chat text, questions, options, reasons, paths,
+// error details, balances or tokens. Preview is an optional, explicitly
+// requested raw candidate (bounded by the core layer and force-sanitized by
+// internal/apns) used only when the local summary preview mode is enabled.
 type PushMetadata struct {
 	MissionTitle   string `json:"mission_title,omitempty"`
 	WorkspaceKey   string `json:"workspace_key,omitempty"`
@@ -132,6 +134,7 @@ type PushMetadata struct {
 	GateKind       string `json:"gate_kind,omitempty"`
 	OutcomeStatus  string `json:"outcome_status,omitempty"`
 	ArtifactCount  int    `json:"artifact_count,omitempty"`
+	Preview        string `json:"preview,omitempty"`
 }
 
 // ArtifactPreview is a bounded, read-only text view of an immutable object.

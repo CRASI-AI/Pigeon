@@ -5,9 +5,12 @@
 //
 // The notification payload carries only a neutral kind, a mission id, an
 // optional gate id and a three-part alert rendered from structurally bounded
-// metadata fields. Chat text, gate questions/options/reasons/replies, report
-// bodies, error details, balances and file paths are structurally impossible
-// to pass to BuildPayload.
+// metadata fields. By default (preview mode none) chat text, gate
+// questions/options/reasons/replies, report bodies, error details, balances
+// and file paths are structurally impossible to pass to BuildPayload. When the
+// local operator opts into preview mode summary, the optional Preview field
+// holds a bounded raw candidate that sanitizePushPreview force-redacts before
+// it can become the alert body; the zero-body baseline remains the default.
 package apns
 
 import (
@@ -31,6 +34,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -53,6 +57,7 @@ const (
 	maxWorkspaceKeyRunes   = 24
 	maxRoleNameRunes       = 16
 	maxTargetRoleNameRunes = 16
+	maxPreviewRunes        = 80
 	maxPayloadBytes        = 4096
 	maxCollapseIDBytes     = 64
 	deliveryRetryDelay     = 500 * time.Millisecond
@@ -62,10 +67,11 @@ const (
 )
 
 // Notification is the complete, structurally redacted input to the payload
-// builder. It has exactly the neutral identity and classification fields by
-// design: there is no way to express question, options, reason, reply text,
-// message body, error details, balance or a filesystem path. Adding a field
-// here is a privacy red-line regression.
+// builder. It carries only the neutral identity and classification fields plus
+// the optional Preview candidate, which is force-sanitized and bounded before
+// rendering. There is no field for structured questions, options, reasons,
+// reply metadata, paths, balances or tokens. Adding a field here is a privacy
+// red-line regression unless it is explicitly sanitized and tested.
 type Notification struct {
 	Kind           string
 	MissionID      string
@@ -78,6 +84,7 @@ type Notification struct {
 	OutcomeStatus  string
 	ArtifactCount  int
 	EventSeq       int64
+	Preview        string
 }
 
 type alertPayload struct {
@@ -170,6 +177,9 @@ func alertSubtitle(n Notification) string {
 }
 
 func alertBody(n Notification) string {
+	if preview := sanitizePushPreview(n.Preview); preview != "" {
+		return preview
+	}
 	artifactCount := n.ArtifactCount
 	if artifactCount < 0 {
 		artifactCount = 0
@@ -205,6 +215,126 @@ func alertBody(n Notification) string {
 	default:
 		return "打开 Pigeon 查看"
 	}
+}
+
+var (
+	fencedCodeBlockRE  = regexp.MustCompile("(?s)```.*?```")
+	markdownLinkRE     = regexp.MustCompile(`\[([^\]]*)\]\([^)]*\)`)
+	urlFragmentRE      = regexp.MustCompile(`(?i)(?:https?|file|wss?)://[^\s<>"',;，。；、）】」』]+`)
+	homePathRE         = regexp.MustCompile(`(?:~|/(?:Users|home|private|var|tmp))/[^\s<>"',;，。；、）】」』]*`)
+	bearerTokenRE      = regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+`)
+	skTokenRE          = regexp.MustCompile(`(?i)\bsk-[A-Za-z0-9_-]{3,}`)
+	githubTokenRE      = regexp.MustCompile(`(?i)\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{3,}`)
+	jwtTokenRE         = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){0,2}`)
+	opaqueTokenRE      = regexp.MustCompile(`\b[A-Za-z0-9_-]{24,}\b`)
+	currencyPrefixRE   = regexp.MustCompile(`(?i)(?:\$|¥|￥|€|£)\s*\d[\d,]*(?:\.\d+)?`)
+	currencyCodePreRE  = regexp.MustCompile(`(?i)\b(?:cny|usd|rmb|eur|gbp|jpy|hkd)\s*\d[\d,]*(?:\.\d+)?\b`)
+	currencyCodePostRE = regexp.MustCompile(`(?i)\d[\d,]*(?:\.\d+)?\s*(?:cny|usd|rmb|eur|gbp|jpy|hkd)\b`)
+	linePrefixRE       = regexp.MustCompile(`^\s*(?:#{1,6}\s*|>\s*|[-*]\s+|\d+\.\s+)`)
+)
+
+// sanitizePushPreview force-redacts a raw preview candidate into a single
+// bounded lock-screen sentence. It strips the external-sync marker, drops
+// fenced code blocks, folds Markdown links to their label, removes Markdown
+// markers and sensitive fragments (URLs, absolute/home paths, credentials,
+// long opaque tokens and currency amounts), then keeps the first meaningful
+// paragraph collapsed onto one line and at most maxPreviewRunes runes long.
+func sanitizePushPreview(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	text := strings.ReplaceAll(raw, "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
+	text = fencedCodeBlockRE.ReplaceAllString(text, " ")
+	if idx := strings.Index(text, "```"); idx >= 0 {
+		text = text[:idx]
+	}
+	text = stripLeadingSyncMarker(text)
+	for i := 0; i < 3; i++ {
+		next := markdownLinkRE.ReplaceAllString(text, "${1}")
+		if next == text {
+			break
+		}
+		text = next
+	}
+
+	var paragraphs []string
+	var current []string
+	flush := func() {
+		if len(current) > 0 {
+			paragraphs = append(paragraphs, strings.Join(current, " "))
+			current = nil
+		}
+	}
+	for _, line := range strings.Split(text, "\n") {
+		cleaned := sanitizePushPreviewLine(line)
+		if cleaned == "" {
+			flush()
+			continue
+		}
+		if !hasReadablePreviewContent(cleaned) {
+			continue
+		}
+		current = append(current, cleaned)
+	}
+	flush()
+	if len(paragraphs) == 0 {
+		return ""
+	}
+	return truncatePushPreviewRunes(paragraphs[0])
+}
+
+func stripLeadingSyncMarker(text string) string {
+	text = strings.TrimSpace(text)
+	for strings.HasPrefix(text, "【外部会话同步】") {
+		text = strings.TrimSpace(strings.TrimPrefix(text, "【外部会话同步】"))
+	}
+	return text
+}
+
+func sanitizePushPreviewLine(line string) string {
+	line = strings.TrimSpace(line)
+	for i := 0; i < 4; i++ {
+		before := line
+		if loc := linePrefixRE.FindStringIndex(line); loc != nil && loc[0] == 0 {
+			line = strings.TrimSpace(line[loc[1]:])
+		}
+		line = strings.ReplaceAll(line, "**", "")
+		line = strings.ReplaceAll(line, "__", "")
+		line = strings.ReplaceAll(line, "`", "")
+		line = strings.TrimSpace(strings.TrimPrefix(line, "【外部会话同步】"))
+		if line == before {
+			break
+		}
+	}
+	for _, re := range []*regexp.Regexp{
+		urlFragmentRE, homePathRE, bearerTokenRE, skTokenRE, githubTokenRE,
+		jwtTokenRE, opaqueTokenRE, currencyPrefixRE, currencyCodePreRE, currencyCodePostRE,
+	} {
+		line = re.ReplaceAllString(line, " ")
+	}
+	return strings.TrimSpace(strings.Join(strings.Fields(line), " "))
+}
+
+func hasReadablePreviewContent(text string) bool {
+	for _, r := range text {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func truncatePushPreviewRunes(text string) string {
+	runes := []rune(text)
+	if len(runes) <= maxPreviewRunes {
+		return text
+	}
+	cut := maxPreviewRunes - 1
+	for cut > 0 && unicode.IsSpace(runes[cut-1]) {
+		cut--
+	}
+	return string(runes[:cut]) + "…"
 }
 
 // BuildPayload constructs the lock-screen JSON from the redacted metadata

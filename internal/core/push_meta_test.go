@@ -284,3 +284,157 @@ func TestPushEventMetadataExtractsReportOutcomesWithoutBodyLeak(t *testing.T) {
 		})
 	}
 }
+
+func TestPushEventMetadataWithPreviewExtractsOnlyWhenRequested(t *testing.T) {
+	e := newTestEnv(t, nil, nil)
+	ctx := context.Background()
+	seedPushMetadataRoles(t, e)
+
+	insertPushMetadataMessage(
+		t, e, "msg_preview_done", "report.done", e.attach.SessionID, "executor", "op_preview_done",
+		`{"kind":"done","outcome":"已修复推送首句提取","artifact_ids":[]}`,
+	)
+	insertPushMetadataMessage(
+		t, e, "msg_preview_external", "report.done", e.attach.SessionID, "executor", "op_preview_external",
+		`{"kind":"done","outcome":"【外部会话同步】\n外部会话已同步","artifact_ids":[]}`,
+	)
+	insertPushMetadataMessage(
+		t, e, "msg_preview_failed", "report.done", "", "reviewer", "op_preview_failed",
+		`{"kind":"done","outcome":"执行失败：缺少运行环境","artifact_ids":[]}`,
+	)
+	insertPushMetadataMessage(
+		t, e, "msg_preview_ready", "report.ready", e.attach.SessionID, "executor", "op_preview_ready",
+		`{"kind":"ready","staged_path":"SECRET_STAGED_PATH"}`,
+	)
+	insertPushMetadataMessage(
+		t, e, "msg_preview_long", "report.done", "", "executor", "op_preview_long",
+		`{"kind":"done","outcome":"`+strings.Repeat("长", 600)+`"}`,
+	)
+
+	insertPushMetadataGate(t, e, "gate_preview_question", "question", e.attach.SessionID,
+		`{"question":"是否继续执行下一步"}`)
+	insertPushMetadataGate(t, e, "gate_preview_risk", "risk", e.attach.SessionID,
+		`{"reason":"需要单次提权运行测试","question":"回退问题"}`)
+	insertPushMetadataGate(t, e, "gate_preview_risk_fallback", "risk", e.attach.SessionID,
+		`{"reason":"","question":"回退问题文本"}`)
+	insertPushMetadataGate(t, e, "gate_preview_handoff", "handoff", e.attach.SessionID,
+		`{"prompt":"请评审检查改动","objective_ref":"目标引用回退","target_slot":"reviewer"}`)
+	insertPushMetadataGate(t, e, "gate_preview_handoff_fallback", "handoff", e.attach.SessionID,
+		`{"prompt":"","objective_ref":"目标引用文本","target_slot":"reviewer"}`)
+	insertPushMetadataGate(t, e, "gate_preview_plan", "plan", e.attach.SessionID,
+		`{"question":"计划是否确认"}`)
+	insertPushMetadataGate(t, e, "gate_preview_scope", "scope_change", e.attach.SessionID,
+		`{"question":"范围是否变更"}`)
+
+	cases := []struct {
+		name        string
+		ev          protocol.EventView
+		wantPreview string
+	}{
+		{
+			name: "done normal outcome",
+			ev: protocol.EventView{
+				MissionID: e.mission.ID, Kind: "report.done", EntityRef: "msg_preview_done",
+			},
+			wantPreview: "已修复推送首句提取",
+		},
+		{
+			name: "done external sync outcome",
+			ev: protocol.EventView{
+				MissionID: e.mission.ID, Kind: "report.done", EntityRef: "msg_preview_external",
+			},
+			wantPreview: "【外部会话同步】\n外部会话已同步",
+		},
+		{
+			name: "done failed outcome",
+			ev: protocol.EventView{
+				MissionID: e.mission.ID, Kind: "report.done", EntityRef: "msg_preview_failed",
+			},
+			wantPreview: "执行失败：缺少运行环境",
+		},
+		{
+			name: "report ready keeps preview empty",
+			ev: protocol.EventView{
+				MissionID: e.mission.ID, Kind: "report.ready", EntityRef: "msg_preview_ready",
+			},
+			wantPreview: "",
+		},
+		{
+			name: "question gate reads question",
+			ev: protocol.EventView{
+				MissionID: e.mission.ID, Kind: "gate.created", EntityRef: "gate_preview_question",
+			},
+			wantPreview: "是否继续执行下一步",
+		},
+		{
+			name: "risk gate prefers reason",
+			ev: protocol.EventView{
+				MissionID: e.mission.ID, Kind: "gate.created", EntityRef: "gate_preview_risk",
+			},
+			wantPreview: "需要单次提权运行测试",
+		},
+		{
+			name: "risk gate falls back to question",
+			ev: protocol.EventView{
+				MissionID: e.mission.ID, Kind: "gate.created", EntityRef: "gate_preview_risk_fallback",
+			},
+			wantPreview: "回退问题文本",
+		},
+		{
+			name: "handoff gate prefers prompt",
+			ev: protocol.EventView{
+				MissionID: e.mission.ID, Kind: "gate.created", EntityRef: "gate_preview_handoff",
+			},
+			wantPreview: "请评审检查改动",
+		},
+		{
+			name: "handoff gate falls back to objective ref",
+			ev: protocol.EventView{
+				MissionID: e.mission.ID, Kind: "gate.created", EntityRef: "gate_preview_handoff_fallback",
+			},
+			wantPreview: "目标引用文本",
+		},
+		{
+			name: "plan gate reads question",
+			ev: protocol.EventView{
+				MissionID: e.mission.ID, Kind: "gate.created", EntityRef: "gate_preview_plan",
+			},
+			wantPreview: "计划是否确认",
+		},
+		{
+			name: "scope change gate reads question",
+			ev: protocol.EventView{
+				MissionID: e.mission.ID, Kind: "gate.created", EntityRef: "gate_preview_scope",
+			},
+			wantPreview: "范围是否变更",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			legacy := e.h.PushEventMetadata(ctx, tc.ev)
+			if legacy.Preview != "" {
+				t.Errorf("legacy PushEventMetadata populated preview = %q", legacy.Preview)
+			}
+			disabled := e.h.PushEventMetadataWithPreview(ctx, tc.ev, false)
+			if disabled.Preview != "" {
+				t.Errorf("includePreview=false populated preview = %q", disabled.Preview)
+			}
+			enabled := e.h.PushEventMetadataWithPreview(ctx, tc.ev, true)
+			if enabled.Preview != tc.wantPreview {
+				t.Errorf("includePreview=true preview = %q, want %q", enabled.Preview, tc.wantPreview)
+			}
+		})
+	}
+
+	ready := e.h.PushEventMetadataWithPreview(ctx, protocol.EventView{
+		MissionID: e.mission.ID, Kind: "report.ready", EntityRef: "msg_preview_ready",
+	}, true)
+	assertPushMetadataRedacted(t, ready, "SECRET_STAGED_PATH", "staged_path")
+
+	longMeta := e.h.PushEventMetadataWithPreview(ctx, protocol.EventView{
+		MissionID: e.mission.ID, Kind: "report.done", EntityRef: "msg_preview_long",
+	}, true)
+	if got := len([]rune(longMeta.Preview)); got != maxPushPreviewSourceRunes {
+		t.Fatalf("long preview rune count = %d, want %d", got, maxPushPreviewSourceRunes)
+	}
+}

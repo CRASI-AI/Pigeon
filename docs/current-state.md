@@ -1,6 +1,6 @@
 # Pigeon 当前系统权威现状（schema v6）
 
-> 口径日期：**2026-12-30** · 分支 `develop` · Wave 6c 收口。
+> 口径日期：**2026-12-30** · 分支 `develop` · Wave 6d 收口。
 > 本文逐项对照当前源码，是当前系统现状的**单一权威入口**。
 > 历史设计定稿 [architecture-baseline-v1.md](architecture-baseline-v1.md) 仍有价值，但其中
 > 命令集、路由数、schema 版本与部分 Wave 4 衔接项已被后续波次取代，**冲突时以本文为准**。
@@ -67,6 +67,10 @@ iPad 常规宽度与 Mac 共用 `SidebarShellView` 双栏侧边栏（按 `worksp
   `delete-device` 与 `prune-revoked-devices`，均只走本机私有 UDS；Mac 客户端「已配对设备」
   主列表只展示活跃设备，已撤销记录默认折叠并支持单条删除与一键清空。远程 HTTP `/v0/*`
   路由数保持 20 条，SQLite schema 与 `internal/mcp` 不变。
+- **Wave 6d 新增**：APNs 锁屏脱敏首句摘要（方案 B，默认关闭）。`pigeond serve` 新增
+  `--apns-preview=none|summary`（默认 `none`），也可由本机私有文件
+  `<data-dir>/apns-preview.mode` 写入 `summary` 开启，显式参数优先；仓库默认仍保持零正文
+  上云基线，`summary` 模式下 Body 展示强制脱敏且 ≤ 80 字的首句摘要。
 
 ```text
 四家 Harness（MCP 上行 / CLI 下行 / 本地只读存储）
@@ -387,7 +391,10 @@ Capability Token 由 `pigeond admin attach-observe` 签发（默认 300 秒，`-
 ### 7.5 APNs 锁屏推送（Wave 3b，延续到当前）
 
 - 启动参数（全可选）：`--apns-key-file`、`--apns-key-id`、`--apns-team-id`、`--apns-topic`、
-  `--apns-env`（默认 `sandbox`）、`--apns-proxy`。`--apns-key-file` 为空时静默关闭；
+  `--apns-env`（默认 `sandbox`）、`--apns-proxy`、`--apns-preview`（默认 `none`，可选
+  `none|summary`；未显式传参时只读 `<data-dir>/apns-preview.mode`，去除首尾空白并转小写后
+  仅 `summary` 启用，其余或文件不存在回退 `none`；显式传参优先且非法值启动即报错）。开启时
+  启动日志打印 `apns push enabled (env=<env> preview=<none|summary>)`。`--apns-key-file` 为空时静默关闭；
   非空时前四个必填；`.p8` 永远不入仓库。实现为 Go 标准库 ES256 provider JWT
   （45 分钟缓存、HTTP/2、64 容量异步队列、10 秒单请求超时、无效 token 自动清空）。
 - 只有 4 类事件触发：`gate.created`、`report.ready`、`report.done`、`control.stopped`。
@@ -399,6 +406,20 @@ Capability Token 由 `pigeond admin attach-observe` 签发（默认 300 秒，`-
   `WorkspaceKey`（≤24）、`RoleName`（≤16）、`TargetRoleName`（≤16）统一去换行/控制字符并按
   rune 截断；`CollapseID` 仍只由 `kind`/`mission_id`/`gate_id` 派生。**不含**问题/选项/原因/
   回复/正文/路径/错误详情/余额/Token。
+- **可选脱敏首句摘要（Wave 6d）**：`protocol.PushMetadata` 新增可选 `Preview` 字段；
+  `Hub.PushEventMetadataWithPreview(ctx, ev, includePreview)` 仅在 `includePreview=true` 时
+  按需提取候选原文（`report.done` 取 `body_json.outcome` 覆盖正常/外部同步/失败；
+  `gate.created` 的 `risk` 优先 `reason` 回退 `question`，`handoff` 优先 `prompt` 回退
+  `objective_ref`，`question`/`plan`/`scope_change` 取 `question`；`report.ready` 不暴露
+  `staged_path` 而留空），先按 UTF-8 rune 截断到 ≤ 512 runes；原
+  `PushEventMetadata(ctx, ev)` 签名不变并以 `includePreview=false` 保持零正文基线。
+  `dispatchAPNSPushEvent` 仅在 `previewMode == "summary"` 传 `includePreview=true` 并填充
+  `apns.Notification.Preview`。`internal/apns.sanitizePushPreview` 统一强制脱敏：去掉开头
+  `【外部会话同步】` 标记、剔除围栏代码块、Markdown 链接折叠为展示文字、剥离行首 Markdown
+  前缀与 `**`/`__`/反引号、移除 URL、绝对/家目录路径、`Bearer`/`sk-`/`ghp_`/JWT 等凭据与
+  长不透明 Token 以及金额/余额字样，提取第一段可读内容合并为单行并截断到 ≤ 80 runes
+  （超长末尾补 `…`）；`Preview` 为空或清洗后为空时回退原有中性结构化 Body，`none` 模式
+  保持原样。`CollapseID` 与 `aps.alert` 键白名单（`title`/`subtitle`/`body`）不变。
 - 客户端 entitlement 只有两份平台文件：iOS `aps-environment = development`、macOS
   `com.apple.developer.aps-environment = development`；当前是开发环境，未做生产分发切换。
   `POST /v0/devices/apns` 只能改当前设备自己的 token。设备表只存 `apns_token` 值（服务端
@@ -635,8 +656,9 @@ Capability Token 由 `pigeond admin attach-observe` 签发（默认 300 秒，`-
   转派目标角色，`report.done` 仅从 `body_json` 分类外部同步/失败/完成并统计 `artifact_ids`，
   绝不复制正文、问题、选项、原因、路径、错误详情、余额或 Token。`apns.Notification` 保持严格
   白名单字段（`Kind`、`MissionID`、`MissionTitle`、`WorkspaceKey`、`GateID`、`GateKind`、
-  `RoleName`、`TargetRoleName`、`OutcomeStatus`、`ArtifactCount`），`BuildPayload` 生成
-  `title`/`subtitle`/`body` 三段文案并做字段级 rune 截断与换行/控制字符清洗。
+  `RoleName`、`TargetRoleName`、`OutcomeStatus`、`ArtifactCount`），Wave 6d 追加的
+  `Preview` 仅在 `summary` 模式下由 `sanitizePushPreview` 强制脱敏后生成 Body；`BuildPayload`
+  生成 `title`/`subtitle`/`body` 三段文案并做字段级 rune 截断与换行/控制字符清洗。
 - **统一关闭**：`Components.swift` 新增共享 `SheetCloseButton`（`xmark` 图标、iOS 44pt /
   macOS 32pt 热区、`.accessibilityLabel("关闭")`）与 `.pigeonSheetClose` 工具栏位置（iOS
   `.topBarTrailing`、macOS `.confirmationAction`）；`BindSessionSheet`、

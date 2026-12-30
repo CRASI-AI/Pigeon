@@ -210,7 +210,17 @@ func (h *Hub) MissionTitle(ctx context.Context, missionID string) (string, bool)
 // owner role, handoff target role, report author role and report outcome class
 // in one read transaction. It never copies message bodies, gate questions,
 // options, reasons, paths, error details, balances or tokens into the result.
+// It is the zero-preview baseline: Preview is always empty.
 func (h *Hub) PushEventMetadata(ctx context.Context, ev protocol.EventView) protocol.PushMetadata {
+	return h.PushEventMetadataWithPreview(ctx, ev, false)
+}
+
+// PushEventMetadataWithPreview is the opt-in variant of PushEventMetadata. It
+// reads exactly the same bounded metadata and, only when includePreview is
+// true, copies a rune-bounded raw candidate (report outcome or gate prompt/
+// question/reason) into Preview. The candidate is never logged and is forced
+// through the sanitizer in internal/apns before it can reach an APNs payload.
+func (h *Hub) PushEventMetadataWithPreview(ctx context.Context, ev protocol.EventView, includePreview bool) protocol.PushMetadata {
 	var meta protocol.PushMetadata
 	if ev.MissionID != "" && !protocol.IsSafeRef(ev.MissionID, 128) {
 		return meta
@@ -224,9 +234,9 @@ func (h *Hub) PushEventMetadata(ctx context.Context, ev protocol.EventView) prot
 		}
 		switch ev.Kind {
 		case "gate.created":
-			fillGatePushMetadata(ctx, q, ev, &meta)
+			fillGatePushMetadata(ctx, q, ev, &meta, includePreview)
 		case "report.ready", "report.done":
-			fillReportPushMetadata(ctx, q, ev, &meta)
+			fillReportPushMetadata(ctx, q, ev, &meta, includePreview)
 		}
 		return nil
 	})
@@ -236,7 +246,18 @@ func (h *Hub) PushEventMetadata(ctx context.Context, ev protocol.EventView) prot
 	return meta
 }
 
-func fillGatePushMetadata(ctx context.Context, q *store.Queries, ev protocol.EventView, meta *protocol.PushMetadata) {
+const maxPushPreviewSourceRunes = 512
+
+func truncatePushPreviewSource(raw string) string {
+	value := strings.TrimSpace(raw)
+	runes := []rune(value)
+	if len(runes) > maxPushPreviewSourceRunes {
+		runes = runes[:maxPushPreviewSourceRunes]
+	}
+	return strings.TrimSpace(string(runes))
+}
+
+func fillGatePushMetadata(ctx context.Context, q *store.Queries, ev protocol.EventView, meta *protocol.PushMetadata, includePreview bool) {
 	gateID := strings.TrimSpace(ev.EntityRef)
 	if gateID == "" || !protocol.IsSafeRef(gateID, 256) {
 		return
@@ -251,23 +272,45 @@ func fillGatePushMetadata(ctx context.Context, q *store.Queries, ev protocol.Eve
 			meta.RoleName = pushRoleDisplayName(ctx, q, sess.Slot)
 		}
 	}
-	if gate.Kind != "handoff" {
-		return
-	}
 	var payload struct {
-		TargetSlot string `json:"target_slot"`
+		TargetSlot   string `json:"target_slot"`
+		Question     string `json:"question"`
+		Reason       string `json:"reason"`
+		Prompt       string `json:"prompt"`
+		ObjectiveRef string `json:"objective_ref"`
 	}
 	if err := json.Unmarshal([]byte(gate.PayloadJSON), &payload); err != nil {
 		return
 	}
-	targetSlot := strings.TrimSpace(payload.TargetSlot)
-	if targetSlot == "" || !protocol.ValidSlot(targetSlot) {
-		return
+	if includePreview {
+		meta.Preview = truncatePushPreviewSource(gatePushPreviewSource(meta.GateKind, payload.Reason, payload.Question, payload.Prompt, payload.ObjectiveRef))
 	}
-	meta.TargetRoleName = pushRoleDisplayName(ctx, q, targetSlot)
+	if gate.Kind == "handoff" {
+		targetSlot := strings.TrimSpace(payload.TargetSlot)
+		if targetSlot != "" && protocol.ValidSlot(targetSlot) {
+			meta.TargetRoleName = pushRoleDisplayName(ctx, q, targetSlot)
+		}
+	}
 }
 
-func fillReportPushMetadata(ctx context.Context, q *store.Queries, ev protocol.EventView, meta *protocol.PushMetadata) {
+func gatePushPreviewSource(gateKind, reason, question, prompt, objectiveRef string) string {
+	switch gateKind {
+	case "risk":
+		if value := strings.TrimSpace(reason); value != "" {
+			return value
+		}
+		return strings.TrimSpace(question)
+	case "handoff":
+		if value := strings.TrimSpace(prompt); value != "" {
+			return value
+		}
+		return strings.TrimSpace(objectiveRef)
+	default:
+		return strings.TrimSpace(question)
+	}
+}
+
+func fillReportPushMetadata(ctx context.Context, q *store.Queries, ev protocol.EventView, meta *protocol.PushMetadata, includePreview bool) {
 	msg, ok := lookupPushReportMessage(ctx, q, ev)
 	if !ok {
 		return
@@ -296,6 +339,9 @@ func fillReportPushMetadata(ctx context.Context, q *store.Queries, ev protocol.E
 		}
 	}
 	meta.OutcomeStatus = classifyPushOutcome(body)
+	if includePreview {
+		meta.Preview = truncatePushPreviewSource(pushRawString(body["outcome"]))
+	}
 }
 
 func lookupPushReportMessage(ctx context.Context, q *store.Queries, ev protocol.EventView) (store.Message, bool) {
