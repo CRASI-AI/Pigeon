@@ -426,41 +426,28 @@ public struct RoleEffortAvailability: Equatable, Sendable {
 
 public extension EngineCatalogEntry {
     func effortAvailability(selectedModelID: String?) -> RoleEffortAvailability {
-        guard supportsEffort else {
-            return RoleEffortAvailability(
-                options: [], readOnlyHint: "当前引擎沿用默认推理配置"
-            )
-        }
         let selected = selectedModelID?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let model = selected.isEmpty
             ? nil
             : models.first(where: { option in option.id == selected })
-        let options = EngineRegistry.effortOptions(
-            provider: provider,
-            model: model,
-            defaultEfforts: defaultEfforts
-        )
-        guard options.isEmpty else {
+        let resolution: EffortResolution = supportsEffort
+            ? EngineRegistry.effortResolution(
+                provider: provider, model: model, defaultEfforts: defaultEfforts
+            )
+            : .unsupported
+        switch resolution {
+        case .options(let options):
             return RoleEffortAvailability(options: options, readOnlyHint: nil)
+        case .modelDoesNotSupportEffort:
+            return RoleEffortAvailability(
+                options: [], readOnlyHint: "所选模型不提供单独推理程度"
+            )
+        case .unsupported, .useEngineDefault:
+            return RoleEffortAvailability(
+                options: [], readOnlyHint: "当前引擎沿用默认推理配置"
+            )
         }
-        // The registry owns the Go `omitempty` quirk. To explain why no
-        // choices remain, ask it whether a non-empty engine fallback would
-        // still be suppressed by the selected model: only an explicit empty
-        // `efforts` list (or the agy omitted-efforts case) does that.
-        let modelSuppressesEfforts = model.map { selectedModel in
-            EngineRegistry.effortOptions(
-                provider: provider,
-                model: selectedModel,
-                defaultEfforts: ["__pigeon_engine_default_probe__"]
-            ).isEmpty
-        } ?? false
-        return RoleEffortAvailability(
-            options: [],
-            readOnlyHint: modelSuppressesEfforts
-                ? "所选模型不提供单独推理程度"
-                : "当前引擎沿用默认推理配置"
-        )
     }
 }
 
