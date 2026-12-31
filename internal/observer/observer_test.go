@@ -604,7 +604,7 @@ func TestObserverYieldsToOwnDispatchAndHookAdvancesBaseline(t *testing.T) {
 	}
 	// The adapter manager invokes this hook while HasActiveDispatch is still
 	// true; it must advance the baseline past Pigeon's own completed turn.
-	obs.OnDispatchFinished(env.missionID, testSlot, nativeRef)
+	obs.OnDispatchFinished(env.missionID, testSlot, nativeRef, true)
 	gate.active = false
 	obs.PollOnce(ctx)
 	if got := len(env.reportMessages()); got != 0 {

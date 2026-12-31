@@ -1096,6 +1096,14 @@ func handoffResolvedNativeRef(
 	return nativeRef, nil
 }
 
+// gateEventProjection keeps every existing GateView field while adding the
+// mission revision to gate event projections only. The gate.card message body
+// remains a pure GateView.
+type gateEventProjection struct {
+	GateView
+	MissionRev int64 `json:"mission_rev"`
+}
+
 // consumeHandoffDispatch marks an approved proposal consumed and creates the
 // independently tracked run, operation and command.dispatch message in one
 // immediate transaction. Replaying the decision observes the consumed gate
@@ -1234,6 +1242,11 @@ func (h *Hub) consumeHandoffDispatch(ctx context.Context, approved store.Gate) (
 		}); err != nil {
 			return err
 		}
+		mission.Rev++
+		mission.UpdatedAt = now
+		if err := q.SaveMission(ctx, mission); err != nil {
+			return err
+		}
 		if err := q.AppendEvent(ctx, &store.Event{
 			MissionID: mission.ID, Kind: "dispatch.recorded", EntityRef: runID, EntityRev: 1,
 			OpID: opID,
@@ -1241,6 +1254,7 @@ func (h *Hub) consumeHandoffDispatch(ctx context.Context, approved store.Gate) (
 				"run_id": runID, "operation_id": opID, "slot": payload.TargetSlot,
 				"objective_ref": objective, "state": state, "permission_tier": permission,
 				"provider_kind": payload.TargetProvider, "gate_id": gate.ID,
+				"mission_rev": mission.Rev,
 			})), At: now,
 		}); err != nil {
 			return err
@@ -1254,13 +1268,11 @@ func (h *Hub) consumeHandoffDispatch(ctx context.Context, approved store.Gate) (
 		}
 		if err := q.AppendEvent(ctx, &store.Event{
 			MissionID: mission.ID, Kind: "gate.consumed", EntityRef: gate.ID, EntityRev: gate.Rev,
-			OpID: opID, ProjectionJSON: string(marshalRaw(gateView(gate))), At: now,
+			OpID: opID,
+			ProjectionJSON: string(marshalRaw(gateEventProjection{
+				GateView: gateView(gate), MissionRev: mission.Rev,
+			})), At: now,
 		}); err != nil {
-			return err
-		}
-		mission.Rev++
-		mission.UpdatedAt = now
-		if err := q.SaveMission(ctx, mission); err != nil {
 			return err
 		}
 		out = gateView(gate)
@@ -1646,12 +1658,18 @@ func (h *Hub) dispatchCommand(ctx context.Context, deviceID string, cmd protocol
 		}); err != nil {
 			return err
 		}
+		m.Rev++
+		m.UpdatedAt = now
+		if err := q.SaveMission(ctx, m); err != nil {
+			return err
+		}
 		dispatchEvt := &store.Event{
 			MissionID: m.ID, Kind: "dispatch.recorded", EntityRef: runID, EntityRev: 1, OpID: intentOpID,
 			ProjectionJSON: string(marshalRaw(map[string]any{
 				"run_id": runID, "operation_id": intentOpID, "slot": slot,
 				"objective_ref": objective, "state": state, "permission_tier": permission,
 				"provider_kind": provider, "gate_id": gateID,
+				"mission_rev": m.Rev,
 			})), At: now,
 		}
 		if err := q.AppendEvent(ctx, dispatchEvt); err != nil {
@@ -1670,18 +1688,16 @@ func (h *Hub) dispatchCommand(ctx context.Context, deviceID string, cmd protocol
 			}
 			gateEvt := &store.Event{
 				MissionID: m.ID, Kind: "gate.created", EntityRef: gate.ID, EntityRev: gate.Rev,
-				OpID: intentOpID, ProjectionJSON: string(marshalRaw(gateView(gate))), At: now,
+				OpID: intentOpID,
+				ProjectionJSON: string(marshalRaw(gateEventProjection{
+					GateView: gateView(gate), MissionRev: m.Rev,
+				})), At: now,
 			}
 			if err := q.AppendEvent(ctx, gateEvt); err != nil {
 				return err
 			}
 			view := neutralEventView(gateEvt.Seq, m.ID, "gate.created", gate.ID, gate.Rev, intentOpID, now)
 			gateEvent = &view
-		}
-		m.Rev++
-		m.UpdatedAt = now
-		if err := q.SaveMission(ctx, m); err != nil {
-			return err
 		}
 		resp := commandOK(cmd, intentResult, dispatchEvt.Seq, false)
 		if err := h.insertCommandOpTx(ctx, q, principal, cmd, hash, ctrl.Epoch, resp, now); err != nil {
@@ -1943,9 +1959,25 @@ func (h *Hub) BeginExecution(ctx context.Context, job protocol.DispatchJob) (pro
 	actor := executionActorID(job.MissionID, job.Slot)
 	var out protocol.ExecutionSession
 	err := h.st.Write(ctx, func(q *store.Queries) error {
-		_, m, err := validateExecutionScope(ctx, q, job.MissionID, job.RunID)
+		ctrl, m, err := validateExecutionScope(ctx, q, job.MissionID, job.RunID)
 		if err != nil {
 			return err
+		}
+		if strings.TrimSpace(job.OperationID) == "" {
+			return protocol.E(protocol.CodeInvalidArgument, "execution job operation id is required")
+		}
+		op, opErr := q.GetOperationByID(ctx, job.OperationID)
+		if errors.Is(opErr, store.ErrNotFound) {
+			return protocol.E(protocol.CodeStaleEpoch, "dispatch operation is not available")
+		}
+		if opErr != nil {
+			return opErr
+		}
+		// A delayed dispatch hook may run after Stop/Rearm. Only the original
+		// persisted operation's epoch can authorize execution; a fresh
+		// operation on the same run (for example an elevated retry) stays legal.
+		if op.Epoch != ctrl.Epoch {
+			return protocol.E(protocol.CodeStaleEpoch, "dispatch operation epoch is stale")
 		}
 		if _, err := q.GetWorkspaceBinding(ctx, job.WorkspaceKey); err != nil {
 			if errors.Is(err, store.ErrNotFound) {
@@ -2113,6 +2145,19 @@ func (h *Hub) FinishExecution(ctx context.Context, finish protocol.ExecutionFini
 // Hub fence state machine and returns its neutral protocol projection.
 func (h *Hub) AcquireWorkspaceLease(ctx context.Context, workspaceKey, sessionID, turnID string, ttlMS int64) (protocol.WorkspaceLease, error) {
 	lease, err := h.AcquireLease(ctx, workspaceKey, sessionID, turnID, time.Duration(ttlMS)*time.Millisecond)
+	if err != nil {
+		return protocol.WorkspaceLease{}, err
+	}
+	return protocol.WorkspaceLease{
+		WorkspaceKey: lease.WorkspaceKey, Fence: lease.Fence, OwnerSession: lease.OwnerSession,
+		TurnID: lease.TurnID, ExpiresAt: lease.ExpiresAt, State: lease.State, Rev: lease.Rev,
+	}, nil
+}
+
+// RenewWorkspaceLease extends the caller's matching live fence through the
+// strict renewal state machine and returns its neutral protocol projection.
+func (h *Hub) RenewWorkspaceLease(ctx context.Context, workspaceKey, sessionID, turnID string, expectedFence int64, ttlMS int64) (protocol.WorkspaceLease, error) {
+	lease, err := h.RenewLease(ctx, workspaceKey, sessionID, turnID, expectedFence, time.Duration(ttlMS)*time.Millisecond)
 	if err != nil {
 		return protocol.WorkspaceLease{}, err
 	}

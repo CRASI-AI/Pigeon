@@ -303,11 +303,13 @@ func (o *Observer) SyncMissionNow(ctx context.Context, missionID string, onlySlo
 }
 
 // OnDispatchFinished is installed as the execution manager's completion hook.
-// It runs while the manager still reports HasActiveDispatch=true, so it can
-// advance the baseline watermark for exactly the finished seat before polls
-// resume publication.
-func (o *Observer) OnDispatchFinished(missionID, slot, nativeRef string) {
-	if o == nil || o.hub == nil {
+// committed reports whether the terminal report was actually committed into
+// the chat; only a committed completion may advance the baseline. It runs
+// while the manager still reports HasActiveDispatch=true, so it can advance
+// the baseline watermark for exactly the finished seat before polls resume
+// publication. Uncommitted completions return without touching baselines.
+func (o *Observer) OnDispatchFinished(missionID, slot, nativeRef string, committed bool) {
+	if o == nil || o.hub == nil || !committed {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)

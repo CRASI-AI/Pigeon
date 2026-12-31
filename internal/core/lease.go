@@ -131,6 +131,65 @@ func (h *Hub) AcquireLease(ctx context.Context, workspaceKey, sessionID, turnID 
 	return out, nil
 }
 
+// RenewLease extends the caller's matching live lease without minting a new
+// fence. A missing, expired, released, invalidated or mismatched lease is
+// rejected; only AcquireLease may grant a new fence.
+func (h *Hub) RenewLease(ctx context.Context, workspaceKey, sessionID, turnID string, expectedFence int64, ttl time.Duration) (LeaseView, error) {
+	if !protocol.IsSafeRef(workspaceKey, 256) || !protocol.IsSafeRef(sessionID, 128) || !protocol.IsSafeRef(turnID, 128) {
+		return LeaseView{}, protocol.E(protocol.CodeInvalidArgument, "workspace_key, session_id, and turn_id are required")
+	}
+	ttl, pe := h.leaseTTL(ttl)
+	if pe != nil {
+		return LeaseView{}, pe
+	}
+	var out LeaseView
+	err := h.st.Write(ctx, func(q *store.Queries) error {
+		ctrl, err := q.GetControl(ctx)
+		if err != nil {
+			return protocol.E(protocol.CodeUnavailable, "control state unavailable")
+		}
+		if ctrl.Stopped {
+			return protocol.E(protocol.CodeStopped, "hub is stopped")
+		}
+		l, err := q.GetLease(ctx, workspaceKey)
+		if errors.Is(err, store.ErrNotFound) {
+			return protocol.E(protocol.CodeLeaseStale, "workspace has no lease")
+		}
+		if err != nil {
+			return err
+		}
+		now := h.nowMS()
+		if l.State == "expired" || now >= l.ExpiresAt {
+			return protocol.E(protocol.CodeLeaseExpired, "lease has expired")
+		}
+		if l.State != "active" || l.OwnerSession != sessionID || l.TurnID != turnID ||
+			l.Fence != expectedFence || l.Epoch != ctrl.Epoch {
+			return protocol.E(protocol.CodeLeaseStale, "lease fence or owner is stale")
+		}
+		l.ExpiresAt = now + ttl.Milliseconds()
+		l.Rev++
+		if err := q.SaveLease(ctx, l); err != nil {
+			return err
+		}
+		missionID := ""
+		if sess, se := q.GetSession(ctx, sessionID); se == nil {
+			missionID = sess.MissionID
+		}
+		if err := q.AppendEvent(ctx, &store.Event{
+			MissionID: missionID, Kind: "lease.acquired", EntityRef: workspaceKey, EntityRev: l.Rev,
+			ProjectionJSON: string(marshalRaw(leaseView(l))), At: now,
+		}); err != nil {
+			return err
+		}
+		out = leaseView(l)
+		return nil
+	})
+	if err != nil {
+		return LeaseView{}, err
+	}
+	return out, nil
+}
+
 // ReleaseLease releases the caller's matching live fence. It never deletes the
 // row, so the fence high-water mark survives forever.
 func (h *Hub) ReleaseLease(ctx context.Context, workspaceKey, sessionID, turnID string, fence int64) error {
