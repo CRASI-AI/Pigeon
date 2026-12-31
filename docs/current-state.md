@@ -1,6 +1,6 @@
 # Pigeon 当前系统权威现状（schema v6）
 
-> 口径日期：**2026-12-30** · 分支 `develop` · Wave 6d 收口。
+> 口径日期：**2026-12-31** · 分支 `develop` · Wave 6e 收口。
 > 本文逐项对照当前源码，是当前系统现状的**单一权威入口**。
 > 历史设计定稿 [architecture-baseline-v1.md](architecture-baseline-v1.md) 仍有价值，但其中
 > 命令集、路由数、schema 版本与部分 Wave 4 衔接项已被后续波次取代，**冲突时以本文为准**。
@@ -71,6 +71,8 @@ iPad 常规宽度与 Mac 共用 `SidebarShellView` 双栏侧边栏（按 `worksp
   `--apns-preview=none|summary`（默认 `none`），也可由本机私有文件
   `<data-dir>/apns-preview.mode` 写入 `summary` 开启，显式参数优先；仓库默认仍保持零正文
   上云基线，`summary` 模式下 Body 展示强制脱敏且 ≤ 80 字的首句摘要。
+- **Wave 6e 新增**：聊天流改为非懒加载 `VStack` 窗口分页（默认 25 条、每次展开 25 条）+
+  底部哨兵，根治超长消息下的滚动空白与游标错位。
 
 ```text
 四家 Harness（MCP 上行 / CLI 下行 / 本地只读存储）

@@ -93,6 +93,26 @@ struct MissionChatScrollTracker: Equatable, Sendable {
     }
 }
 
+/// Pure value window over the already-filtered chat stream. The newest
+/// messages stay visible while older ones are revealed in fixed steps.
+struct MissionChatWindowSlice: Equatable, Sendable {
+    static let defaultLimit = 25
+    static let step = 25
+
+    let displayed: [MessageView]
+    let hiddenCount: Int
+    let nextExpandCount: Int
+
+    init(messages: [MessageView], limit: Int) {
+        let clampedLimit = max(0, limit)
+        let displayed = clampedLimit > 0 ? Array(messages.suffix(clampedLimit)) : []
+        self.displayed = displayed
+        let hidden = max(0, messages.count - displayed.count)
+        self.hiddenCount = hidden
+        self.nextExpandCount = min(Self.step, hidden)
+    }
+}
+
 private final class MissionChatScrollTargetBox {
     var targetID: String?
 }
@@ -125,6 +145,7 @@ struct MissionChatView: View {
     @State private var scrollTask: Task<Void, Never>?
     @State private var scrollTracker = MissionChatScrollTracker()
     @State private var scrollTargetBox = MissionChatScrollTargetBox()
+    @State private var visibleMessageLimit = MissionChatWindowSlice.defaultLimit
     #if os(iOS)
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
     @State private var showingPhotoPicker = false
@@ -390,6 +411,7 @@ struct MissionChatView: View {
             if store.state.control != nil && !exists { dismissIfDeleted() }
         }
         .onChange(of: missionID) { _, _ in
+            visibleMessageLimit = MissionChatWindowSlice.defaultLimit
             synchronizeComposerContext(reset: true)
         }
         .onChange(of: composerContextKey) { _, _ in
@@ -733,10 +755,16 @@ struct MissionChatView: View {
 
     // MARK: Chat stream
 
+    private static let bottomAnchorID = "mission-chat-bottom-anchor"
+
     private var messageArea: some View {
         GeometryReader { geometry in
             let containerWidth = max(geometry.size.width - 24, 0)
             let visibleMessages = messages
+            let slice = MissionChatWindowSlice(
+                messages: visibleMessages,
+                limit: visibleMessageLimit
+            )
             let trigger = MissionChatScrollTrigger(
                 missionID: missionID,
                 hasLoadedMessages: hasLoadedMessages,
@@ -745,7 +773,23 @@ struct MissionChatView: View {
             )
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        if slice.hiddenCount > 0 {
+                            Button {
+                                cancelScrollTask()
+                                visibleMessageLimit += MissionChatWindowSlice.step
+                            } label: {
+                                Text(
+                                    "显示更早的 \(slice.nextExpandCount) 条消息（还有 \(slice.hiddenCount) 条）"
+                                )
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Color.secondary.opacity(0.10), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                        }
                         if visibleMessages.isEmpty {
                             if hasLoadedMessages {
                                 Text("还没有消息。可以在下方发送第一条，或等待团队回复。")
@@ -759,7 +803,7 @@ struct MissionChatView: View {
                                     .padding(.vertical, 20)
                             }
                         }
-                        ForEach(visibleMessages) { message in
+                        ForEach(slice.displayed) { message in
                             MessageRow(
                                 store: store,
                                 message: message,
@@ -776,6 +820,9 @@ struct MissionChatView: View {
                             )
                             .id(message.id)
                         }
+                        Color.clear
+                            .frame(height: 1)
+                            .id(Self.bottomAnchorID)
                     }
                     .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -828,18 +875,20 @@ struct MissionChatView: View {
     ) {
         scrollTask?.cancel()
         scrollTargetBox.targetID = plan.targetID
-        let targetID = plan.targetID
-        let calibratesBottom = plan.calibratesBottom
+        let planTargetID = plan.targetID
         scrollTask = Task { @MainActor in
             await Task.yield()
             guard !Task.isCancelled,
-                  scrollTargetBox.targetID == targetID else { return }
-            proxy.scrollTo(targetID, anchor: .bottom)
-            guard calibratesBottom else { return }
-            try? await Task.sleep(nanoseconds: 160_000_000)
+                  scrollTargetBox.targetID == planTargetID else { return }
+            proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
+            // Initial loads, mission switches, and appended messages all get
+            // one delayed, non-animated calibration after long Markdown and
+            // images settle. The sentinel keeps huge messages out of the
+            // anchor target path.
+            try? await Task.sleep(nanoseconds: 120_000_000)
             guard !Task.isCancelled,
-                  scrollTargetBox.targetID == targetID else { return }
-            proxy.scrollTo(targetID, anchor: .bottom)
+                  scrollTargetBox.targetID == planTargetID else { return }
+            proxy.scrollTo(Self.bottomAnchorID, anchor: .bottom)
         }
     }
 
