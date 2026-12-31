@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"pigeon/internal/engine"
 	"pigeon/internal/protocol"
 )
 
@@ -313,5 +314,61 @@ func TestResolveAgyModelVariantCombinations(t *testing.T) {
 	)
 	if model != "gemini-4-neon-xhigh" || effort != "" {
 		t.Fatalf("offline suffix normalization = (%q, %q)", model, effort)
+	}
+}
+
+func TestCatalogOrderAndFlagsDeriveFromEngineRegistry(t *testing.T) {
+	provider := NewCatalogProvider(CatalogOptions{
+		AgyBin:            filepath.Join(t.TempDir(), "missing-agy"),
+		CodexCachePath:    filepath.Join(t.TempDir(), "missing-cache.json"),
+		MiniMaxConfigPath: filepath.Join(t.TempDir(), "missing-config.yaml"),
+		CommandTimeout:    100 * time.Millisecond,
+	})
+	catalog := provider.Catalog(context.Background(), false)
+	specs := engine.All()
+	if len(catalog.Engines) != len(specs) {
+		t.Fatalf("catalog has %d engines, registry has %d", len(catalog.Engines), len(specs))
+	}
+	for i, spec := range specs {
+		entry := catalog.Engines[i]
+		if entry.Provider != spec.ID {
+			t.Errorf("catalog order[%d] = %q, want %q from registry", i, entry.Provider, spec.ID)
+		}
+		if entry.SupportsModel != spec.SupportsModel ||
+			entry.SupportsEffort != spec.SupportsEffort ||
+			entry.SupportsImages != spec.SupportsImages {
+			t.Errorf("%s catalog flags = model:%v effort:%v images:%v, want registry model:%v effort:%v images:%v",
+				spec.ID, entry.SupportsModel, entry.SupportsEffort, entry.SupportsImages,
+				spec.SupportsModel, spec.SupportsEffort, spec.SupportsImages)
+		}
+	}
+}
+
+func TestRunnerCapabilitiesMatchEngineRegistry(t *testing.T) {
+	runners := []Runner{
+		NewAgyRunner(""),
+		NewCodexRunner(""),
+		NewDSHRunner(""),
+		NewMCodeRunner(""),
+	}
+	seen := make(map[string]struct{}, len(runners))
+	for _, runner := range runners {
+		kind := runner.ProviderKind()
+		spec, ok := engine.Lookup(kind)
+		if !ok {
+			t.Fatalf("runner %T reports unknown provider kind %q", runner, kind)
+		}
+		if spec.ID != kind {
+			t.Errorf("runner %T reports non-canonical provider kind %q, want %q", runner, kind, spec.ID)
+		}
+		if got, want := runner.Capabilities(), capabilitiesFromSpec(spec); got != want {
+			t.Errorf("%s runner capabilities = %+v, want static registry capabilities %+v", spec.ID, got, want)
+		}
+		seen[spec.ID] = struct{}{}
+	}
+	for _, spec := range engine.All() {
+		if _, ok := seen[spec.ID]; !ok {
+			t.Errorf("no runner verified for registry engine %q", spec.ID)
+		}
 	}
 }

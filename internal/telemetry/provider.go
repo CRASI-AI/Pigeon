@@ -20,6 +20,7 @@ import (
 	"time"
 	"unicode"
 
+	"pigeon/internal/engine"
 	"pigeon/internal/protocol"
 )
 
@@ -44,17 +45,7 @@ type sessionSnapshotter interface {
 }
 
 func canonicalTelemetryProvider(name string) string {
-	value := strings.ToLower(strings.TrimSpace(name))
-	switch value {
-	case "dsf":
-		return "dsh"
-	case "m4":
-		return "mcode"
-	case "antigravity":
-		return "agy"
-	default:
-		return value
-	}
+	return engine.Normalize(name)
 }
 
 // normalizeSessionRefText lowercases the reference for case-insensitive

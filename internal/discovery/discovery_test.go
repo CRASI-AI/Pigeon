@@ -1257,3 +1257,102 @@ func TestDiscoverProjectsSkipsTCCProtectedDirectoriesUnlessExplicitlyBound(t *te
 		t.Fatalf("explicitly bound secret project = %+v ok=%v", secretFound, ok)
 	}
 }
+
+func TestDiscoverResolvesHintsByCanonicalIDAndAllAliases(t *testing.T) {
+	base := t.TempDir()
+	workspace := filepath.Join(base, "workspace")
+	other := filepath.Join(base, "other")
+	for _, dir := range []string{workspace, other} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	baseTime := time.Date(2026, 12, 30, 15, 0, 0, 0, time.UTC)
+	mcodeDB := filepath.Join(base, "mcode", "runtime-state.sqlite")
+	agyDB := filepath.Join(base, "agy", "conversation_summaries.db")
+	for _, path := range []string{mcodeDB, agyDB} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mcodeID := "11111111-2222-4333-8444-555555555555"
+	agyID := "66666666-7777-4888-8999-aaaaaaaaaaaa"
+	createDiscoveryDB(t, mcodeDB,
+		`CREATE TABLE local_runtime_sessions (
+		 session_id TEXT, title TEXT, workspace_dir TEXT, project_workspace_dir TEXT,
+		 updated_at_ms INTEGER, archived INTEGER, project_id TEXT
+		)`,
+		fmt.Sprintf(`INSERT INTO local_runtime_sessions VALUES ('%s','锚点会话','%s','',%d,0,'project-alpha')`,
+			mcodeID, other, baseTime.Add(5*time.Minute).UnixMilli()),
+	)
+	uris, _ := json.Marshal([]string{(&url.URL{Scheme: "file", Path: other}).String()})
+	createDiscoveryDB(t, agyDB,
+		`CREATE TABLE conversation_summaries (
+		 conversation_id TEXT, title TEXT, preview TEXT, last_modified_time TEXT,
+		 workspace_uris TEXT, project_id TEXT, app_data_dir TEXT, source TEXT,
+		 parent_conversation_id TEXT
+		)`,
+		fmt.Sprintf(`INSERT INTO conversation_summaries VALUES ('%s','Antigravity 锚点','','%s','%s','project-agy','antigravity','',NULL)`,
+			agyID, baseTime.Add(6*time.Minute).Format("2006-01-02 15:04:05+00:00"), strings.ReplaceAll(string(uris), "'", "''")),
+	)
+
+	cases := []struct {
+		name      string
+		hints     map[string]string
+		wantMCode int
+		wantAgy   int
+	}{
+		{"mcode alias m4", map[string]string{"m4": "project-alpha"}, 1, 0},
+		{"mcode alias minimax", map[string]string{"minimax": "project-alpha"}, 1, 0},
+		{"mcode alias minimax-code", map[string]string{"minimax-code": "project-alpha"}, 1, 0},
+		{"mcode alias case and whitespace", map[string]string{" MiniMax-Code ": " project-alpha "}, 1, 0},
+		{"mcode canonical", map[string]string{"mcode": "project-alpha"}, 1, 0},
+		{"agy alias antigravity", map[string]string{"antigravity": "project-agy"}, 0, 1},
+		{"agy alias case and whitespace", map[string]string{" ANTIGRAVITY ": " project-agy "}, 0, 1},
+		{"agy canonical", map[string]string{"agy": "project-agy"}, 0, 1},
+		{"canonical key wins over alias", map[string]string{"m4": "project-alpha", "mcode": "project-other"}, 0, 0},
+		{"alias value fills empty canonical", map[string]string{"m4": "project-alpha", "mcode": ""}, 1, 0},
+		{"conflicting aliases deterministic", map[string]string{"m4": "project-alpha", "minimax": "project-other"}, 1, 0},
+		{"unknown hint keys ignored", map[string]string{"custom": "project-alpha", "other": "project-agy"}, 0, 0},
+		{"wrong hint values ignored", map[string]string{"m4": "project-other", "antigravity": "project-other"}, 0, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			scanner := NewScanner(Options{
+				CodexSessionsDir: filepath.Join(base, "missing-codex"),
+				DSHSessionsDir:   filepath.Join(base, "missing-dsh"),
+				MCodeSQLitePath:  mcodeDB,
+				AgySQLitePath:    agyDB,
+				AgyCLISQLitePath: filepath.Join(base, "missing-agy-cli.db"),
+				HomeDir:          filepath.Join(base, "home"),
+			})
+			list, err := scanner.Discover(context.Background(), protocol.WorkspaceBinding{
+				WorkspaceKey: "repo:hint-aliases", PrimaryPath: workspace,
+				ProviderHints:     tc.hints,
+				DefaultPermission: protocol.WorkspacePermissionReadOnly,
+			})
+			if err != nil {
+				t.Fatalf("Discover: %v", err)
+			}
+			gotMCode, gotAgy := 0, 0
+			for _, ref := range list.Sessions {
+				switch ref.Provider {
+				case "mcode":
+					if ref.SessionID != mcodeID {
+						t.Fatalf("unexpected mcode session: %+v", ref)
+					}
+					gotMCode++
+				case "agy":
+					if ref.SessionID != agyID {
+						t.Fatalf("unexpected agy session: %+v", ref)
+					}
+					gotAgy++
+				}
+			}
+			if gotMCode != tc.wantMCode || gotAgy != tc.wantAgy {
+				t.Fatalf("matched sessions = mcode:%d agy:%d, want mcode:%d agy:%d (hints=%v, all=%+v)",
+					gotMCode, gotAgy, tc.wantMCode, tc.wantAgy, tc.hints, list.Sessions)
+			}
+		})
+	}
+}

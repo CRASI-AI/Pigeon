@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync"
 
+	"pigeon/internal/engine"
+
 	_ "modernc.org/sqlite"
 )
 
@@ -162,18 +164,11 @@ func newProviderResolver(paths ProviderPaths) *providerResolver {
 }
 
 func normalizeProviderKind(kind string) string {
-	switch strings.ToLower(strings.TrimSpace(kind)) {
-	case "agy", "antigravity":
-		return "agy"
-	case "codex":
-		return "codex"
-	case "dsh", "dsf":
-		return "dsh"
-	case "mcode", "m4", "minimax":
-		return "mcode"
-	default:
+	spec, ok := engine.Lookup(kind)
+	if !ok {
 		return ""
 	}
+	return spec.ID
 }
 
 func validObservedRef(nativeRef string) bool {

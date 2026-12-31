@@ -1639,3 +1639,35 @@ func TestObserverGateFlipWindowPreservesActiveLocalTurn(t *testing.T) {
 		t.Fatalf("final baseline = %q, want mcode:msg_new", finalBaseline)
 	}
 }
+
+func TestNormalizeProviderKindUsesEngineRegistryAliases(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{"agy", "agy"},
+		{"antigravity", "agy"},
+		{" ANTIGRAVITY ", "agy"},
+		{"codex", "codex"},
+		{" Codex ", "codex"},
+		{"dsh", "dsh"},
+		{"dsf", "dsh"},
+		{"deepseek", "dsh"},
+		{"deepseek-flash", "dsh"},
+		{" DeepSeek-Flash ", "dsh"},
+		{"mcode", "mcode"},
+		{"m4", "mcode"},
+		{"minimax", "mcode"},
+		{"minimax-code", "mcode"},
+		{" MiniMax-Code ", "mcode"},
+		{"unknown-engine", ""},
+		{"none", ""},
+		{"", ""},
+		{"   ", ""},
+	}
+	for _, tc := range cases {
+		if got := normalizeProviderKind(tc.raw); got != tc.want {
+			t.Errorf("normalizeProviderKind(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+}

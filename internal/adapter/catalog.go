@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"pigeon/internal/engine"
 	"pigeon/internal/protocol"
 )
 
@@ -185,23 +186,55 @@ func cloneStringsPreserveNil(in []string) []string {
 	return out
 }
 
+// catalogEntryFor builds the static, capability-bearing part of one catalog
+// entry from the engine registry. Scanners only fill in efforts, models and
+// Notes, so the JSON protocol shape stays unchanged while provider IDs and
+// feature flags have a single source of truth.
+func catalogEntryFor(id string) protocol.EngineCatalogEntry {
+	spec, ok := engine.Lookup(id)
+	if !ok {
+		spec.ID = strings.TrimSpace(id)
+	}
+	return protocol.EngineCatalogEntry{
+		Provider:       spec.ID,
+		SupportsModel:  spec.SupportsModel,
+		SupportsEffort: spec.SupportsEffort,
+		SupportsImages: spec.SupportsImages,
+		Models:         []protocol.EngineModelOption{},
+	}
+}
+
+// capabilitiesFromSpec derives the adapter transport capabilities from the
+// same static engine spec so runner implementations cannot silently drift
+// from the registry.
+func capabilitiesFromSpec(spec engine.Spec) Capabilities {
+	return Capabilities{
+		SupportsResume:     spec.SupportsResume,
+		SupportsStreamJSON: spec.SupportsStreamJSON,
+		SupportsAddDir:     spec.SupportsAddDir,
+	}
+}
+
 func (p *CatalogProvider) scan(ctx context.Context) protocol.EngineCatalog {
 	opts := p.catalogOptions()
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	engines := []protocol.EngineCatalogEntry{
-		p.scanAgy(ctx, opts),
-		scanCodex(opts.CodexCachePath),
-		scanMCode(opts.MiniMaxConfigPath),
-		{
-			Provider:       "dsh",
-			SupportsModel:  false,
-			SupportsEffort: false,
-			SupportsImages: true,
-			Models:         []protocol.EngineModelOption{},
-			Note:           "沿用 DSF headless 默认配置",
-		},
+	specs := engine.All()
+	engines := make([]protocol.EngineCatalogEntry, 0, len(specs))
+	for _, spec := range specs {
+		switch spec.ID {
+		case "agy":
+			engines = append(engines, p.scanAgy(ctx, opts))
+		case "codex":
+			engines = append(engines, scanCodex(opts.CodexCachePath))
+		case "dsh":
+			entry := catalogEntryFor(spec.ID)
+			entry.Note = "沿用 DSF headless 默认配置"
+			engines = append(engines, entry)
+		case "mcode":
+			engines = append(engines, scanMCode(opts.MiniMaxConfigPath))
+		}
 	}
 	return protocol.EngineCatalog{
 		V:           protocol.Version,
@@ -211,14 +244,8 @@ func (p *CatalogProvider) scan(ctx context.Context) protocol.EngineCatalog {
 }
 
 func (p *CatalogProvider) scanAgy(ctx context.Context, opts CatalogOptions) protocol.EngineCatalogEntry {
-	entry := protocol.EngineCatalogEntry{
-		Provider:       "agy",
-		SupportsModel:  true,
-		SupportsEffort: true,
-		SupportsImages: true,
-		DefaultEfforts: []string{"none", "low", "medium", "high", "xhigh", "max"},
-		Models:         []protocol.EngineModelOption{},
-	}
+	entry := catalogEntryFor("agy")
+	entry.DefaultEfforts = []string{"none", "low", "medium", "high", "xhigh", "max"}
 	run := p.runAgyModels
 	if run == nil {
 		run = p.defaultAgyModels
@@ -485,14 +512,8 @@ func readBoundedFile(path string, maxBytes int64) ([]byte, error) {
 }
 
 func scanCodex(path string) protocol.EngineCatalogEntry {
-	entry := protocol.EngineCatalogEntry{
-		Provider:       "codex",
-		SupportsModel:  true,
-		SupportsEffort: true,
-		SupportsImages: true,
-		DefaultEfforts: []string{"low", "medium", "high", "xhigh"},
-		Models:         []protocol.EngineModelOption{},
-	}
+	entry := catalogEntryFor("codex")
+	entry.DefaultEfforts = []string{"low", "medium", "high", "xhigh"}
 	discoveredEfforts := make(map[string]struct{})
 	data, err := readBoundedFile(path, maxCatalogConfigBytes)
 	if err != nil {
@@ -572,14 +593,8 @@ func scanCodex(path string) protocol.EngineCatalogEntry {
 }
 
 func scanMCode(path string) protocol.EngineCatalogEntry {
-	entry := protocol.EngineCatalogEntry{
-		Provider:       "mcode",
-		SupportsModel:  true,
-		SupportsEffort: true,
-		SupportsImages: true,
-		DefaultEfforts: []string{"low", "medium", "high", "max"},
-		Models:         []protocol.EngineModelOption{},
-	}
+	entry := catalogEntryFor("mcode")
+	entry.DefaultEfforts = []string{"low", "medium", "high", "max"}
 	f, err := os.Open(path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {

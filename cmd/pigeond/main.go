@@ -21,6 +21,7 @@ import (
 	"pigeon/internal/apns"
 	"pigeon/internal/core"
 	"pigeon/internal/discovery"
+	"pigeon/internal/engine"
 	pigeonmcp "pigeon/internal/mcp"
 	"pigeon/internal/observer"
 	"pigeon/internal/protocol"
@@ -550,12 +551,12 @@ func defaultRoleSeeds() []protocol.RoleProfile {
 		{
 			Slot: "executor", DisplayName: "执行官",
 			Description: "推进实现、验证改动并交付结果",
-			ColorToken:  "orange", ProviderKind: "dsf", SortOrder: 2, Enabled: true, Rev: 1,
+			ColorToken:  "orange", ProviderKind: "dsh", SortOrder: 2, Enabled: true, Rev: 1,
 		},
 		{
 			Slot: "mapper", DisplayName: "测绘",
 			Description: "梳理代码与现场信息，划定改动范围",
-			ColorToken:  "teal", ProviderKind: "m4", SortOrder: 3, Enabled: true, Rev: 1,
+			ColorToken:  "teal", ProviderKind: "mcode", SortOrder: 3, Enabled: true, Rev: 1,
 		},
 	}
 }
@@ -583,25 +584,32 @@ func buildQuotaEntriesFromRoles(roles []protocol.RoleProfile, agyProxy, codexSes
 			continue
 		}
 		kind := strings.TrimSpace(role.ProviderKind)
-		var provider quota.Provider
-		switch kind {
-		case "", "none":
+		if kind == "" || strings.EqualFold(kind, "none") {
 			continue
+		}
+		var provider quota.Provider
+		spec, known := engine.Lookup(kind)
+		if !known {
+			entries = append(entries, quota.Entry{
+				Slot: role.Slot, ProviderName: kind,
+				Provider: quota.EmptyProvider{
+					ProviderName: kind,
+					Note:         "native quota source for this engine is not integrated yet",
+				},
+			})
+			continue
+		}
+		switch spec.ID {
 		case "agy":
 			provider = quota.NewAgyProvider(quota.AgyOptions{Proxy: agyProxy})
 		case "codex":
 			provider = quota.NewCodexProvider(quota.CodexOptions{Dir: codexSessionsDir})
-		case "dsf", "dsh", "deepseek":
+		case "dsh":
 			provider = quota.NewDeepSeekProvider(quota.DeepSeekOptions{})
-		case "m4", "mcode", "minimax":
+		case "mcode":
 			provider = quota.NewMiniMaxProvider(quota.MiniMaxOptions{})
-		default:
-			provider = quota.EmptyProvider{
-				ProviderName: kind,
-				Note:         "native quota source for this engine is not integrated yet",
-			}
 		}
-		entries = append(entries, quota.Entry{Slot: role.Slot, ProviderName: kind, Provider: provider})
+		entries = append(entries, quota.Entry{Slot: role.Slot, ProviderName: spec.ID, Provider: provider})
 	}
 	return entries
 }
@@ -624,28 +632,32 @@ func buildTelemetryEntriesFromRoles(roles []protocol.RoleProfile, agyBrainDir, c
 			continue
 		}
 		kind := strings.TrimSpace(role.ProviderKind)
+		if kind == "" || strings.EqualFold(kind, "none") {
+			continue
+		}
 		var provider telemetry.Provider
 		providerName := kind
-		switch kind {
-		case "", "none":
-			continue
-		case "agy":
-			provider = telemetry.NewAgyProvider(telemetry.AgyOptions{Dir: agyBrainDir})
-		case "codex":
-			provider = telemetry.NewCodexProvider(telemetry.CodexOptions{Dir: codexSessionsDir})
-		case "dsf", "dsh":
-			providerName = "dsh"
-			provider = telemetry.NewDSHProvider(telemetry.DSHOptions{Dir: dshSessionsDir})
-		case "m4", "mcode":
-			providerName = "mcode"
-			provider = telemetry.NewMCodeProvider(telemetry.MCodeOptions{
-				Dir: mcodeSessionsDir, ConfigFile: mcodeConfigFile,
-			})
-		default:
+		spec, known := engine.Lookup(kind)
+		if !known {
 			provider = telemetry.EmptyProvider{
 				ProviderName: kind,
 				Note:         "local telemetry source for this engine is not integrated yet",
 			}
+			entries = append(entries, telemetry.Entry{Slot: role.Slot, ProviderName: providerName, Provider: provider})
+			continue
+		}
+		providerName = spec.ID
+		switch spec.ID {
+		case "agy":
+			provider = telemetry.NewAgyProvider(telemetry.AgyOptions{Dir: agyBrainDir})
+		case "codex":
+			provider = telemetry.NewCodexProvider(telemetry.CodexOptions{Dir: codexSessionsDir})
+		case "dsh":
+			provider = telemetry.NewDSHProvider(telemetry.DSHOptions{Dir: dshSessionsDir})
+		case "mcode":
+			provider = telemetry.NewMCodeProvider(telemetry.MCodeOptions{
+				Dir: mcodeSessionsDir, ConfigFile: mcodeConfigFile,
+			})
 		}
 		entries = append(entries, telemetry.Entry{Slot: role.Slot, ProviderName: providerName, Provider: provider})
 	}
