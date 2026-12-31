@@ -325,7 +325,7 @@ final class MessageRowDisplayModelTests: XCTestCase {
         let index = sessionsIndex(allSessions)
 
         // Active session resolves the seat and friendly role name.
-        let done = mixedMessages.first { $0.id == "msg_done" }!
+        let done = mixedMessages.first { message in message.id == "msg_done" }!
         let doneModel = model(for: done, allSessions: allSessions, index: index)
         XCTAssertEqual(doneModel.authorName, "执行官")
         XCTAssertEqual(doneModel.authorSlot, "executor")
@@ -334,7 +334,7 @@ final class MessageRowDisplayModelTests: XCTestCase {
 
         // Inactive session of this mission still resolves the author (legacy
         // per-row filter included inactive sessions).
-        let inactive = mixedMessages.first { $0.id == "msg_progress_inactive" }!
+        let inactive = mixedMessages.first { message in message.id == "msg_progress_inactive" }!
         let inactiveModel = model(for: inactive, allSessions: allSessions, index: index)
         XCTAssertEqual(inactiveModel.authorName, "评审")
         XCTAssertEqual(inactiveModel.authorSlot, "reviewer")
@@ -344,7 +344,7 @@ final class MessageRowDisplayModelTests: XCTestCase {
 
         // A session belonging to another mission is excluded, so resolution
         // falls back to the author id exactly like the old per-mission filter.
-        let otherMission = mixedMessages.first { $0.id == "msg_other_mission_session" }!
+        let otherMission = mixedMessages.first { message in message.id == "msg_other_mission_session" }!
         let otherModel = model(for: otherMission, allSessions: allSessions, index: index)
         XCTAssertEqual(otherModel.authorName, "actor-ghost")
         XCTAssertNil(otherModel.authorSlot)
@@ -636,7 +636,7 @@ final class MessageRowDisplayModelTests: XCTestCase {
             kind: PigeonMessageKind.reportArtifact, sessionID: "ses_exec",
             entityRef: "art_1"
         )
-        let done = mixedMessages.first { $0.id == "msg_done" }!
+        let done = mixedMessages.first { message in message.id == "msg_done" }!
 
         let gateModel = model(for: gate, allSessions: mixedSessions)
         let artifactModel = model(for: artifact, allSessions: mixedSessions)
@@ -677,7 +677,7 @@ final class MessageRowDisplayModelTests: XCTestCase {
     }
 
     func testDisplayModelIsAnEquatableImmutableValue() {
-        let done = mixedMessages.first { $0.id == "msg_done" }!
+        let done = mixedMessages.first { message in message.id == "msg_done" }!
         let first = model(for: done, allSessions: mixedSessions)
         let second = model(for: done, allSessions: mixedSessions)
         XCTAssertEqual(first, second)

@@ -646,7 +646,7 @@ final class MarkdownMessageTests: XCTestCase {
         let levels = 60
         let lines = ["第一行正文", "第二行正文", "第三行正文"]
         let source = lines
-            .map { String(repeating: "> ", count: levels) + $0 }
+            .map { line in String(repeating: "> ", count: levels) + line }
             .joined(separator: "\n")
 
         let start = Date()
@@ -659,7 +659,7 @@ final class MarkdownMessageTests: XCTestCase {
         let markers = String(repeating: "> ", count: levels - maxMarkdownNestingDepth)
         XCTAssertEqual(
             paragraphTexts(in: parsed),
-            [lines.map { markers + $0 }.joined(separator: "\n")],
+            [lines.map { line in markers + line }.joined(separator: "\n")],
             "every deep quote line must stay visible in one bounded paragraph"
         )
     }

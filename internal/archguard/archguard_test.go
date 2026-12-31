@@ -2386,8 +2386,14 @@ func TestWave4b15MissionTelemetryDimensions(t *testing.T) {
 	rootSurfaceSrc := swiftViewSurfaceSource(t, root, uiDir, []string{"PigeonRootView"}, []string{"PigeonRoot"})
 	chatSurfaceSrc := swiftViewSurfaceSource(
 		t, root, uiDir,
-		[]string{"MissionChatView", "MessageRow", "MissionSessionContextPopover"},
-		[]string{"MissionChat", "MessageRow"},
+		[]string{
+			"MissionChatView", "MissionHeaderView", "MissionTimelineView",
+			"MissionComposerView", "MessageRow", "MissionSessionContextPopover",
+		},
+		[]string{
+			"MissionChat", "MissionHeader", "MissionTimeline",
+			"MissionComposer", "MissionTelemetry", "MessageRow",
+		},
 	)
 	for _, needle := range []string{
 		`.navigationTitle("全局额度")`,

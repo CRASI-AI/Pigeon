@@ -1826,8 +1826,8 @@ final class PigeonStoreTests: XCTestCase {
             followUpStarted,
             "pending was mis-cleared after the first completion; calls=\(http.messageCalls)"
         )
-        XCTAssertTrue(store.messages(for: "mis_alpha").contains { $0.id == "msg_refresh_first" })
-        XCTAssertFalse(store.messages(for: "mis_alpha").contains { $0.id == "msg_refresh_second" })
+        XCTAssertTrue(store.messages(for: "mis_alpha").contains { message in message.id == "msg_refresh_first" })
+        XCTAssertFalse(store.messages(for: "mis_alpha").contains { message in message.id == "msg_refresh_second" })
 
         suspended.resumeNext(with: secondHistory)
         await firstRefresh.value
