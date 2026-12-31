@@ -178,6 +178,13 @@ public enum PigeonReducer {
     }
 
     private static func apply(event: EventView, to state: inout PigeonState, effects: inout PigeonReducerEffects) {
+        // Every mission-scoped broadcast carries the authoritative mission
+        // revision at the projection's top level. Merge it monotonically
+        // before the event-specific branches so any kind (including events
+        // added later, such as dispatch.recorded or gate.*) keeps the local
+        // revision current, while an older or malformed value never rolls it
+        // back and the branches below cannot lower it either.
+        applyMissionRev(from: event, to: &state)
         switch event.kind {
         case "message.appended":
             if let projection = event.projection?.objectValue,
@@ -287,6 +294,52 @@ public enum PigeonReducer {
         default:
             break
         }
+    }
+
+    /// Merge the top-level integer `mission_rev` carried by an event
+    /// projection into the already-loaded mission. Missing, non-integer and
+    /// older values are ignored; the rest of the mission snapshot is kept.
+    private static func applyMissionRev(from event: EventView, to state: inout PigeonState) {
+        guard let projection = event.projection?.objectValue,
+              let incoming = integerMissionRev(projection["mission_rev"]) else { return }
+        let missionID = resolveMissionID(for: event, projection: projection, in: state)
+        guard !missionID.isEmpty,
+              let index = state.missions.firstIndex(where: { mission in mission.id == missionID })
+        else { return }
+        let current = state.missions[index]
+        guard incoming > current.rev else { return }
+        state.missions[index] = MissionSnapshot(
+            id: current.id, title: current.title, workspaceKey: current.workspaceKey,
+            templateRef: current.templateRef, ledgerRev: current.ledgerRev, state: current.state,
+            rev: incoming, createdAt: current.createdAt, updatedAt: current.updatedAt
+        )
+    }
+
+    /// Resolve the mission an event projection belongs to: the event envelope
+    /// mission first, then the projection's own mission_id, then an entityRef
+    /// that names a mission this client has loaded.
+    private static func resolveMissionID(
+        for event: EventView, projection: [String: JSONValue], in state: PigeonState
+    ) -> String {
+        if let missionID = event.missionID, !missionID.isEmpty { return missionID }
+        if let projected = projection["mission_id"]?.stringValue, !projected.isEmpty {
+            return projected
+        }
+        if !event.entityRef.isEmpty,
+           state.missions.contains(where: { mission in mission.id == event.entityRef }) {
+            return event.entityRef
+        }
+        return ""
+    }
+
+    /// JSON numbers are stored as Double. Only non-negative exact integers
+    /// that are safely representable are accepted so a fractional value such
+    /// as 12.5 never truncates into 12 and huge values never trap `Int64`.
+    private static func integerMissionRev(_ value: JSONValue?) -> Int64? {
+        guard let value, case .number(let raw) = value else { return nil }
+        guard raw.isFinite, raw.rounded() == raw,
+              raw >= 0, raw <= 9_007_199_254_740_991.0 else { return nil }
+        return Int64(raw)
     }
 
     private static func applyControlProjection(

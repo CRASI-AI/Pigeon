@@ -128,6 +128,7 @@ func (h *Hub) AppendLedgerEntry(ctx context.Context, in LedgerInput) (LedgerEntr
 			MissionID: m.ID, Kind: "ledger.appended", EntityRef: fmt.Sprintf("ledger:%d", out.N),
 			EntityRev: out.N, ProjectionJSON: string(marshalRaw(map[string]any{
 				"n": out.N, "kind": out.Kind, "item_key": out.ItemKey, "supersedes_n": out.SupersedesN,
+				"mission_rev": m.Rev,
 			})), At: now,
 		})
 	})

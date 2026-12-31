@@ -304,9 +304,15 @@ func (h *Hub) commandBindSession(ctx context.Context, deviceID string, cmd proto
 			return err
 		}
 		view := sessionSnapshotView(sess)
+		// Preserve every existing SessionSnapshot field at the projection's
+		// top level and add the mission revision the session event advanced.
+		projection := struct {
+			protocol.SessionSnapshot
+			MissionRev int64 `json:"mission_rev"`
+		}{SessionSnapshot: view, MissionRev: m.Rev}
 		evt := &store.Event{
 			MissionID: m.ID, Kind: "session.attached", EntityRef: sess.ID, EntityRev: sess.Rev,
-			ProjectionJSON: string(marshalRaw(view)), At: now,
+			ProjectionJSON: string(marshalRaw(projection)), At: now,
 		}
 		if err := q.AppendEvent(ctx, evt); err != nil {
 			return err
@@ -378,8 +384,14 @@ func (h *Hub) commandUnbindSession(ctx context.Context, deviceID string, cmd pro
 		if err := q.SaveMission(ctx, m); err != nil {
 			return err
 		}
+		// The command receipt keeps its exact legacy shape; only the broadcast
+		// event projection adds the advanced mission revision.
+		legacy := map[string]any{
+			"mission_id": m.ID, "slot": cmd.Slot, "detached": true, "rev": m.Rev,
+		}
 		projection := map[string]any{
 			"mission_id": m.ID, "slot": cmd.Slot, "detached": true, "rev": m.Rev,
+			"mission_rev": m.Rev,
 		}
 		evt := &store.Event{
 			MissionID: m.ID, Kind: "session.detached", EntityRef: m.ID, EntityRev: m.Rev,
@@ -388,7 +400,7 @@ func (h *Hub) commandUnbindSession(ctx context.Context, deviceID string, cmd pro
 		if err := q.AppendEvent(ctx, evt); err != nil {
 			return err
 		}
-		resp := commandOK(cmd, projection, evt.Seq, false)
+		resp := commandOK(cmd, legacy, evt.Seq, false)
 		if err := h.insertCommandOpTx(ctx, q, principal, cmd, hash, ctrl.Epoch, resp, now); err != nil {
 			return err
 		}

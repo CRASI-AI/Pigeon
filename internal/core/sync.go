@@ -546,7 +546,7 @@ func (h *Hub) postMessageTx(ctx context.Context, q *store.Queries, in PostMessag
 	}
 	evt := &store.Event{
 		MissionID: m.ID, Kind: "message.appended", EntityRef: msgID, EntityRev: 1, OpID: opID,
-		ProjectionJSON: string(marshalRaw(map[string]any{"message": view})), At: now,
+		ProjectionJSON: string(marshalRaw(map[string]any{"message": view, "mission_rev": m.Rev})), At: now,
 	}
 	if err := q.AppendEvent(ctx, evt); err != nil {
 		return PostMessageResult{}, protocol.E(protocol.CodeUnavailable, "message event could not be stored")
