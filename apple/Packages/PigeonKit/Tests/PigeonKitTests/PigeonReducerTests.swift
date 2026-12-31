@@ -525,4 +525,336 @@ final class PigeonReducerTests: XCTestCase {
             ["msg_b3bc5e03", "msg_1dfb8999"]
         )
     }
+
+    // MARK: Wave 7a-2 mission revision from event projections
+
+    private func missionRevEvent(
+        seq: Int64, kind: String, missionRev: JSONValue?,
+        missionID: String? = "mis_alpha", entityRef: String = "mis_alpha",
+        projection: [String: JSONValue] = [:]
+    ) -> EventView {
+        var object = projection
+        if let missionRev { object["mission_rev"] = missionRev }
+        return EventView(
+            seq: seq, missionID: missionID, kind: kind, entityRef: entityRef,
+            entityRev: 1, opID: nil, projection: .object(object),
+            at: "2026-12-25T08:00:30Z"
+        )
+    }
+
+    private func attachedSessionProjection(
+        id: String = "ses_reviewer", slot: String = "reviewer"
+    ) -> [String: JSONValue] {
+        let session = SessionSnapshot(
+            id: id, missionID: "mis_alpha", slot: slot, generation: 3,
+            active: true, actorID: "actor-\(slot)", state: "idle", runID: nil,
+            activeTurnID: nil, rev: 2, updatedAt: "2026-12-25T08:00:30Z",
+            nativeRef: "session-\(slot)-1"
+        )
+        return Fixtures.jsonValue(session).objectValue ?? [:]
+    }
+
+    func testMissionRevAdvancesMonotonicallyForEveryBroadcastEventShape() {
+        var state = seededState()
+        XCTAssertEqual(state.missions.first?.rev, 5)
+
+        // 1. message.appended with an embedded full message advances to 6.
+        let chat = Fixtures.messageList().messages[0]
+        let appended = EventView(
+            seq: 43, missionID: "mis_alpha", kind: "message.appended", entityRef: chat.id,
+            entityRev: 1, opID: nil,
+            projection: .object(["message": Fixtures.jsonValue(chat), "mission_rev": .number(6)]),
+            at: "2026-12-25T08:00:10Z"
+        )
+        var effects = PigeonReducer.apply(
+            events: [appended], streamID: "stream-alpha", highWater: 43, to: &state
+        )
+        XCTAssertEqual(state.missions.first?.rev, 6)
+        XCTAssertTrue(
+            state.messagesByMission["mis_alpha"]?.contains { message in message.id == chat.id } ?? false
+        )
+        XCTAssertTrue(effects.refreshMissionIDs.isEmpty)
+
+        // 2. message.appended without an embedded message still updates rev to 7
+        //    and still requests the authoritative history refresh.
+        let report = missionRevEvent(
+            seq: 44, kind: "message.appended", missionRev: .number(7),
+            entityRef: "msg_report",
+            projection: ["message_id": .string("msg_report"), "kind": .string("report.done")]
+        )
+        effects = PigeonReducer.apply(
+            events: [report], streamID: "stream-alpha", highWater: 44, to: &state
+        )
+        XCTAssertEqual(state.missions.first?.rev, 7)
+        XCTAssertEqual(effects.refreshMissionIDs, ["mis_alpha"])
+        XCTAssertFalse(
+            state.messagesByMission["mis_alpha"]?.contains { message in
+                message.id == "msg_report"
+            } ?? false
+        )
+
+        // 3. session.attached advances to 8.
+        var attachedProjection = attachedSessionProjection()
+        attachedProjection["mission_rev"] = .number(8)
+        let attached = missionRevEvent(
+            seq: 45, kind: "session.attached", missionRev: nil,
+            entityRef: "ses_reviewer", projection: attachedProjection
+        )
+        effects = PigeonReducer.apply(
+            events: [attached], streamID: "stream-alpha", highWater: 45, to: &state
+        )
+        XCTAssertEqual(state.missions.first?.rev, 8)
+        XCTAssertTrue(effects.snapshotRefresh)
+
+        // 4. session.detached advances to 9 (legacy rev field present as well).
+        let detached = missionRevEvent(
+            seq: 46, kind: "session.detached", missionRev: nil,
+            projection: [
+                "mission_id": .string("mis_alpha"), "slot": .string("executor"),
+                "detached": .bool(true), "rev": .number(9), "mission_rev": .number(9),
+            ]
+        )
+        effects = PigeonReducer.apply(
+            events: [detached], streamID: "stream-alpha", highWater: 46, to: &state
+        )
+        XCTAssertEqual(state.missions.first?.rev, 9)
+        XCTAssertTrue(effects.snapshotRefresh)
+        XCTAssertTrue(state.sessions.isEmpty, "fixture executor session must be retired by detached")
+
+        // 5. ledger.appended advances to 10.
+        let ledger = missionRevEvent(
+            seq: 47, kind: "ledger.appended", missionRev: .number(10), entityRef: "ledger:1",
+            projection: [
+                "n": .number(1), "kind": .string("decision"),
+                "item_key": .string("scope:alpha"), "supersedes_n": .number(0),
+            ]
+        )
+        effects = PigeonReducer.apply(
+            events: [ledger], streamID: "stream-alpha", highWater: 47, to: &state
+        )
+        XCTAssertEqual(state.missions.first?.rev, 10)
+
+        // 6. dispatch.recorded (a 7a-1 event shape) advances to 11.
+        let dispatch = missionRevEvent(
+            seq: 48, kind: "dispatch.recorded", missionRev: .number(11), entityRef: "op_1",
+            projection: [
+                "mission_id": .string("mis_alpha"), "operation_id": .string("op_1"),
+                "slot": .string("reviewer"),
+            ]
+        )
+        effects = PigeonReducer.apply(
+            events: [dispatch], streamID: "stream-alpha", highWater: 48, to: &state
+        )
+        XCTAssertEqual(state.missions.first?.rev, 11)
+        XCTAssertTrue(effects.snapshotRefresh)
+
+        // 7. gate.created advances to 12 while still upserting the gate.
+        var gateCreatedProjection =
+            Fixtures.decode(JSONValue.self, Fixtures.gateViewJSON).objectValue ?? [:]
+        gateCreatedProjection["mission_rev"] = .number(12)
+        let gateCreated = missionRevEvent(
+            seq: 49, kind: "gate.created", missionRev: nil,
+            entityRef: "gate_2", projection: gateCreatedProjection
+        )
+        effects = PigeonReducer.apply(
+            events: [gateCreated], streamID: "stream-alpha", highWater: 49, to: &state
+        )
+        XCTAssertEqual(state.missions.first?.rev, 12)
+        XCTAssertEqual(state.gates["gate_2"]?.missionID, "mis_alpha")
+        XCTAssertEqual(state.gates["gate_2"]?.kind, "risk")
+        XCTAssertTrue(effects.refreshMissionIDs.contains("mis_alpha"))
+        XCTAssertTrue(effects.snapshotRefresh)
+
+        // 8. gate.consumed advances to 13 while still updating the gate state.
+        let consumedJSON = """
+        {"gate_id":"gate_1","kind":"plan","state":"approved","rev":3,"blocked":false,
+         "subject":"subject-alpha","question":"Approve plan?","options":["yes","no"],
+         "reply_text":"go","selected_option":"yes","decision":"approve"}
+        """
+        var gateConsumedProjection =
+            Fixtures.decode(JSONValue.self, consumedJSON).objectValue ?? [:]
+        gateConsumedProjection["mission_rev"] = .number(13)
+        let gateConsumed = missionRevEvent(
+            seq: 50, kind: "gate.consumed", missionRev: nil,
+            entityRef: "gate_1", projection: gateConsumedProjection
+        )
+        effects = PigeonReducer.apply(
+            events: [gateConsumed], streamID: "stream-alpha", highWater: 50, to: &state
+        )
+        XCTAssertEqual(state.missions.first?.rev, 13)
+        XCTAssertEqual(state.gates["gate_1"]?.state, "approved")
+        XCTAssertEqual(state.gates["gate_1"]?.rev, 3)
+        XCTAssertTrue(effects.snapshotRefresh)
+        XCTAssertEqual(state.cursor, 50)
+    }
+
+    func testStaleMissingAndNonIntegerMissionRevNeverRollBack() {
+        var state = seededState()
+        let chat = Fixtures.messageList().messages[0]
+        let advance = EventView(
+            seq: 43, missionID: "mis_alpha", kind: "message.appended", entityRef: chat.id,
+            entityRev: 1, opID: nil,
+            projection: .object(["message": Fixtures.jsonValue(chat), "mission_rev": .number(8)]),
+            at: "2026-12-25T08:00:10Z"
+        )
+        _ = PigeonReducer.apply(
+            events: [advance], streamID: "stream-alpha", highWater: 43, to: &state
+        )
+        XCTAssertEqual(state.missions.first?.rev, 8)
+
+        // An older broadcast must not roll the revision back, but its own
+        // event handling (history refresh) must still run.
+        let olderReport = missionRevEvent(
+            seq: 44, kind: "message.appended", missionRev: .number(6),
+            entityRef: "msg_old",
+            projection: ["message_id": .string("msg_old"), "kind": .string("report.done")]
+        )
+        var effects = PigeonReducer.apply(
+            events: [olderReport], streamID: "stream-alpha", highWater: 44, to: &state
+        )
+        XCTAssertEqual(state.missions.first?.rev, 8)
+        XCTAssertEqual(effects.refreshMissionIDs, ["mis_alpha"])
+
+        // A missing mission_rev leaves the revision alone; the detached branch
+        // still retires the session and requests a snapshot refresh.
+        let noRevDetached = missionRevEvent(
+            seq: 45, kind: "session.detached", missionRev: nil,
+            projection: [
+                "mission_id": .string("mis_alpha"), "slot": .string("executor"),
+                "detached": .bool(true), "rev": .number(7),
+            ]
+        )
+        effects = PigeonReducer.apply(
+            events: [noRevDetached], streamID: "stream-alpha", highWater: 45, to: &state
+        )
+        XCTAssertEqual(state.missions.first?.rev, 8)
+        XCTAssertTrue(state.sessions.isEmpty)
+        XCTAssertTrue(effects.snapshotRefresh)
+
+        // Non-integer mission_rev values are ignored. In particular 12.5 must
+        // not be truncated to 12, and JSON null must read as missing.
+        let nonIntegers: [(Int64, JSONValue)] = [
+            (46, .string("9")), (47, .number(12.5)), (48, .bool(true)),
+            (49, .null), (50, .number(1e30)),
+        ]
+        for (seq, value) in nonIntegers {
+            let bogus = missionRevEvent(
+                seq: seq, kind: "dispatch.recorded", missionRev: value,
+                entityRef: "op_\(seq)"
+            )
+            effects = PigeonReducer.apply(
+                events: [bogus], streamID: "stream-alpha", highWater: seq, to: &state
+            )
+            XCTAssertEqual(
+                state.missions.first?.rev, 8,
+                "non-integer mission_rev \(value) must not move the revision"
+            )
+            XCTAssertTrue(effects.snapshotRefresh)
+        }
+
+        // When both rev and mission_rev are present and disagree, the final
+        // revision is their maximum.
+        let higherMissionRev = missionRevEvent(
+            seq: 51, kind: "session.detached", missionRev: nil,
+            projection: [
+                "mission_id": .string("mis_alpha"), "slot": .string("executor"),
+                "detached": .bool(true), "rev": .number(7), "mission_rev": .number(9),
+            ]
+        )
+        _ = PigeonReducer.apply(
+            events: [higherMissionRev], streamID: "stream-alpha", highWater: 51, to: &state
+        )
+        XCTAssertEqual(state.missions.first?.rev, 9)
+
+        let higherLegacyRev = missionRevEvent(
+            seq: 52, kind: "session.detached", missionRev: nil,
+            projection: [
+                "mission_id": .string("mis_alpha"), "slot": .string("executor"),
+                "detached": .bool(true), "rev": .number(10), "mission_rev": .number(8),
+            ]
+        )
+        _ = PigeonReducer.apply(
+            events: [higherLegacyRev], streamID: "stream-alpha", highWater: 52, to: &state
+        )
+        XCTAssertEqual(state.missions.first?.rev, 10)
+
+        // An older gate.created still processes its gate while leaving the
+        // newer mission revision untouched.
+        var gateProjection =
+            Fixtures.decode(JSONValue.self, Fixtures.gateViewJSON).objectValue ?? [:]
+        gateProjection["mission_rev"] = .number(4)
+        let staleGate = missionRevEvent(
+            seq: 53, kind: "gate.created", missionRev: nil,
+            entityRef: "gate_2", projection: gateProjection
+        )
+        effects = PigeonReducer.apply(
+            events: [staleGate], streamID: "stream-alpha", highWater: 53, to: &state
+        )
+        XCTAssertEqual(state.missions.first?.rev, 10)
+        XCTAssertEqual(state.gates["gate_2"]?.missionID, "mis_alpha")
+        XCTAssertTrue(effects.refreshMissionIDs.contains("mis_alpha"))
+    }
+
+    func testMissionRevResolutionOrderAndDualDeviceDerivedExpectedRev() {
+        var state = seededState()
+        XCTAssertEqual(state.missions.first?.rev, 5)
+
+        // event.missionID wins over a conflicting projection mission_id.
+        let byEnvelope = missionRevEvent(
+            seq: 43, kind: "dispatch.recorded", missionRev: .number(6),
+            missionID: "mis_alpha", entityRef: "op_1",
+            projection: ["mission_id": .string("mis_other")]
+        )
+        _ = PigeonReducer.apply(
+            events: [byEnvelope], streamID: "stream-alpha", highWater: 43, to: &state
+        )
+        XCTAssertEqual(state.missions.first?.rev, 6)
+
+        // projection.mission_id is used when the envelope has none.
+        let byProjection = missionRevEvent(
+            seq: 44, kind: "dispatch.recorded", missionRev: .number(7),
+            missionID: nil, entityRef: "op_2",
+            projection: ["mission_id": .string("mis_alpha")]
+        )
+        _ = PigeonReducer.apply(
+            events: [byProjection], streamID: "stream-alpha", highWater: 44, to: &state
+        )
+        XCTAssertEqual(state.missions.first?.rev, 7)
+
+        // entityRef is the last resort when it names a loaded mission.
+        let byEntityRef = missionRevEvent(
+            seq: 45, kind: "session.detached", missionRev: .number(8),
+            missionID: nil, entityRef: "mis_alpha",
+            projection: [
+                "slot": .string("executor"), "detached": .bool(true), "rev": .number(8),
+            ]
+        )
+        _ = PigeonReducer.apply(
+            events: [byEntityRef], streamID: "stream-alpha", highWater: 45, to: &state
+        )
+        XCTAssertEqual(state.missions.first?.rev, 8)
+
+        // Dual-device interleaving: A posts, B only applies A's broadcast
+        // event (no snapshot reload), then B derives expected_rev for its
+        // next command from the updated mission revision.
+        let chat = Fixtures.messageList().messages[0]
+        let fromA = EventView(
+            seq: 46, missionID: "mis_alpha", kind: "message.appended", entityRef: chat.id,
+            entityRev: 1, opID: nil,
+            projection: .object(["message": Fixtures.jsonValue(chat), "mission_rev": .number(9)]),
+            at: "2026-12-25T08:00:40Z"
+        )
+        _ = PigeonReducer.apply(
+            events: [fromA], streamID: "stream-alpha", highWater: 46, to: &state
+        )
+        let mission = state.missions.first { mission in mission.id == "mis_alpha" }
+        XCTAssertEqual(mission?.rev, 9)
+        let expectedRev = mission?.rev ?? 0
+        let nextCommand = DeviceCommand(
+            msgID: "cmd_b_after_broadcast", action: CommandAction.post,
+            expectedRev: expectedRev, missionID: "mis_alpha", text: "from B"
+        )
+        XCTAssertEqual(nextCommand.expectedRev, 9)
+        XCTAssertNotEqual(nextCommand.expectedRev, 5, "pre-broadcast rev would hit STALE_REV")
+    }
 }

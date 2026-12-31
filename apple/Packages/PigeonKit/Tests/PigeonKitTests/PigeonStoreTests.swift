@@ -1668,6 +1668,81 @@ final class PigeonStoreTests: XCTestCase {
             UserDefaultsProfileStore(defaults: defaults).loadMissionRolePreferences().isEmpty
         )
     }
+
+    /// Wave 7a-2: device B receives device A's message.appended broadcast
+    /// carrying mission_rev=6, applies it without reloading the snapshot, and
+    /// immediately posts using the revision derived from that event.
+    func testDeviceBUsesEventDerivedMissionRevForNextPostWithoutSnapshotReload() async {
+        let snapshot = Fixtures.snapshot() // mission mis_alpha at rev 5, cursor 42
+        let http = FakeHTTPTransport()
+        http.snapshotHandler = { snapshot }
+        http.messagesHandler = { _, _ in Fixtures.emptyMessageList() }
+        http.eventsHandler = { after, _ in Fixtures.emptyEvents(after: after) }
+        http.quotasHandler = { Fixtures.emptyQuotaList() }
+        http.commandHandler = { command in
+            XCTAssertEqual(command.action, CommandAction.post)
+            XCTAssertEqual(
+                command.expectedRev, 6,
+                "B must send the revision advanced by A's broadcast event"
+            )
+            XCTAssertEqual(command.missionID, "mis_alpha")
+            XCTAssertEqual(command.text, "from B")
+            return Fixtures.decode(CommandResponse.self, """
+            {"v":"0.1","status":"ok",
+             "result":{"message":{"id":"msg_b_post","mission_id":"mis_alpha",
+              "author_id":"device:b","kind":"chat.human","body":{"text":"from B"},
+              "created_at":"2026-12-25T08:01:00Z"},"rev":7,"event_seq":44},
+             "event_seq":44}
+            """)
+        }
+        let broadcast = """
+        {"seq":43,"mission_id":"mis_alpha","kind":"message.appended",
+         "entity_ref":"msg_from_a","entity_rev":1,
+         "projection":{"message":{"id":"msg_from_a","mission_id":"mis_alpha",
+          "author_id":"device:a","kind":"chat.human","body":{"text":"from A"},
+          "created_at":"2026-12-25T08:00:30Z"},"mission_rev":6},
+         "at":"2026-12-25T08:00:30Z"}
+        """
+        let eventsFrame = """
+        {"type":"events","v":"0.1","stream_id":"stream-alpha","after":42,"high_water":43,
+         "events":[\(broadcast)]}
+        """
+        let ws = FakeWSStreaming()
+        let (stream, continuation) = AsyncThrowingStream<PigeonWSFrame, Error>.makeStream()
+        continuation.yield(helloFrame())
+        continuation.yield(Fixtures.wsFrame(eventsFrame))
+        ws.queued = [stream]
+        let tokens = InMemoryTokenStore(initial: "token-mission-rev")
+        let profiles = InMemoryProfileStore(baseURL: baseURL, device: device())
+        let store = PigeonStore(
+            http: http, ws: ws, tokenStore: tokens, profileStore: profiles
+        )
+
+        await store.restore()
+        let online = await waitFor { store.connectionState == .online }
+        XCTAssertTrue(online, "store did not reach online: \(store.lastErrorMessage ?? "nil")")
+        let applied = await waitFor { store.state.missions.first?.rev == 6 }
+        XCTAssertTrue(applied, "A's broadcast mission_rev=6 did not reach B's state")
+        XCTAssertEqual(store.state.cursor, 43)
+        XCTAssertEqual(
+            http.snapshotCalls, 1,
+            "B must not reload the snapshot to learn mission_rev"
+        )
+        let fromA = store.messages(for: "mis_alpha").first { message in
+            message.id == "msg_from_a"
+        }
+        XCTAssertEqual(fromA?.body.objectValue?["text"]?.stringValue, "from A")
+
+        let posted = await store.postMessage(missionID: "mis_alpha", text: "from B")
+        XCTAssertTrue(posted, "post failed: \(store.lastCommandErrorMessage ?? "nil")")
+        XCTAssertEqual(http.commandCalls.count, 1)
+        XCTAssertEqual(http.commandCalls.first?.expectedRev, 6)
+        XCTAssertEqual(store.state.missions.first?.rev, 7)
+        XCTAssertEqual(http.snapshotCalls, 1)
+
+        continuation.finish()
+        store.unpairLocal()
+    }
 }
 
 

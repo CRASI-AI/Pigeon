@@ -29,6 +29,13 @@ private struct PendingChatImage: Identifiable {
     let image: PigeonPlatformImage
 }
 
+private extension PendingChatImage {
+    /// Pure send-time payload: drops the platform image used for rendering.
+    var attachment: ComposerImageAttachment {
+        ComposerImageAttachment(id: id, data: data, mediaType: mediaType)
+    }
+}
+
 private struct ImageAttachmentPreviewTarget: Identifiable, Equatable {
     let id: String
 }
@@ -124,6 +131,10 @@ struct MissionChatView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @State private var draft = ""
+    /// Draft/image revisions bumped synchronously with every mutation so an
+    /// in-flight submission can detect edits without waiting for SwiftUI's
+    /// next render pass (`.onChange`) to run.
+    @State private var revisions = ComposerRevisionState()
     @FocusState private var composerFocused: Bool
     @State private var confirmingKill = false
     @State private var confirmingArchive = false
@@ -1024,6 +1035,24 @@ struct MissionChatView: View {
         draft.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    /// Every programmatic draft assignment goes through here so the revision
+    /// moves in the same turn as the text. The TextField binds through
+    /// `draftBinding` for the same synchronous guarantee.
+    private func updateDraft(_ newValue: String) {
+        guard newValue != draft else { return }
+        draft = newValue
+        revisions.noteDraftChanged()
+    }
+
+    private var draftBinding: Binding<String> {
+        Binding(
+            get: { draft },
+            set: { newValue in
+                updateDraft(newValue)
+            }
+        )
+    }
+
     private var boundNativeRef: String? {
         guard let slot = selectedRole?.slot else { return nil }
         return boundNativeRef(for: slot)
@@ -1175,7 +1204,7 @@ struct MissionChatView: View {
             }
             HStack(alignment: .bottom, spacing: 8) {
                 imageInputControl
-                TextField("", text: $draft, prompt: Text(composerPrompt), axis: .vertical)
+                TextField("", text: draftBinding, prompt: Text(composerPrompt), axis: .vertical)
                     .textFieldStyle(.roundedBorder)
                     .lineLimit(1...4)
                     .focused($composerFocused)
@@ -1475,15 +1504,20 @@ struct MissionChatView: View {
         pendingImages.append(
             PendingChatImage(data: prepared.data, mediaType: "image/jpeg", image: prepared.image)
         )
+        revisions.noteImagesChanged()
         composerError = nil
     }
 
     private func removePendingImage(_ id: UUID) {
+        let countBefore = pendingImages.count
         pendingImages.removeAll { item in item.id == id }
+        guard pendingImages.count != countBefore else { return }
+        revisions.noteImagesChanged()
     }
 
     private func clearPendingImages() {
         pendingImages = []
+        revisions.noteImagesChanged()
         #if os(iOS)
         selectedPhotoItems = []
         showingPhotoPicker = false
@@ -1869,7 +1903,7 @@ struct MissionChatView: View {
         guard !trimmed.isEmpty,
               ComposerRouting.isExecutionEngineReady(role.providerKind) else { return }
         selectTarget(.role(slot: role.slot), role: role)
-        draft = trimmed
+        updateDraft(trimmed)
     }
 
     /// Called after the bind sheet successfully detaches a role. The composer
@@ -1925,7 +1959,7 @@ struct MissionChatView: View {
 
     private func synchronizeComposerContext(reset: Bool = false) {
         if reset {
-            draft = ""
+            updateDraft("")
             clearPendingImages()
             composerError = nil
             engineHint = nil
@@ -1999,12 +2033,30 @@ struct MissionChatView: View {
         switch submission.target {
         case .noteOnly:
             guard store.canWrite, !composerSubmitting, !store.isPostingMessage else { return }
+            // Freeze the note synchronously at tap time. The async path below
+            // reads only the intent.
+            let intent = ComposerIntent.freezeNote(
+                missionID: missionID,
+                permission: workspaceDefaultPermission,
+                prompt: submission.text,
+                images: pendingImages.map(\.attachment),
+                draftRevision: revisions.draftRevision,
+                imageRevision: revisions.imageRevision
+            )
             composerSubmitting = true
-            let text = submission.text
             Task {
-                let ok = await store.postMessage(missionID: missionID, text: text)
+                let ok = await store.postMessage(
+                    missionID: intent.missionID,
+                    text: intent.prompt
+                )
                 composerSubmitting = false
-                if ok { draft = "" }
+                applyComposerCleanup(
+                    intent.cleanupDecision(
+                        succeeded: ok,
+                        currentDraftRevision: revisions.draftRevision,
+                        currentImageRevision: revisions.imageRevision
+                    )
+                )
             }
         case .role(let slot):
             guard let role = enabledRoles.first(where: { candidate in candidate.slot == slot }),
@@ -2017,21 +2069,32 @@ struct MissionChatView: View {
                 return
             }
             guard store.canWrite, !composerSubmitting, !store.isDispatchingTask else { return }
-            let sessionMode = resolvedExecution(for: role).sessionMode
-            let nativeSessionID: String? = sessionMode == .resume
+            // Freeze every dispatch-relevant value synchronously, before the
+            // first `await`. Switching seat/permission/model/effort/session,
+            // or editing the draft/images while an attachment uploads, must
+            // never leak into this submission.
+            let execution = resolvedExecution(for: role)
+            let nativeSessionID: String? = execution.sessionMode == .resume
                 && !boundSessionIsDesktopOnly(for: slot)
                 ? boundNativeRef(for: slot)
                 : nil
-            let prompt = submission.text
-            let modelID = selectedModelID(for: slot, role: role)
-            let effort = selectedEffort(for: slot, role: role)
-            let images = pendingImages
+            let intent = ComposerIntent.freezeRole(
+                missionID: missionID,
+                slot: slot,
+                providerKind: role.providerKind,
+                execution: execution,
+                nativeSessionID: nativeSessionID,
+                prompt: submission.text,
+                images: pendingImages.map(\.attachment),
+                draftRevision: revisions.draftRevision,
+                imageRevision: revisions.imageRevision
+            )
             composerSubmitting = true
             Task {
                 var attachmentIDs: [String] = []
-                for image in images {
+                for image in intent.images {
                     guard let uploaded = await store.uploadAttachment(
-                        missionID: missionID,
+                        missionID: intent.missionID,
                         mediaType: image.mediaType,
                         data: image.data
                     ) else {
@@ -2041,23 +2104,42 @@ struct MissionChatView: View {
                     }
                     attachmentIDs.append(uploaded.id)
                 }
+                guard let plan = intent.dispatchPlan(attachmentIDs: attachmentIDs) else {
+                    composerSubmitting = false
+                    return
+                }
                 let ok = await store.dispatchTask(
-                    missionID: missionID,
-                    slot: role.slot,
-                    providerKind: role.providerKind ?? "",
-                    permission: selectedPermission,
-                    prompt: prompt,
-                    nativeSessionID: nativeSessionID,
-                    model: modelID,
-                    reasoningEffort: effort,
-                    attachmentIDs: attachmentIDs
+                    missionID: plan.missionID,
+                    slot: plan.slot,
+                    providerKind: plan.providerKind,
+                    permission: plan.permission,
+                    prompt: plan.prompt,
+                    nativeSessionID: plan.nativeSessionID,
+                    model: plan.model,
+                    reasoningEffort: plan.reasoningEffort,
+                    attachmentIDs: plan.attachmentIDs
                 )
                 composerSubmitting = false
-                if ok {
-                    draft = ""
-                    clearPendingImages()
-                }
+                applyComposerCleanup(
+                    intent.cleanupDecision(
+                        succeeded: ok,
+                        currentDraftRevision: revisions.draftRevision,
+                        currentImageRevision: revisions.imageRevision
+                    )
+                )
             }
+        }
+    }
+
+    /// Applies the pure cleanup decision from a settled submission. Draft and
+    /// images are cleared independently and only when their own revision still
+    /// matches the tap-time snapshot.
+    private func applyComposerCleanup(_ decision: ComposerCleanupDecision) {
+        if decision.clearDraft {
+            updateDraft("")
+        }
+        if decision.clearImages {
+            clearPendingImages()
         }
     }
 }
