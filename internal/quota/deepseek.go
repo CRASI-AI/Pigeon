@@ -28,7 +28,7 @@ type DeepSeekOptions struct {
 	CredentialsFile string
 	Endpoint        string
 	Timeout         time.Duration
-	HTTPClient      protocol.QuotaHTTPClient
+	HTTPClient      QuotaHTTPClient
 }
 
 // DeepSeekProvider reads the local DSH credential reference and asks
@@ -38,7 +38,7 @@ type DeepSeekProvider struct {
 	credentialsFile string
 	endpoint        string
 	timeout         time.Duration
-	httpClient      protocol.QuotaHTTPClient
+	httpClient      QuotaHTTPClient
 }
 
 func NewDeepSeekProvider(opts DeepSeekOptions) *DeepSeekProvider {
@@ -96,12 +96,12 @@ func (p *DeepSeekProvider) Snapshot(ctx context.Context) protocol.QuotaSnapshot 
 	cctx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
 	var payload deepSeekBalanceResponse
-	status, err := protocol.FetchQuotaJSON(cctx, p.httpClient, p.endpoint, apiKey, &payload)
+	status, err := FetchQuotaJSON(cctx, p.httpClient, p.endpoint, apiKey, &payload)
 	if err != nil {
 		switch {
 		case errors.Is(cctx.Err(), context.DeadlineExceeded), errors.Is(err, context.DeadlineExceeded):
 			base.Note = "deepseek balance request timed out"
-		case errors.Is(err, protocol.ErrQuotaInvalidJSON):
+		case errors.Is(err, ErrQuotaInvalidJSON):
 			base.Note = "deepseek balance response was not valid JSON"
 		default:
 			base.Note = "deepseek balance request failed"

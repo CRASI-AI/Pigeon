@@ -21,9 +21,9 @@ const (
 	quotaTestHTTPServerError  = 500
 )
 
-type quotaHandlerFunc func(protocol.QuotaResponseWriter, *protocol.QuotaHTTPRequest)
+type quotaHandlerFunc func(QuotaResponseWriter, *QuotaHTTPRequest)
 
-func (f quotaHandlerFunc) ServeHTTP(w protocol.QuotaResponseWriter, r *protocol.QuotaHTTPRequest) {
+func (f quotaHandlerFunc) ServeHTTP(w QuotaResponseWriter, r *QuotaHTTPRequest) {
 	f(w, r)
 }
 
@@ -615,11 +615,11 @@ func miniMaxSuccessPayload() map[string]any {
 	}
 }
 
-type quotaRoundTripFunc func(*protocol.QuotaHTTPRequest) (*protocol.QuotaHTTPResponse, error)
+type quotaRoundTripFunc func(*QuotaHTTPRequest) (*QuotaHTTPResponse, error)
 
 func (f quotaRoundTripFunc) RoundTrip(
-	request *protocol.QuotaHTTPRequest,
-) (*protocol.QuotaHTTPResponse, error) {
+	request *QuotaHTTPRequest,
+) (*QuotaHTTPResponse, error) {
 	return f(request)
 }
 
@@ -635,7 +635,7 @@ func TestDeepSeekProviderUsesBearerAndPrefersCNYBalance(t *testing.T) {
 	}
 	var mu sync.Mutex
 	var gotAuth, gotAccept, gotPath string
-	srv := httptest.NewServer(quotaHandlerFunc(func(w protocol.QuotaResponseWriter, r *protocol.QuotaHTTPRequest) {
+	srv := httptest.NewServer(quotaHandlerFunc(func(w QuotaResponseWriter, r *QuotaHTTPRequest) {
 		mu.Lock()
 		gotAuth, gotAccept, gotPath = r.Header.Get("Authorization"), r.Header.Get("Accept"), r.URL.Path
 		mu.Unlock()
@@ -687,7 +687,7 @@ func TestDeepSeekProviderCredentialVariantsAndFirstCurrencyFallback(t *testing.T
 	var mu sync.Mutex
 	var auth string
 	var requests atomic.Int64
-	srv := httptest.NewServer(quotaHandlerFunc(func(w protocol.QuotaResponseWriter, r *protocol.QuotaHTTPRequest) {
+	srv := httptest.NewServer(quotaHandlerFunc(func(w QuotaResponseWriter, r *QuotaHTTPRequest) {
 		requests.Add(1)
 		mu.Lock()
 		auth = r.Header.Get("Authorization")
@@ -784,7 +784,7 @@ func TestDeepSeekProviderHTTPAndDecodeFailuresAreSanitized(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			srv := httptest.NewServer(quotaHandlerFunc(func(w protocol.QuotaResponseWriter, r *protocol.QuotaHTTPRequest) {
+			srv := httptest.NewServer(quotaHandlerFunc(func(w QuotaResponseWriter, r *QuotaHTTPRequest) {
 				if tc.status != quotaTestHTTPOK {
 					w.WriteHeader(tc.status)
 				}
@@ -810,7 +810,7 @@ func TestDeepSeekProviderHTTPAndDecodeFailuresAreSanitized(t *testing.T) {
 func TestDeepSeekProviderNetworkFailureAndTimeoutAreSanitized(t *testing.T) {
 	key := "fixture-deepseek-key"
 	path := writeDeepSeekCredentialsFixture(t, "refs:\n  DEEPSEEK_API_KEY: \""+key+"\"\n")
-	closed := httptest.NewServer(quotaHandlerFunc(func(protocol.QuotaResponseWriter, *protocol.QuotaHTTPRequest) {}))
+	closed := httptest.NewServer(quotaHandlerFunc(func(QuotaResponseWriter, *QuotaHTTPRequest) {}))
 	endpoint := closed.URL
 	client := closed.Client()
 	closed.Close()
@@ -825,7 +825,7 @@ func TestDeepSeekProviderNetworkFailureAndTimeoutAreSanitized(t *testing.T) {
 	}
 
 	release := make(chan struct{})
-	srv := httptest.NewServer(quotaHandlerFunc(func(w protocol.QuotaResponseWriter, r *protocol.QuotaHTTPRequest) {
+	srv := httptest.NewServer(quotaHandlerFunc(func(w QuotaResponseWriter, r *QuotaHTTPRequest) {
 		select {
 		case <-r.Context().Done():
 		case <-release:
@@ -899,7 +899,7 @@ func TestMiniMaxProviderUsesNewestTokenAndGeneralWindows(t *testing.T) {
 	weeklyPercent := 41.0
 	var mu sync.Mutex
 	var gotAuth, gotAccept string
-	srv := httptest.NewServer(quotaHandlerFunc(func(w protocol.QuotaResponseWriter, r *protocol.QuotaHTTPRequest) {
+	srv := httptest.NewServer(quotaHandlerFunc(func(w QuotaResponseWriter, r *QuotaHTTPRequest) {
 		mu.Lock()
 		gotAuth, gotAccept = r.Header.Get("Authorization"), r.Header.Get("Accept")
 		mu.Unlock()
@@ -1005,7 +1005,7 @@ func TestMiniMaxProviderTokenSelectionUsesExpiryThenGeneration(t *testing.T) {
 			path := writeMiniMaxAuthFixture(t, miniMaxAuthFixture(t, tc.records))
 			var mu sync.Mutex
 			var authHeader string
-			srv := httptest.NewServer(quotaHandlerFunc(func(w protocol.QuotaResponseWriter, r *protocol.QuotaHTTPRequest) {
+			srv := httptest.NewServer(quotaHandlerFunc(func(w QuotaResponseWriter, r *QuotaHTTPRequest) {
 				mu.Lock()
 				authHeader = r.Header.Get("Authorization")
 				mu.Unlock()
@@ -1107,7 +1107,7 @@ func TestMiniMaxProviderFallsBackToCountsClampsAndOmitsUnknownWindows(t *testing
 				"model_remains": []map[string]any{tc.entry},
 				"base_resp":     map[string]any{"status_code": 0, "status_msg": "success"},
 			}
-			srv := httptest.NewServer(quotaHandlerFunc(func(w protocol.QuotaResponseWriter, r *protocol.QuotaHTTPRequest) {
+			srv := httptest.NewServer(quotaHandlerFunc(func(w QuotaResponseWriter, r *QuotaHTTPRequest) {
 				_ = json.NewEncoder(w).Encode(payload)
 			}))
 			defer srv.Close()
@@ -1175,7 +1175,7 @@ func TestMiniMaxProviderRejectsNonZeroBaseResponseAndMissingStatus(t *testing.T)
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			srv := httptest.NewServer(quotaHandlerFunc(func(w protocol.QuotaResponseWriter, r *protocol.QuotaHTTPRequest) {
+			srv := httptest.NewServer(quotaHandlerFunc(func(w QuotaResponseWriter, r *QuotaHTTPRequest) {
 				_ = json.NewEncoder(w).Encode(tc.payload)
 			}))
 			defer srv.Close()
@@ -1238,7 +1238,7 @@ func TestMiniMaxProviderHTTPAndDecodeFailuresAreSanitized(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			srv := httptest.NewServer(quotaHandlerFunc(func(w protocol.QuotaResponseWriter, r *protocol.QuotaHTTPRequest) {
+			srv := httptest.NewServer(quotaHandlerFunc(func(w QuotaResponseWriter, r *QuotaHTTPRequest) {
 				if tc.status != quotaTestHTTPOK {
 					w.WriteHeader(tc.status)
 				}
@@ -1290,7 +1290,7 @@ func TestMiniMaxProviderDefaultsChooseRegionAuthAndEndpoint(t *testing.T) {
 			}
 			var mu sync.Mutex
 			var gotHost, gotAuth, gotPath string
-			srv := httptest.NewServer(quotaHandlerFunc(func(w protocol.QuotaResponseWriter, r *protocol.QuotaHTTPRequest) {
+			srv := httptest.NewServer(quotaHandlerFunc(func(w QuotaResponseWriter, r *QuotaHTTPRequest) {
 				mu.Lock()
 				gotAuth = r.Header.Get("Authorization")
 				mu.Unlock()
@@ -1298,15 +1298,15 @@ func TestMiniMaxProviderDefaultsChooseRegionAuthAndEndpoint(t *testing.T) {
 			}))
 			defer srv.Close()
 			targetHost := strings.TrimPrefix(srv.URL, "http://")
-			client := protocol.NewQuotaHTTPClient()
-			client.Transport = quotaRoundTripFunc(func(req *protocol.QuotaHTTPRequest) (*protocol.QuotaHTTPResponse, error) {
+			client := NewQuotaHTTPClient()
+			client.Transport = quotaRoundTripFunc(func(req *QuotaHTTPRequest) (*QuotaHTTPResponse, error) {
 				mu.Lock()
 				gotHost, gotPath = req.URL.Host, req.URL.Path
 				mu.Unlock()
 				clone := req.Clone(req.Context())
 				clone.URL.Scheme = "http"
 				clone.URL.Host = targetHost
-				return protocol.QuotaDefaultTransport().RoundTrip(clone)
+				return QuotaDefaultTransport().RoundTrip(clone)
 			})
 			s := NewMiniMaxProvider(MiniMaxOptions{HTTPClient: client}).Snapshot(context.Background())
 			if s.Status != protocol.QuotaStatusOK || len(s.Windows) != 2 {

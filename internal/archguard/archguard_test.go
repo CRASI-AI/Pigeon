@@ -94,7 +94,626 @@ func importPath(imp *ast.ImportSpec) string {
 
 func isStdlib(path string) bool {
 	first := strings.SplitN(path, "/", 2)[0]
+	// The local module path has no dot in its first segment, so the old dot
+	// heuristic misclassified pigeon/... imports as standard library. That
+	// silently weakened every leaf-package import allowlist.
+	if first == "pigeon" {
+		return false
+	}
 	return !strings.Contains(first, ".")
+}
+
+// importAlias returns the local identifier under which an import is bound.
+func importAlias(imp *ast.ImportSpec) string {
+	if imp.Name != nil {
+		return imp.Name.Name
+	}
+	p := importPath(imp)
+	if i := strings.LastIndex(p, "/"); i >= 0 {
+		return p[i+1:]
+	}
+	return p
+}
+
+// syntheticGoFile parses an in-memory Go source file so negative tests can feed
+// the same pure boundary checkers that guard the real tree.
+func syntheticGoFile(t *testing.T, path, src string) parsedFile {
+	t.Helper()
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, path, src, parser.ParseComments)
+	if err != nil {
+		t.Fatalf("parse synthetic %s: %v", path, err)
+	}
+	return parsedFile{path: filepath.ToSlash(path), src: []byte(src), f: f, fset: fset}
+}
+
+func requireViolation(t *testing.T, label string, violations []string, needle string) {
+	t.Helper()
+	if len(violations) == 0 {
+		t.Errorf("%s: expected a boundary violation, got none", label)
+		return
+	}
+	if needle == "" {
+		return
+	}
+	for _, v := range violations {
+		if strings.Contains(v, needle) {
+			return
+		}
+	}
+	t.Errorf("%s: violations %v do not mention %q", label, violations, needle)
+}
+
+func requireNoViolations(t *testing.T, label string, violations []string) {
+	t.Helper()
+	for _, v := range violations {
+		t.Errorf("%s: unexpected violation: %s", label, v)
+	}
+}
+
+// harnessModelTokenRE is the INV-1 named-engine/model token ban for the
+// engine-neutral core and store packages. It covers historical names, the four
+// canonical engine IDs and every registry alias.
+var harnessModelTokenRE = regexp.MustCompile(`(?i)(^|[^a-z0-9])(neon|astra|m4|dsf|codex|agy|minimax|magpie|antigravity|deepseek|dsh|mcode)([^a-z0-9]|$)`)
+
+// checkHarnessModelTokens is the reusable INV-1 named-engine token ban shared
+// by the engine-neutral core and store packages.
+func checkHarnessModelTokens(files []parsedFile) []string {
+	var violations []string
+	for _, f := range files {
+		if m := harnessModelTokenRE.Find(f.src); m != nil {
+			violations = append(violations, fmt.Sprintf("%s contains a forbidden model/Harness coupling token %q", f.path, m))
+		}
+	}
+	return violations
+}
+
+// checkCoreIsolation is the reusable INV-1 core boundary check. Core may only
+// depend on protocol, store, stdlib and the approved unix helper; it must stay
+// free of named engines, adapters, quota, telemetry, MCP and push transport.
+func checkCoreIsolation(files []parsedFile) []string {
+	violations := checkHarnessModelTokens(files)
+	allowedInternal := map[string]bool{
+		"pigeon/internal/protocol": true,
+		"pigeon/internal/store":    true,
+	}
+	allowedExternal := map[string]bool{"golang.org/x/sys/unix": true}
+	for _, f := range files {
+		for _, imp := range f.f.Imports {
+			p := importPath(imp)
+			lower := strings.ToLower(p)
+			if strings.Contains(lower, "mcp") || strings.Contains(lower, "adapter") ||
+				strings.Contains(lower, "quota") || strings.Contains(lower, "telemetry") ||
+				strings.Contains(lower, "harness") {
+				violations = append(violations, fmt.Sprintf("%s imports coupling package %q", f.path, p))
+				continue
+			}
+			if strings.HasPrefix(p, "pigeon/") {
+				if !allowedInternal[p] {
+					violations = append(violations, fmt.Sprintf("%s imports forbidden internal package %q", f.path, p))
+				}
+				continue
+			}
+			if isStdlib(p) {
+				switch p {
+				case "database/sql", "net", "net/http", "os/exec":
+					violations = append(violations, fmt.Sprintf("%s imports transport/storage primitive %q instead of its domain boundary", f.path, p))
+				}
+				continue
+			}
+			if !allowedExternal[p] {
+				violations = append(violations, fmt.Sprintf("%s imports unapproved external package %q", f.path, p))
+			}
+		}
+	}
+	return violations
+}
+
+// checkProtocolIsolation is the reusable protocol boundary check: the shared
+// protocol package must stay pure data/parsing and engine-neutral, so it never
+// imports transport or storage primitives nor the engine registry.
+func checkProtocolIsolation(files []parsedFile) []string {
+	var violations []string
+	for _, f := range files {
+		for _, imp := range f.f.Imports {
+			p := importPath(imp)
+			if p == "pigeon/internal/engine" {
+				violations = append(violations, fmt.Sprintf("%s imports forbidden INV-1 engine package %q", f.path, p))
+				continue
+			}
+			switch {
+			case p == "net", p == "net/http", strings.HasPrefix(p, "net/http/"),
+				p == "os/exec", p == "database/sql":
+				violations = append(violations, fmt.Sprintf("%s imports forbidden protocol transport/storage package %q", f.path, p))
+			}
+		}
+	}
+	return violations
+}
+
+// checkObserverIsolation is the reusable read-only observer import guard. The
+// observer may read provider state through core/protocol/store, the engine
+// registry, SQLite and stdlib, but it must never reach executors, quota,
+// telemetry, MCP, the HTTP API, APNs or raw networking.
+func checkObserverIsolation(files []parsedFile) []string {
+	var violations []string
+	allowedInternal := map[string]bool{
+		"pigeon/internal/core":     true,
+		"pigeon/internal/engine":   true, // Wave 7b: engine is a zero-dependency leaf
+		"pigeon/internal/protocol": true,
+		"pigeon/internal/store":    true,
+	}
+	for _, f := range files {
+		for _, imp := range f.f.Imports {
+			p := importPath(imp)
+			switch {
+			case strings.HasPrefix(p, "pigeon/"):
+				if !allowedInternal[p] {
+					violations = append(violations, fmt.Sprintf("%s imports forbidden observer dependency %q", f.path, p))
+				}
+			case p == "net", p == "net/http", strings.HasPrefix(p, "net/http/"):
+				violations = append(violations, fmt.Sprintf("%s imports forbidden observer network package %q", f.path, p))
+			case p == "modernc.org/sqlite":
+				// allowed: read-only observation of provider SQLite stores
+			case isStdlib(p):
+				// allowed: stdlib, including os/exec for zstd decompression
+			default:
+				violations = append(violations, fmt.Sprintf("%s imports unapproved observer external package %q", f.path, p))
+			}
+		}
+	}
+	return violations
+}
+
+const observerImmutableSQLiteDSN = "mode=ro&immutable=1"
+
+// observerExprEnv holds the local assignments and named results of one
+// function so the immutable-SQLite check can follow a DSN built from constants
+// or intermediate variables.
+type observerExprEnv struct {
+	local        map[string][]ast.Expr
+	namedResults []string
+}
+
+func buildObserverExprEnv(fd *ast.FuncDecl) *observerExprEnv {
+	env := &observerExprEnv{local: map[string][]ast.Expr{}}
+	if fd.Type != nil && fd.Type.Results != nil {
+		for _, field := range fd.Type.Results.List {
+			for _, name := range field.Names {
+				env.namedResults = append(env.namedResults, name.Name)
+			}
+		}
+	}
+	if fd.Body == nil {
+		return env
+	}
+	ast.Inspect(fd.Body, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.FuncLit:
+			return false
+		case *ast.AssignStmt:
+			if len(x.Lhs) == len(x.Rhs) {
+				for i, lhs := range x.Lhs {
+					if id, ok := lhs.(*ast.Ident); ok && id.Name != "_" {
+						env.local[id.Name] = append(env.local[id.Name], x.Rhs[i])
+					}
+				}
+			}
+		case *ast.DeclStmt:
+			gd, ok := x.Decl.(*ast.GenDecl)
+			if !ok || gd.Tok != token.VAR {
+				return true
+			}
+			for _, spec := range gd.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok {
+					continue
+				}
+				for i, name := range vs.Names {
+					if i < len(vs.Values) {
+						env.local[name.Name] = append(env.local[name.Name], vs.Values[i])
+					}
+				}
+			}
+		}
+		return true
+	})
+	return env
+}
+
+type observerSQLiteAnalyzer struct {
+	packageDefs map[string][]ast.Expr
+	funcs       map[string]*ast.FuncDecl
+}
+
+func newObserverSQLiteAnalyzer(files []parsedFile) *observerSQLiteAnalyzer {
+	a := &observerSQLiteAnalyzer{
+		packageDefs: map[string][]ast.Expr{},
+		funcs:       map[string]*ast.FuncDecl{},
+	}
+	for _, f := range files {
+		if strings.HasSuffix(filepath.ToSlash(f.path), "_test.go") {
+			continue
+		}
+		for _, decl := range f.f.Decls {
+			switch d := decl.(type) {
+			case *ast.GenDecl:
+				if d.Tok != token.CONST && d.Tok != token.VAR {
+					continue
+				}
+				for _, spec := range d.Specs {
+					vs, ok := spec.(*ast.ValueSpec)
+					if !ok {
+						continue
+					}
+					for i, name := range vs.Names {
+						if i < len(vs.Values) {
+							a.packageDefs[name.Name] = append(a.packageDefs[name.Name], vs.Values[i])
+						}
+					}
+				}
+			case *ast.FuncDecl:
+				if d.Body != nil {
+					a.funcs[d.Name.Name] = d
+				}
+			}
+		}
+	}
+	return a
+}
+
+// exprGuaranteesImmutable reports whether a DSN expression is built from the
+// immutable read-only suffix, following local variables, package constants and
+// same-package helper functions. A plain path or any unresolved identifier
+// fails closed.
+func (a *observerSQLiteAnalyzer) exprGuaranteesImmutable(e ast.Expr, env *observerExprEnv, visiting map[string]bool) bool {
+	if e == nil {
+		return false
+	}
+	switch x := e.(type) {
+	case *ast.BasicLit:
+		if x.Kind != token.STRING {
+			return false
+		}
+		s, err := strconv.Unquote(x.Value)
+		return err == nil && strings.Contains(s, observerImmutableSQLiteDSN)
+	case *ast.Ident:
+		if x.Name == "_" {
+			return false
+		}
+		if env != nil {
+			if rhss, ok := env.local[x.Name]; ok {
+				key := fmt.Sprintf("%p:%s", env, x.Name)
+				if len(rhss) == 0 || visiting[key] {
+					return false
+				}
+				visiting[key] = true
+				defer delete(visiting, key)
+				for _, rhs := range rhss {
+					if !a.exprGuaranteesImmutable(rhs, env, visiting) {
+						return false
+					}
+				}
+				return true
+			}
+		}
+		rhss, ok := a.packageDefs[x.Name]
+		if !ok || len(rhss) == 0 {
+			return false
+		}
+		key := "pkg:" + x.Name
+		if visiting[key] {
+			return false
+		}
+		visiting[key] = true
+		defer delete(visiting, key)
+		for _, rhs := range rhss {
+			if !a.exprGuaranteesImmutable(rhs, env, visiting) {
+				return false
+			}
+		}
+		return true
+	case *ast.ParenExpr:
+		return a.exprGuaranteesImmutable(x.X, env, visiting)
+	case *ast.UnaryExpr:
+		return a.exprGuaranteesImmutable(x.X, env, visiting)
+	case *ast.StarExpr:
+		return a.exprGuaranteesImmutable(x.X, env, visiting)
+	case *ast.BinaryExpr:
+		return a.exprGuaranteesImmutable(x.X, env, visiting) || a.exprGuaranteesImmutable(x.Y, env, visiting)
+	case *ast.CompositeLit:
+		for _, elt := range x.Elts {
+			if a.exprGuaranteesImmutable(elt, env, visiting) {
+				return true
+			}
+		}
+		return false
+	case *ast.KeyValueExpr:
+		return a.exprGuaranteesImmutable(x.Value, env, visiting)
+	case *ast.SelectorExpr:
+		// Method/field expressions: only the receiver can carry the suffix.
+		return a.exprGuaranteesImmutable(x.X, env, visiting)
+	case *ast.CallExpr:
+		if id, ok := x.Fun.(*ast.Ident); ok && a.functionReturnsImmutable(id.Name, visiting) {
+			return true
+		}
+		if a.exprGuaranteesImmutable(x.Fun, env, visiting) {
+			return true
+		}
+		for _, arg := range x.Args {
+			if a.exprGuaranteesImmutable(arg, env, visiting) {
+				return true
+			}
+		}
+		return false
+	case *ast.IndexExpr:
+		return a.exprGuaranteesImmutable(x.X, env, visiting)
+	case *ast.SliceExpr:
+		return a.exprGuaranteesImmutable(x.X, env, visiting)
+	case *ast.TypeAssertExpr:
+		return a.exprGuaranteesImmutable(x.X, env, visiting)
+	default:
+		return false
+	}
+}
+
+// functionReturnsImmutable follows same-package helper calls used to build a
+// DSN, so moving the DSN assembly into a helper does not weaken the guard.
+func (a *observerSQLiteAnalyzer) functionReturnsImmutable(name string, visiting map[string]bool) bool {
+	fd, ok := a.funcs[name]
+	if !ok || fd.Body == nil {
+		return false
+	}
+	key := "func:" + name
+	if visiting[key] {
+		return false
+	}
+	visiting[key] = true
+	defer delete(visiting, key)
+	env := buildObserverExprEnv(fd)
+	found := false
+	allReturnsSafe := true
+	ast.Inspect(fd.Body, func(n ast.Node) bool {
+		if _, ok := n.(*ast.FuncLit); ok {
+			return false
+		}
+		ret, ok := n.(*ast.ReturnStmt)
+		if !ok {
+			return true
+		}
+		found = true
+		if len(ret.Results) == 0 {
+			if len(env.namedResults) == 0 ||
+				!a.exprGuaranteesImmutable(ast.NewIdent(env.namedResults[0]), env, visiting) {
+				allReturnsSafe = false
+			}
+			return true
+		}
+		// Helpers commonly return (dsn, error); the first result is the DSN.
+		// Every return path must resolve that result to the immutable suffix.
+		if !a.exprGuaranteesImmutable(ret.Results[0], env, visiting) {
+			allReturnsSafe = false
+		}
+		return true
+	})
+	return found && allReturnsSafe
+}
+
+// checkObserverImmutableSQLite audits every production sql.Open call in the
+// aggregated observer package. Each DSN must resolve to the read-only
+// mode=ro&immutable=1 suffix; any second, non-immutable open anywhere fails,
+// and the guard is independent of which observer file owns the helper.
+func checkObserverImmutableSQLite(files []parsedFile) []string {
+	var violations []string
+	analyzer := newObserverSQLiteAnalyzer(files)
+	openCount := 0
+	checkOpen := func(path string, call *ast.CallExpr, env *observerExprEnv) {
+		driverOK := false
+		if len(call.Args) >= 1 {
+			if lit, ok := call.Args[0].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+				if driver, err := strconv.Unquote(lit.Value); err == nil && driver == "sqlite" {
+					driverOK = true
+				}
+			}
+		}
+		if !driverOK {
+			violations = append(violations, fmt.Sprintf("%s: observer sql.Open must use the literal \"sqlite\" driver", path))
+		}
+		if len(call.Args) < 2 || !analyzer.exprGuaranteesImmutable(call.Args[1], env, map[string]bool{}) {
+			violations = append(violations, fmt.Sprintf("%s: observer sql.Open DSN must use %s", path, observerImmutableSQLiteDSN))
+		}
+	}
+	for _, f := range files {
+		if strings.HasSuffix(filepath.ToSlash(f.path), "_test.go") {
+			continue
+		}
+		sqlAliases := map[string]bool{}
+		for _, imp := range f.f.Imports {
+			if importPath(imp) != "database/sql" {
+				continue
+			}
+			alias := importAlias(imp)
+			if alias == "." {
+				violations = append(violations, fmt.Sprintf("%s dot-imports database/sql; the read-only SQLite audit requires an explicit sql alias", f.path))
+				continue
+			}
+			if alias != "_" {
+				sqlAliases[alias] = true
+			}
+		}
+		findOpens := func(node ast.Node, env *observerExprEnv) {
+			if len(sqlAliases) == 0 {
+				return
+			}
+			ast.Inspect(node, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				sel, ok := call.Fun.(*ast.SelectorExpr)
+				if !ok {
+					return true
+				}
+				id, ok := sel.X.(*ast.Ident)
+				if !ok || !sqlAliases[id.Name] {
+					return true
+				}
+				if sel.Sel.Name == "OpenDB" {
+					openCount++
+					violations = append(violations, fmt.Sprintf("%s: observer must use sql.Open with the immutable DSN, not sql.OpenDB", f.path))
+					return true
+				}
+				if sel.Sel.Name != "Open" {
+					return true
+				}
+				openCount++
+				checkOpen(f.path, call, env)
+				return true
+			})
+		}
+		for _, decl := range f.f.Decls {
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				if d.Body != nil {
+					findOpens(d.Body, buildObserverExprEnv(d))
+				}
+			case *ast.GenDecl:
+				if d.Tok != token.VAR {
+					continue
+				}
+				for _, spec := range d.Specs {
+					vs, ok := spec.(*ast.ValueSpec)
+					if !ok {
+						continue
+					}
+					for _, v := range vs.Values {
+						findOpens(v, &observerExprEnv{local: map[string][]ast.Expr{}})
+					}
+				}
+			}
+		}
+	}
+	if openCount == 0 {
+		violations = append(violations, "internal/observer production has no sql.Open call to audit; the read-only SQLite guard would be vacuous")
+	}
+	return violations
+}
+
+const quotaHTTPClientFile = "internal/quota/http_client.go"
+
+// checkQuotaBoundary is the reusable quota isolation guard. Quota stays a
+// stdlib+protocol leaf; the bounded read-only HTTP client in
+// internal/quota/http_client.go is the only place allowed to import net/http,
+// and no quota file may construct a server, listen, or use raw net.
+func checkQuotaBoundary(files []parsedFile) []string {
+	var violations []string
+	for _, f := range files {
+		rel := filepath.ToSlash(f.path)
+		isTest := strings.HasSuffix(rel, "_test.go")
+		isHTTPClient := rel == quotaHTTPClientFile
+		httpAliases := map[string]bool{}
+		netAliases := map[string]bool{}
+		for _, imp := range f.f.Imports {
+			p := importPath(imp)
+			alias := importAlias(imp)
+			if strings.HasPrefix(p, "pigeon/") {
+				if p != "pigeon/internal/protocol" {
+					violations = append(violations, fmt.Sprintf("%s imports forbidden quota dependency %q", f.path, p))
+				}
+				continue
+			}
+			if strings.HasPrefix(p, "net/http/") {
+				if !isTest {
+					violations = append(violations, fmt.Sprintf("%s imports network package %q; only %s may import net/http for the bounded read-only quota client", f.path, p, quotaHTTPClientFile))
+				}
+				continue
+			}
+			switch p {
+			case "net/http":
+				if alias == "." {
+					violations = append(violations, fmt.Sprintf("%s dot-imports net/http; quota HTTP use must stay explicitly scoped to the bounded client in %s", f.path, quotaHTTPClientFile))
+				}
+				httpAliases[alias] = true
+				if !isHTTPClient || isTest {
+					violations = append(violations, fmt.Sprintf("%s imports network package %q; only production %s may import net/http for the bounded read-only quota client", f.path, p, quotaHTTPClientFile))
+				}
+				continue
+			case "net":
+				netAliases[alias] = true
+				violations = append(violations, fmt.Sprintf("%s imports raw network package %q; quota may only use the bounded HTTP client in %s", f.path, p, quotaHTTPClientFile))
+				continue
+			case "database/sql":
+				violations = append(violations, fmt.Sprintf("%s imports network/database package %q", f.path, p))
+				continue
+			}
+			if !isStdlib(p) {
+				violations = append(violations, fmt.Sprintf("%s imports external package %q; quota is zero-dependency", f.path, p))
+			}
+		}
+		ast.Inspect(f.f, func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.BasicLit:
+				if isTest || x.Kind != token.STRING {
+					return true
+				}
+				s, _ := strconv.Unquote(x.Value)
+				low := strings.ToLower(s)
+				for _, bad := range []string{"ledger", "messages", "workspace", "pigeon_token", "capability"} {
+					if strings.Contains(low, bad) {
+						violations = append(violations, fmt.Sprintf("%s has forbidden quota-side domain literal %q", f.path, s))
+					}
+				}
+				if strings.Contains(low, "authorization") && !(isHTTPClient && s == "Authorization") {
+					violations = append(violations, fmt.Sprintf("%s has forbidden quota-side domain literal %q", f.path, s))
+				}
+			case *ast.CallExpr:
+				sel, ok := x.Fun.(*ast.SelectorExpr)
+				if !ok {
+					return true
+				}
+				if sel.Sel.Name == "ListenAndServe" || sel.Sel.Name == "ListenAndServeTLS" {
+					violations = append(violations, fmt.Sprintf("%s calls %s; quota must never serve", f.path, sel.Sel.Name))
+				}
+				id, ok := sel.X.(*ast.Ident)
+				if !ok {
+					return true
+				}
+				if httpAliases[id.Name] && (sel.Sel.Name == "Serve" || sel.Sel.Name == "ServeTLS") {
+					violations = append(violations, fmt.Sprintf("%s calls %s.%s; quota may only use a client", f.path, id.Name, sel.Sel.Name))
+				}
+				if id.Name == "os" && !isTest && (sel.Sel.Name == "Setenv" || sel.Sel.Name == "Unsetenv") {
+					violations = append(violations, fmt.Sprintf("%s mutates the process environment (%s); proxy env must be child-scoped", f.path, sel.Sel.Name))
+				}
+			case *ast.SelectorExpr:
+				id, ok := x.X.(*ast.Ident)
+				if !ok {
+					return true
+				}
+				if httpAliases[id.Name] && x.Sel.Name == "Server" {
+					violations = append(violations, fmt.Sprintf("%s references %s.%s; quota must never construct an HTTP server", f.path, id.Name, x.Sel.Name))
+				}
+				if netAliases[id.Name] && (x.Sel.Name == "Listen" || x.Sel.Name == "ListenPacket") {
+					violations = append(violations, fmt.Sprintf("%s references %s.%s; quota must never listen", f.path, id.Name, x.Sel.Name))
+				}
+			}
+			return true
+		})
+	}
+	return violations
+}
+
+// checkEngineImportIsolation is the explicit INV-1 ban: engine-neutral packages
+// (production and tests) may never import the engine registry.
+func checkEngineImportIsolation(files []parsedFile) []string {
+	var violations []string
+	for _, f := range files {
+		for _, imp := range f.f.Imports {
+			if p := importPath(imp); p == "pigeon/internal/engine" {
+				violations = append(violations, fmt.Sprintf("%s imports forbidden INV-1 engine package %q", f.path, p))
+			}
+		}
+	}
+	return violations
 }
 
 // INV-1: core must not import a named Harness/model, an adapter, quota,
@@ -106,41 +725,89 @@ func TestCoreHasNoHarnessModelCoupling(t *testing.T) {
 	if len(core) < 10 {
 		t.Fatalf("expected core source + tests, found only %d Go files", len(core))
 	}
-	forbiddenNames := regexp.MustCompile(`(?i)(^|[^a-z0-9])(neon|astra|m4|dsf|codex|agy|minimax|magpie)([^a-z0-9]|$)`)
-	allowedInternal := map[string]bool{
-		"pigeon/internal/protocol": true,
-		"pigeon/internal/store":    true,
+	for _, v := range checkCoreIsolation(core) {
+		t.Error(v)
 	}
-	allowedExternal := map[string]bool{"golang.org/x/sys/unix": true}
-	for _, f := range core {
-		if m := forbiddenNames.Find(f.src); m != nil {
-			t.Errorf("%s contains a forbidden model/Harness coupling token %q", f.path, m)
+}
+
+// The shared protocol package is pure data/parsing: after the Wave 7b quota
+// HTTP move it must have zero transport/storage primitives and zero engine
+// coupling, in production and tests.
+func TestProtocolBoundaryIsPureAndEngineNeutral(t *testing.T) {
+	root := rootDir(t)
+	files := loadGoFiles(t, root, "internal/protocol", false, true)
+	if len(files) < 2 {
+		t.Fatalf("expected protocol source + tests, found only %d Go files", len(files))
+	}
+	for _, v := range checkProtocolIsolation(files) {
+		t.Error(v)
+	}
+	syncSeen := false
+	for _, f := range files {
+		if filepath.ToSlash(f.path) != "internal/protocol/sync.go" {
+			continue
 		}
+		syncSeen = true
+		imports := 0
 		for _, imp := range f.f.Imports {
-			p := importPath(imp)
-			lower := strings.ToLower(p)
-			if strings.Contains(lower, "mcp") || strings.Contains(lower, "adapter") ||
-				strings.Contains(lower, "quota") || strings.Contains(lower, "telemetry") ||
-				strings.Contains(lower, "harness") {
-				t.Errorf("%s imports coupling package %q", f.path, p)
-				continue
+			imports++
+			if p := importPath(imp); p != "encoding/json" {
+				t.Errorf("internal/protocol/sync.go imports %q; after the quota HTTP move it may only import encoding/json", p)
 			}
-			if strings.HasPrefix(p, "pigeon/") {
-				if !allowedInternal[p] {
-					t.Errorf("%s imports forbidden internal package %q", f.path, p)
-				}
-				continue
-			}
-			if isStdlib(p) {
-				switch p {
-				case "database/sql", "net", "net/http", "os/exec":
-					t.Errorf("%s imports transport/storage primitive %q instead of its domain boundary", f.path, p)
-				}
-				continue
-			}
-			if !allowedExternal[p] {
-				t.Errorf("%s imports unapproved external package %q", f.path, p)
-			}
+		}
+		if imports == 0 {
+			t.Error("internal/protocol/sync.go has no imports; expected encoding/json")
+		}
+	}
+	if !syncSeen {
+		t.Fatal("internal/protocol/sync.go is missing")
+	}
+	protocolSrc := sourceOf(t, root, "internal/protocol")
+	for _, symbol := range []string{
+		"FetchQuotaJSON", "QuotaHTTPClient", "QuotaRoundTripper", "QuotaHTTPRequest",
+		"QuotaHTTPResponse", "QuotaResponseWriter", "NewQuotaHTTPClient",
+		"QuotaDefaultTransport", "ErrQuotaInvalidJSON", "quotaHTTPMaxBody",
+	} {
+		if strings.Contains(protocolSrc, symbol) {
+			t.Errorf("internal/protocol still declares or references moved quota HTTP symbol %q", symbol)
+		}
+	}
+}
+
+// TestObserverBoundaryIsReadOnlyAndIsolated guards the external-session
+// observer package as a whole rather than a fixed file path. All observer
+// files must stay clear of executor/quota/telemetry/MCP/HTTP/APNs coupling,
+// and every production SQLite open path must use the read-only immutable DSN.
+// Moving openObservedSQLite to another observer file must not weaken or break
+// this guard.
+func TestObserverBoundaryIsReadOnlyAndIsolated(t *testing.T) {
+	root := rootDir(t)
+	files := loadGoFiles(t, root, "internal/observer", false, true)
+	if len(files) < 3 {
+		t.Fatalf("expected observer production + test files, found %d", len(files))
+	}
+	for _, v := range checkObserverIsolation(files) {
+		t.Error(v)
+	}
+	for _, v := range checkObserverImmutableSQLite(files) {
+		t.Error(v)
+	}
+}
+
+// INV-1: the engine-neutral packages never import the engine registry, in
+// production or tests. This is checked directly here in addition to the
+// package-specific allowlists above.
+func TestINV1EngineNeutralPackagesNeverImportEngine(t *testing.T) {
+	root := rootDir(t)
+	for _, relDir := range []string{
+		"internal/core", "internal/store", "internal/protocol", "internal/mcp", "internal/apns",
+	} {
+		files := loadGoFiles(t, root, relDir, false, true)
+		if len(files) == 0 {
+			t.Fatalf("no Go files found under %s", relDir)
+		}
+		for _, v := range checkEngineImportIsolation(files) {
+			t.Error(v)
 		}
 	}
 }
@@ -394,10 +1061,10 @@ func TestWave2NetworkBoundaryIsConfinedToAPI(t *testing.T) {
 			t.Errorf("internal/api is missing expected Wave 2 guard/selector %q", needle)
 		}
 	}
-	mainSrc := mustReadFile(t, root, "cmd/pigeond/main.go")
+	mainSrc := sourceOf(t, root, "cmd/pigeond")
 	for _, needle := range []string{`"http-addr"`, `"agy-proxy"`, `"codex-sessions-dir"`, "api.ValidateBindAddr", "quota.EmptyProvider"} {
 		if !strings.Contains(mainSrc, needle) {
-			t.Errorf("cmd/pigeond/main.go is missing Wave 2 flag/wiring %q", needle)
+			t.Errorf("cmd/pigeond package is missing Wave 2 flag/wiring %q", needle)
 		}
 	}
 	if !strings.Contains(mainSrc, `fs.String("http-addr", "",`) {
@@ -406,7 +1073,7 @@ func TestWave2NetworkBoundaryIsConfinedToAPI(t *testing.T) {
 	// Every /v0/* route except the one-time pair completion must be wrapped by
 	// the device auth middleware.
 	routeRE := regexp.MustCompile(`mux\.HandleFunc\("([^"]+)",\s*([^\n]+)\)`)
-	apiServerSrc := mustReadFile(t, root, "internal/api/server.go")
+	apiServerSrc := sourceOf(t, root, "internal/api")
 	routes := routeRE.FindAllStringSubmatch(apiServerSrc, -1)
 	if len(routes) < 9 {
 		t.Errorf("found %d API routes, want the full Wave 2 surface", len(routes))
@@ -435,6 +1102,9 @@ func TestWave2NetworkBoundaryIsConfinedToAPI(t *testing.T) {
 func sourceOf(t *testing.T, root, relDir string) string {
 	t.Helper()
 	files := loadGoFiles(t, root, relDir, false, false)
+	if len(files) == 0 {
+		t.Fatalf("no production Go files found under %s", relDir)
+	}
 	var b strings.Builder
 	for _, f := range files {
 		b.Write(f.src)
@@ -452,6 +1122,112 @@ func mustReadFile(t *testing.T, root, rel string) string {
 	return string(b)
 }
 
+// swiftDirSource recursively aggregates every .swift file under relDir, so
+// Swift invariants survive files being split or moved inside the directory.
+func swiftDirSource(t *testing.T, root, relDir string) string {
+	t.Helper()
+	base := filepath.Join(root, filepath.FromSlash(relDir))
+	var paths []string
+	err := filepath.WalkDir(base, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if path != base && (d.Name() == ".build" || d.Name() == ".git" || d.Name() == "DerivedData") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.EqualFold(filepath.Ext(path), ".swift") {
+			paths = append(paths, path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk %s: %v", base, err)
+	}
+	if len(paths) == 0 {
+		t.Fatalf("no .swift files found under %s", relDir)
+	}
+	sort.Strings(paths)
+	var b strings.Builder
+	for _, path := range paths {
+		src, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		b.Write(src)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+// swiftViewSurfaceSource aggregates the UI files that declare/extend one of
+// viewNames or whose file name contains one of fileNameTokens. It is used for
+// per-view forbidden-string checks where a whole-directory aggregate would
+// collide with another view's required surface (for example MissionChatView
+// legitimately uses contextHealthLabel, which QuotaView must never use).
+func swiftViewSurfaceSource(t *testing.T, root, relDir string, viewNames, fileNameTokens []string) string {
+	t.Helper()
+	base := filepath.Join(root, filepath.FromSlash(relDir))
+	quoted := make([]string, 0, len(viewNames))
+	for _, name := range viewNames {
+		quoted = append(quoted, regexp.QuoteMeta(name))
+	}
+	declRE := regexp.MustCompile(`\b(?:struct|class|enum|extension)\s+(?:` + strings.Join(quoted, "|") + `)\b`)
+	var paths []string
+	err := filepath.WalkDir(base, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if path != base && (d.Name() == ".build" || d.Name() == ".git" || d.Name() == "DerivedData") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.EqualFold(filepath.Ext(path), ".swift") {
+			return nil
+		}
+		src, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		matched := false
+		baseName := filepath.Base(path)
+		for _, token := range fileNameTokens {
+			if strings.Contains(baseName, token) {
+				matched = true
+				break
+			}
+		}
+		if !matched && declRE.Match(src) {
+			matched = true
+		}
+		if matched {
+			paths = append(paths, path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk %s: %v", base, err)
+	}
+	if len(paths) == 0 {
+		t.Fatalf("no .swift files matched the %v view surface under %s", viewNames, relDir)
+	}
+	sort.Strings(paths)
+	var b strings.Builder
+	for _, path := range paths {
+		src, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		b.Write(src)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
 // The quota package is a read-only leaf: stdlib plus protocol only. It can
 // never read the group chat, ledger, workspace or capability-token state,
 // and its Provider interface stays a single Snapshot method.
@@ -461,46 +1237,16 @@ func TestQuotaBoundaryIsReadOnlyAndIsolated(t *testing.T) {
 	if len(files) == 0 {
 		t.Fatal("no internal/quota files found")
 	}
+	for _, v := range checkQuotaBoundary(files) {
+		t.Error(v)
+	}
 	providerMethods := -1
 	for _, f := range files {
-		for _, imp := range f.f.Imports {
-			p := importPath(imp)
-			if strings.HasPrefix(p, "pigeon/") {
-				if p != "pigeon/internal/protocol" {
-					t.Errorf("%s imports forbidden quota dependency %q", f.path, p)
-				}
-				continue
-			}
-			if !isStdlib(p) {
-				t.Errorf("%s imports external package %q; quota is zero-dependency", f.path, p)
-			}
-			if p == "net/http" || p == "database/sql" {
-				t.Errorf("%s imports network/database package %q", f.path, p)
-			}
-		}
 		if strings.HasSuffix(f.path, "_test.go") {
 			continue
 		}
 		ast.Inspect(f.f, func(n ast.Node) bool {
 			switch x := n.(type) {
-			case *ast.BasicLit:
-				if x.Kind != token.STRING {
-					return true
-				}
-				s, _ := strconv.Unquote(x.Value)
-				low := strings.ToLower(s)
-				for _, bad := range []string{"ledger", "messages", "workspace", "pigeon_token", "authorization", "capability"} {
-					if strings.Contains(low, bad) {
-						t.Errorf("%s has forbidden quota-side domain literal %q", f.path, s)
-					}
-				}
-			case *ast.CallExpr:
-				if sel, ok := x.Fun.(*ast.SelectorExpr); ok {
-					if id, ok := sel.X.(*ast.Ident); ok && id.Name == "os" &&
-						(sel.Sel.Name == "Setenv" || sel.Sel.Name == "Unsetenv") {
-						t.Errorf("%s mutates the process environment (%s); proxy env must be child-scoped", f.path, sel.Sel.Name)
-					}
-				}
 			case *ast.TypeSpec:
 				if x.Name.Name != "Provider" {
 					return true
@@ -527,6 +1273,19 @@ func TestQuotaBoundaryIsReadOnlyAndIsolated(t *testing.T) {
 			t.Errorf("internal/quota source missing %q", needle)
 		}
 	}
+	// The exact Wave 7b quota HTTP helper surface must live in
+	// internal/quota/http_client.go and the client must remain a bounded GET.
+	httpClientSrc := mustReadFile(t, root, quotaHTTPClientFile)
+	for _, needle := range []string{
+		"QuotaHTTPClient", "QuotaRoundTripper", "QuotaHTTPRequest", "QuotaHTTPResponse",
+		"QuotaResponseWriter", "NewQuotaHTTPClient", "QuotaDefaultTransport",
+		"ErrQuotaInvalidJSON", "FetchQuotaJSON", "quotaHTTPMaxBody",
+		"http.MethodGet", "io.LimitReader",
+	} {
+		if !strings.Contains(httpClientSrc, needle) {
+			t.Errorf("%s is missing the bounded quota HTTP client surface %q", quotaHTTPClientFile, needle)
+		}
+	}
 }
 
 // The telemetry package is a read-only leaf: stdlib plus protocol only. It
@@ -544,7 +1303,9 @@ func TestTelemetryBoundaryIsReadOnlyAndIsolated(t *testing.T) {
 		for _, imp := range f.f.Imports {
 			p := importPath(imp)
 			if strings.HasPrefix(p, "pigeon/") {
-				if p != "pigeon/internal/protocol" {
+				switch p {
+				case "pigeon/internal/protocol", "pigeon/internal/engine":
+				default:
 					t.Errorf("%s imports forbidden telemetry dependency %q", f.path, p)
 				}
 				continue
@@ -606,17 +1367,17 @@ func TestTelemetryBoundaryIsReadOnlyAndIsolated(t *testing.T) {
 			t.Errorf("internal/telemetry source missing %q", needle)
 		}
 	}
-	mainSrc := mustReadFile(t, root, "cmd/pigeond/main.go")
+	mainSrc := sourceOf(t, root, "cmd/pigeond")
 	for _, needle := range []string{
 		`"agy-brain-dir"`, `"dsh-sessions-dir"`, `"mcode-sessions-dir"`,
 		`"mcode-config-file"`, "buildTelemetryEntriesFromRoles",
 		"Telemetry: telAgg", "telAgg.Reconfigure",
 	} {
 		if !strings.Contains(mainSrc, needle) {
-			t.Errorf("cmd/pigeond/main.go is missing telemetry wiring %q", needle)
+			t.Errorf("cmd/pigeond package is missing telemetry wiring %q", needle)
 		}
 	}
-	apiSrc := mustReadFile(t, root, "internal/api/server.go")
+	apiSrc := sourceOf(t, root, "internal/api")
 	if !strings.Contains(apiSrc, `mux.HandleFunc("GET /v0/telemetry", s.authed(s.handleTelemetry))`) {
 		t.Error("GET /v0/telemetry must be registered inside s.authed(...)")
 	}
@@ -628,7 +1389,7 @@ func TestTelemetryBoundaryIsReadOnlyAndIsolated(t *testing.T) {
 	}
 	handlerStart := strings.Index(apiSrc, "func (s *Server) handleMissionTelemetry")
 	if handlerStart < 0 {
-		t.Fatal("internal/api/server.go is missing handleMissionTelemetry")
+		t.Fatal("internal/api package is missing handleMissionTelemetry")
 	}
 	handlerSrc := apiSrc[handlerStart:]
 	if next := strings.Index(handlerSrc[len("func (s *Server) handleMissionTelemetry"):], "\nfunc "); next >= 0 {
@@ -825,29 +1586,22 @@ func TestWave3aAppleBoundaries(t *testing.T) {
 // in UDS client, O_NOFOLLOW single-handle copy, and read-only object mode.
 func TestSecurityMechanismsArePresent(t *testing.T) {
 	root := rootDir(t)
-	read := func(rel string) string {
-		b, err := os.ReadFile(filepath.Join(root, rel))
-		if err != nil {
-			t.Fatal(err)
-		}
-		return string(b)
-	}
-	mainSrc := read("cmd/pigeond/main.go")
+	mainSrc := sourceOf(t, root, "cmd/pigeond")
 	if !strings.Contains(mainSrc, `noProxyValue = "localhost,127.0.0.1,::1,*.local"`) {
 		t.Error("pigeond must pin the explicit NO_PROXY loopback value")
 	}
-	clientSrc := read("internal/uds/client/client.go")
+	clientSrc := sourceOf(t, root, "internal/uds/client")
 	if !strings.Contains(clientSrc, "Proxy: nil") || strings.Contains(clientSrc, "ProxyFromEnvironment") {
 		t.Error("UDS client must explicitly disable HTTP proxy lookup")
 	}
-	artifactSrc := read("internal/core/artifact.go")
+	artifactSrc := sourceOf(t, root, "internal/core")
 	for _, needle := range []string{"unix.O_NOFOLLOW", "unix.Openat", "sha256.New", "io.LimitReader", "os.Rename", "tmp.Chmod(0o400)"} {
 		if !strings.Contains(artifactSrc, needle) {
 			t.Errorf("artifact safe-copy mechanism missing: %s", needle)
 		}
 	}
 	// Capability tokens must not be persisted into the schema.
-	schemaSrc := read("internal/store/schema.go")
+	schemaSrc := sourceOf(t, root, "internal/store")
 	if strings.Contains(strings.ToLower(schemaSrc), "capability_token") || strings.Contains(strings.ToLower(schemaSrc), "plaintext_token") {
 		t.Error("schema appears to persist plaintext capability tokens; only in-memory hashes are allowed")
 	}
@@ -998,17 +1752,17 @@ func TestWave3bApplePushEntitlementsAndDependencyBoundaries(t *testing.T) {
 		t.Error("pbxproj must not hard-code a bundle id; it stays in the neutral xcconfig")
 	}
 
-	mainSrc := mustReadFile(t, root, "cmd/pigeond/main.go")
+	mainSrc := sourceOf(t, root, "cmd/pigeond")
 	for _, needle := range []string{
 		`"apns-key-file"`, `"apns-key-id"`, `"apns-team-id"`, `"apns-topic"`,
 		`"apns-env"`, `"apns-proxy"`, "SetPushEventHook", "api.sandbox.push.apple.com",
 	} {
 		if !strings.Contains(mainSrc, needle) && needle != "api.sandbox.push.apple.com" {
-			t.Errorf("cmd/pigeond/main.go is missing Wave 3b APNs wiring %q", needle)
+			t.Errorf("cmd/pigeond package is missing Wave 3b APNs wiring %q", needle)
 		}
 	}
-	if !strings.Contains(mustReadFile(t, root, "internal/apns/client.go"), "api.sandbox.push.apple.com") {
-		t.Error("internal/apns/client.go is missing the APNs sandbox endpoint")
+	if !strings.Contains(sourceOf(t, root, "internal/apns"), "api.sandbox.push.apple.com") {
+		t.Error("internal/apns package is missing the APNs sandbox endpoint")
 	}
 }
 
@@ -1021,11 +1775,8 @@ func TestStoreHasNoHarnessModelCoupling(t *testing.T) {
 	if len(files) < 4 {
 		t.Fatalf("expected store source + tests, found only %d Go files", len(files))
 	}
-	forbidden := regexp.MustCompile(`(?i)(^|[^a-z0-9])(neon|astra|m4|dsf|codex|agy|minimax|magpie)([^a-z0-9]|$)`)
-	for _, f := range files {
-		if m := forbidden.Find(f.src); m != nil {
-			t.Errorf("%s contains a forbidden model/Harness coupling token %q", f.path, m)
-		}
+	for _, v := range checkHarnessModelTokens(files) {
+		t.Error(v)
 	}
 }
 
@@ -1053,7 +1804,7 @@ func TestWave4b1DiscoveryAndAdapterBoundaries(t *testing.T) {
 		for _, imp := range f.f.Imports {
 			p := importPath(imp)
 			switch {
-			case p == "pigeon/internal/protocol":
+			case p == "pigeon/internal/protocol", p == "pigeon/internal/engine":
 			case p == "modernc.org/sqlite":
 			case isStdlib(p) && p != "net/http" && p != "os/exec":
 			default:
@@ -1084,7 +1835,7 @@ func TestWave4b1DiscoveryAndAdapterBoundaries(t *testing.T) {
 	for _, f := range adapterFiles {
 		for _, imp := range f.f.Imports {
 			p := importPath(imp)
-			if p == "pigeon/internal/protocol" || isStdlib(p) {
+			if p == "pigeon/internal/protocol" || p == "pigeon/internal/engine" || isStdlib(p) {
 				continue
 			}
 			t.Errorf("%s imports forbidden adapter dependency %q", f.path, p)
@@ -1113,14 +1864,14 @@ func TestWave4b1DiscoveryAndAdapterBoundaries(t *testing.T) {
 		t.Error("internal/adapter must reach the Hub only through its structural interface")
 	}
 
-	mainSrc := mustReadFile(t, root, "cmd/pigeond/main.go")
+	mainSrc := sourceOf(t, root, "cmd/pigeond")
 	for _, needle := range []string{
 		`"codex-bin"`, `"agy-bin"`, `"dsh-bin"`, `"mcode-bin"`, "adapter.NewManager",
 		"adapter.NewCodexRunner", "adapter.NewAgyRunner", "adapter.NewDSHRunner",
 		"adapter.NewMCodeRunner", "discovery.NewScanner", "runnerManager.Attach()", "Discovery: scanner",
 	} {
 		if !strings.Contains(mainSrc, needle) {
-			t.Errorf("cmd/pigeond/main.go is missing Wave 4b-1 wiring %q", needle)
+			t.Errorf("cmd/pigeond package is missing Wave 4b-1 wiring %q", needle)
 		}
 	}
 	// Wave 4b-1.5 restores one narrow process-level loopback fallback in
@@ -1138,17 +1889,17 @@ func TestWave4b1DiscoveryAndAdapterBoundaries(t *testing.T) {
 		`_ = os.Setenv("no_proxy", noProxyValue)`,
 	} {
 		if strings.Count(mainSrc, needle) != 1 {
-			t.Errorf("cmd/pigeond/main.go must contain exactly one %q", needle)
+			t.Errorf("cmd/pigeond package must contain exactly one %q", needle)
 		}
 		at := strings.Index(mainSrc, needle)
 		if mainStart < 0 || at < mainStart || at > mainEnd {
-			t.Errorf("cmd/pigeond/main.go NO_PROXY pin %q must live inside main()", needle)
+			t.Errorf("cmd/pigeond package NO_PROXY pin %q must live inside main()", needle)
 		}
 	}
 	if strings.Count(mainSrc, "os.Setenv(") != 2 || strings.Contains(mainSrc, "os.Unsetenv") {
-		t.Error("cmd/pigeond/main.go may only restore the two process-level NO_PROXY pins")
+		t.Error("cmd/pigeond package may only restore the two process-level NO_PROXY pins")
 	}
-	apiSrc := mustReadFile(t, root, "internal/api/server.go")
+	apiSrc := sourceOf(t, root, "internal/api")
 	if !strings.Contains(apiSrc, `mux.HandleFunc("GET /v0/workspaces/{key}/sessions", s.authed(s.handleWorkspaceSessions))`) {
 		t.Error("workspace sessions route is not inside s.authed")
 	}
@@ -1162,29 +1913,38 @@ func TestWave4b1DiscoveryAndAdapterBoundaries(t *testing.T) {
 // seat capsule to that mission's exact active-session telemetry.
 func TestWave4b15MissionTelemetryDimensions(t *testing.T) {
 	root := rootDir(t)
-	quotaSrc := mustReadFile(t, root, "apple/Packages/PigeonKit/Sources/PigeonKit/UI/QuotaView.swift")
+	const uiDir = "apple/Packages/PigeonKit/Sources/PigeonKit/UI"
+	// Per-view checks are scoped to each view surface (declaration/extension or
+	// view-family file name) rather than the whole UI directory, so another UI
+	// file cannot mask a lost positive needle or hide a forbidden string. The
+	// surfaces still aggregate multiple files, so Wave 7d splits keep working.
+	quotaSurfaceSrc := swiftViewSurfaceSource(t, root, uiDir, []string{"QuotaView", "QuotaSlotCard"}, []string{"Quota"})
+	rootSurfaceSrc := swiftViewSurfaceSource(t, root, uiDir, []string{"PigeonRootView"}, []string{"PigeonRoot"})
+	chatSurfaceSrc := swiftViewSurfaceSource(
+		t, root, uiDir,
+		[]string{"MissionChatView", "MessageRow", "MissionSessionContextPopover"},
+		[]string{"MissionChat", "MessageRow"},
+	)
 	for _, needle := range []string{
 		`.navigationTitle("全局额度")`,
 		`Text("云端订阅额度暂未开放")`,
 		"store.quotas",
 	} {
-		if !strings.Contains(quotaSrc, needle) {
+		if !strings.Contains(quotaSurfaceSrc, needle) {
 			t.Errorf("QuotaView is missing the pure global quota surface %q", needle)
 		}
 	}
 	for _, forbidden := range []string{
 		"本地上下文与用量", "refreshTelemetry", "store.telemetry", "contextHealthLabel", "compactionSummary",
 	} {
-		if strings.Contains(quotaSrc, forbidden) {
+		if strings.Contains(quotaSurfaceSrc, forbidden) {
 			t.Errorf("QuotaView still mixes local session telemetry %q into the global page", forbidden)
 		}
 	}
-	rootSrc := mustReadFile(t, root, "apple/Packages/PigeonKit/Sources/PigeonKit/UI/PigeonRootView.swift")
-	if !strings.Contains(rootSrc, `Label("全局额度", systemImage: "gauge.with.needle")`) {
+	if !strings.Contains(rootSurfaceSrc, `Label("全局额度", systemImage: "gauge.with.needle")`) {
 		t.Error("macOS sidebar must restore the 全局额度 entry")
 	}
 
-	chatSrc := mustReadFile(t, root, "apple/Packages/PigeonKit/Sources/PigeonKit/UI/MissionChatView.swift")
 	for _, needle := range []string{
 		"refreshMissionTelemetry(missionID:",
 		"missionTelemetry(missionID:",
@@ -1195,19 +1955,19 @@ func TestWave4b15MissionTelemetryDimensions(t *testing.T) {
 		"contextHealthLabel",
 		".popover(",
 	} {
-		if !strings.Contains(chatSrc, needle) {
+		if !strings.Contains(chatSurfaceSrc, needle) {
 			t.Errorf("MissionChatView is missing per-session telemetry UI %q", needle)
 		}
 	}
 	for _, forbidden := range []string{
 		"refreshWorkspaceTelemetry", "workspaceTelemetryByKey", "store.telemetry(for:",
 	} {
-		if strings.Contains(chatSrc, forbidden) {
+		if strings.Contains(chatSurfaceSrc, forbidden) {
 			t.Errorf("MissionChatView still reads global/workspace telemetry %q", forbidden)
 		}
 	}
 
-	transportSrc := mustReadFile(t, root, "apple/Packages/PigeonKit/Sources/PigeonKit/Transport/PigeonHTTPClient.swift")
+	transportSrc := swiftDirSource(t, root, "apple/Packages/PigeonKit/Sources/PigeonKit/Transport")
 	for _, needle := range []string{
 		"func missionTelemetry(missionID: String) async throws -> MissionTelemetryList",
 		`"/v0/missions/\(escape(missionID))/telemetry"`,
@@ -1216,7 +1976,7 @@ func TestWave4b15MissionTelemetryDimensions(t *testing.T) {
 			t.Errorf("PigeonHTTPTransport is missing the mission telemetry read %q", needle)
 		}
 	}
-	storeSrc := mustReadFile(t, root, "apple/Packages/PigeonKit/Sources/PigeonKit/State/PigeonStore.swift")
+	storeSrc := swiftDirSource(t, root, "apple/Packages/PigeonKit/Sources/PigeonKit/State")
 	for _, needle := range []string{
 		"@Published public private(set) var missionTelemetryByMission: [String: [SessionTelemetry]] = [:]",
 		"public func refreshMissionTelemetry(missionID: String) async",
@@ -1227,12 +1987,360 @@ func TestWave4b15MissionTelemetryDimensions(t *testing.T) {
 			t.Errorf("PigeonStore is missing the mission telemetry cache surface %q", needle)
 		}
 	}
-	modelsSrc := mustReadFile(t, root, "apple/Packages/PigeonKit/Sources/PigeonKit/Models/PigeonModels.swift")
+	modelsSrc := swiftDirSource(t, root, "apple/Packages/PigeonKit/Sources/PigeonKit/Models")
 	for _, needle := range []string{
 		"public struct MissionTelemetryList", `case sessionID = "session_id"`,
 	} {
 		if !strings.Contains(modelsSrc, needle) {
 			t.Errorf("PigeonModels is missing the mission telemetry model %q", needle)
 		}
+	}
+}
+
+func importFixture(t *testing.T, relPath, pkg, importPath string) parsedFile {
+	t.Helper()
+	return syntheticGoFile(t, relPath, fmt.Sprintf("package %s\n\nimport _ %q\n", pkg, importPath))
+}
+
+// isStdlib must not treat the local module path as standard library: the old
+// dot heuristic silently allowed pigeon/... imports through leaf allowlists.
+func TestIsStdlibClassification(t *testing.T) {
+	cases := []struct {
+		path string
+		want bool
+	}{
+		{"fmt", true},
+		{"encoding/json", true},
+		{"net/http", true},
+		{"database/sql", true},
+		{"pigeon", false},
+		{"pigeon/internal/adapter", false},
+		{"pigeon/internal/engine", false},
+		{"golang.org/x/sys/unix", false},
+		{"github.com/coder/websocket", false},
+		{"modernc.org/sqlite", false},
+	}
+	for _, c := range cases {
+		if got := isStdlib(c.path); got != c.want {
+			t.Errorf("isStdlib(%q) = %v, want %v", c.path, got, c.want)
+		}
+	}
+}
+
+// Negative fixtures feed synthetic ASTs to the exact helpers used by the real
+// guards, proving each forbidden dependency is actually rejected.
+func TestCoreAndProtocolBoundaryCheckersRejectViolations(t *testing.T) {
+	for _, c := range []struct {
+		name       string
+		importPath string
+	}{
+		{"net/http", "net/http"},
+		{"adapter", "pigeon/internal/adapter"},
+		{"engine", "pigeon/internal/engine"},
+	} {
+		files := []parsedFile{importFixture(t, "internal/core/fixture.go", "core", c.importPath)}
+		requireViolation(t, "core imports "+c.name, checkCoreIsolation(files), c.importPath)
+	}
+	for _, p := range []string{"net/http", "net", "os/exec", "database/sql", "pigeon/internal/engine"} {
+		files := []parsedFile{importFixture(t, "internal/protocol/fixture.go", "protocol", p)}
+		requireViolation(t, "protocol imports "+p, checkProtocolIsolation(files), p)
+	}
+	// The extended named-engine token ban must catch canonical IDs and aliases.
+	for _, token := range []string{"deepseek", "dsh", "mcode", "antigravity"} {
+		fixture := syntheticGoFile(t, "internal/core/fixture.go", "package core\n\nvar engineName = \""+token+"\"\n")
+		requireViolation(t, "core token "+token, checkHarnessModelTokens([]parsedFile{fixture}), token)
+	}
+}
+
+func TestObserverBoundaryCheckersRejectViolations(t *testing.T) {
+	forced := []string{
+		"pigeon/internal/adapter", "pigeon/internal/quota", "pigeon/internal/telemetry",
+		"pigeon/internal/mcp", "pigeon/internal/api", "pigeon/internal/apns",
+		"net/http", "net",
+	}
+	for _, p := range forced {
+		files := []parsedFile{importFixture(t, "internal/observer/fixture.go", "observer", p)}
+		requireViolation(t, "observer imports "+p, checkObserverIsolation(files), p)
+	}
+	allowed := syntheticGoFile(t, "internal/observer/fixture.go", `package observer
+
+import (
+	_ "modernc.org/sqlite"
+	_ "net/url"
+	_ "os/exec"
+	_ "pigeon/internal/core"
+	_ "pigeon/internal/engine"
+	_ "pigeon/internal/protocol"
+	_ "pigeon/internal/store"
+)
+`)
+	requireNoViolations(t, "observer allowed imports", checkObserverIsolation([]parsedFile{allowed}))
+}
+
+func TestObserverImmutableSQLiteCheckerRejectsViolations(t *testing.T) {
+	// The immutable helper lives in one file and uses a package constant; moving
+	// it to another observer file must not break the aggregated check.
+	immutableConst := syntheticGoFile(t, "internal/observer/providers.go", `package observer
+
+const observedSQLiteSuffix = "mode=ro&immutable=1"
+`)
+	immutableOpen := syntheticGoFile(t, "internal/observer/sqlite_open.go", `package observer
+
+import (
+	"database/sql"
+	"net/url"
+	"path/filepath"
+
+	_ "modernc.org/sqlite"
+)
+
+func openObservedSQLite(path string) (*sql.DB, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	dsn := (&url.URL{
+		Scheme: "file", Path: filepath.ToSlash(abs), RawQuery: observedSQLiteSuffix,
+	}).String()
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	return db, nil
+}
+`)
+	requireNoViolations(t, "moved immutable open", checkObserverImmutableSQLite([]parsedFile{immutableConst, immutableOpen}))
+
+	// Writable opens in observer tests are fixture setup; only production is
+	// audited for immutable read-only DSNs.
+	writableTestOpen := syntheticGoFile(t, "internal/observer/observer_test.go", `package observer
+
+import "database/sql"
+
+func openTestDB(path string) (*sql.DB, error) { return sql.Open("sqlite", path) }
+`)
+	requireNoViolations(t, "observer test writable open", checkObserverImmutableSQLite([]parsedFile{immutableConst, immutableOpen, writableTestOpen}))
+
+	// Wave 7c may extract the DSN assembly into a same-package helper; that must
+	// still resolve to the immutable suffix.
+	helperProviders := syntheticGoFile(t, "internal/observer/providers.go", `package observer
+
+import (
+	"net/url"
+	"path/filepath"
+)
+
+const observedSQLiteSuffix = "mode=ro&immutable=1"
+
+func observedSQLiteDSN(abs string) string {
+	return (&url.URL{Scheme: "file", Path: filepath.ToSlash(abs), RawQuery: observedSQLiteSuffix}).String()
+}
+`)
+	helperOpen := syntheticGoFile(t, "internal/observer/sqlite_open.go", `package observer
+
+import "database/sql"
+
+func openObservedSQLite(path string) (*sql.DB, error) {
+	return sql.Open("sqlite", observedSQLiteDSN(path))
+}
+`)
+	requireNoViolations(t, "helper-built immutable DSN", checkObserverImmutableSQLite([]parsedFile{helperProviders, helperOpen}))
+
+	for _, c := range []struct {
+		name string
+		src  string
+	}{
+		{"plain path", `package observer
+
+import "database/sql"
+
+func openObservedSQLite(path string) (*sql.DB, error) { return sql.Open("sqlite", path) }
+`},
+		{"file uri without immutable", `package observer
+
+import "database/sql"
+
+func openObservedSQLite(path string) (*sql.DB, error) {
+	return sql.Open("sqlite", "file:"+path+"?mode=ro")
+}
+`},
+	} {
+		files := []parsedFile{syntheticGoFile(t, "internal/observer/providers.go", c.src)}
+		requireViolation(t, "non-immutable "+c.name, checkObserverImmutableSQLite(files), observerImmutableSQLiteDSN)
+	}
+
+	// A second, non-immutable sql.Open anywhere in the production package fails
+	// even while the original immutable helper remains present.
+	extraBadOpen := syntheticGoFile(t, "internal/observer/extra.go", `package observer
+
+import "database/sql"
+
+func openAnother(path string) (*sql.DB, error) { return sql.Open("sqlite", path) }
+`)
+	requireViolation(t, "second non-immutable open", checkObserverImmutableSQLite([]parsedFile{immutableConst, immutableOpen, extraBadOpen}), "extra.go")
+
+	mixedReturnHelper := syntheticGoFile(t, "internal/observer/providers.go", `package observer
+
+import (
+	"net/url"
+	"path/filepath"
+)
+
+const observedSQLiteSuffix = "mode=ro&immutable=1"
+
+func observedSQLiteDSN(abs string, safe bool) string {
+	if safe {
+		return (&url.URL{Scheme: "file", Path: filepath.ToSlash(abs), RawQuery: observedSQLiteSuffix}).String()
+	}
+	return "file:" + abs + "?mode=ro"
+}
+`)
+	mixedOpen := syntheticGoFile(t, "internal/observer/sqlite_open.go", `package observer
+
+import "database/sql"
+
+func openObservedSQLite(path string) (*sql.DB, error) {
+	return sql.Open("sqlite", observedSQLiteDSN(path, true))
+}
+`)
+	requireViolation(t, "mixed-return immutable helper", checkObserverImmutableSQLite([]parsedFile{mixedReturnHelper, mixedOpen}), "mode=ro&immutable=1")
+
+	openDB := syntheticGoFile(t, "internal/observer/sqlite_open.go", `package observer
+
+import (
+	"database/sql"
+	"database/sql/driver"
+)
+
+func openWithConnector(c driver.Connector) *sql.DB { return sql.OpenDB(c) }
+`)
+	requireViolation(t, "sql.OpenDB", checkObserverImmutableSQLite([]parsedFile{openDB}), "OpenDB")
+
+	dotImport := syntheticGoFile(t, "internal/observer/sqlite_open.go", `package observer
+
+import . "database/sql"
+
+func openObservedSQLite(path string) (*DB, error) { return Open("sqlite", path) }
+`)
+	requireViolation(t, "dot-imported database/sql", checkObserverImmutableSQLite([]parsedFile{dotImport}), "dot-imports database/sql")
+
+	// The guard must not pass vacuously if the production SQLite open disappears.
+	requireViolation(t, "no production sql.Open", checkObserverImmutableSQLite([]parsedFile{immutableConst}), "no sql.Open")
+}
+
+func TestQuotaBoundaryCheckerRejectsViolations(t *testing.T) {
+	allowedClient := syntheticGoFile(t, quotaHTTPClientFile, `package quota
+
+import (
+	"context"
+	"io"
+	"net/http"
+)
+
+func fetch(ctx context.Context, endpoint, bearer string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+bearer)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	_, _ = io.ReadAll(io.LimitReader(resp.Body, 16))
+	return nil
+}
+`)
+	requireNoViolations(t, "bounded quota HTTP client", checkQuotaBoundary([]parsedFile{allowedClient}))
+
+	for _, c := range []struct {
+		name   string
+		path   string
+		src    string
+		needle string
+	}{
+		{"authorization header outside client", "internal/quota/deepseek.go", `package quota
+
+const header = "Authorization"
+`, "Authorization"},
+		{"domain literal in client", quotaHTTPClientFile, `package quota
+
+const leak = "pigeon_token"
+`, "pigeon_token"},
+		{"engine dependency", "internal/quota/deepseek.go", `package quota
+
+import _ "pigeon/internal/engine"
+`, "pigeon/internal/engine"},
+		{"net/http outside client", "internal/quota/deepseek.go", `package quota
+
+import _ "net/http"
+`, "net/http"},
+		{"net/http subpackage in production", "internal/quota/deepseek.go", `package quota
+
+import _ "net/http/httptest"
+`, "net/http/httptest"},
+		{"net/http in tests", "internal/quota/quota_test.go", `package quota
+
+import _ "net/http"
+`, "net/http"},
+		{"raw net import", "internal/quota/agy.go", `package quota
+
+import _ "net"
+`, "net"},
+		{"http.Server", quotaHTTPClientFile, `package quota
+
+import "net/http"
+
+var _ = http.Server{}
+`, "http.Server"},
+		{"dot-imported net/http", quotaHTTPClientFile, `package quota
+
+import . "net/http"
+
+func client() *Client { return &Client{} }
+`, "dot-imports net/http"},
+		{"http.ListenAndServe", quotaHTTPClientFile, `package quota
+
+import "net/http"
+
+func serve() { _ = http.ListenAndServe(":0", nil) }
+`, "ListenAndServe"},
+		{"http.ListenAndServeTLS", quotaHTTPClientFile, `package quota
+
+import "net/http"
+
+func serveTLS() { http.ListenAndServeTLS(":0", "", "", nil) }
+`, "ListenAndServeTLS"},
+		{"server method ListenAndServe", quotaHTTPClientFile, `package quota
+
+import "net/http"
+
+func serveMethod(s *http.Server) error { return s.ListenAndServe() }
+`, "ListenAndServe"},
+		{"net.Listen", "internal/quota/agy.go", `package quota
+
+import "net"
+
+func listen() { _, _ = net.Listen("tcp", "127.0.0.1:0") }
+`, "net.Listen"},
+		{"net.ListenPacket", "internal/quota/agy.go", `package quota
+
+import "net"
+
+func listenPacket() { _, _ = net.ListenPacket("udp", "127.0.0.1:0") }
+`, "net.ListenPacket"},
+	} {
+		files := []parsedFile{syntheticGoFile(t, c.path, c.src)}
+		requireViolation(t, c.name, checkQuotaBoundary(files), c.needle)
+	}
+}
+
+func TestINV1EngineImportCheckerRejectsAllNeutralPackages(t *testing.T) {
+	for _, relDir := range []string{
+		"internal/core", "internal/store", "internal/protocol", "internal/mcp", "internal/apns",
+	} {
+		fixture := importFixture(t, relDir+"/fixture.go", "fixture", "pigeon/internal/engine")
+		requireViolation(t, relDir+" engine import", checkEngineImportIsolation([]parsedFile{fixture}), "pigeon/internal/engine")
 	}
 }
