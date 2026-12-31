@@ -61,7 +61,10 @@ struct MissionChatView: View {
         self.missionID = missionID
         self.isEmbeddedInSidebar = isEmbeddedInSidebar
         _submissionTracker = State(
-            initialValue: ComposerSubmissionTracker(currentMissionID: missionID)
+            initialValue: ComposerSubmissionTracker(
+                currentMissionID: missionID,
+                currentPairingEpoch: store.pairingEpoch
+            )
         )
     }
 
@@ -436,6 +439,9 @@ struct MissionChatView: View {
             submissionTracker.updateCurrentMission(newMissionID)
             synchronizeComposerContext(reset: true)
         }
+        .onChange(of: store.pairingEpoch) { _, _ in
+            synchronizePairingEpoch()
+        }
         .onChange(of: composerContextKey) { _, _ in
             synchronizeComposerContext()
         }
@@ -456,6 +462,7 @@ struct MissionChatView: View {
         }
         .onAppear {
             submissionTracker.updateCurrentMission(missionID)
+            synchronizePairingEpoch()
             if store.state.control != nil && !missionExists { dismissIfDeleted() }
             synchronizeComposerContext()
         }
@@ -627,7 +634,10 @@ struct MissionChatView: View {
         guard !trimmed.isEmpty,
               ComposerRouting.isExecutionEngineReady(role.providerKind) else { return }
         selectTarget(.role(slot: role.slot), role: role)
-        ComposerDraftMutation.setDraft(trimmed, draft: &draft, revisions: &revisions)
+        // Forwarding the same text into another seat is a new intent: always
+        // bump the draft revision so an older in-flight submission on the
+        // previous seat cannot clear what was just forwarded.
+        ComposerDraftMutation.replaceDraft(trimmed, draft: &draft, revisions: &revisions)
     }
 
     /// Called after the bind sheet successfully detaches a role. The composer
@@ -681,14 +691,35 @@ struct MissionChatView: View {
         Task { await store.refreshMissionTelemetry(missionID: missionID) }
     }
 
+    /// Keeps the tracker's pairing identity aligned with the store, called on
+    /// appear and from `.onChange(of: store.pairingEpoch)`. When the pairing
+    /// actually moves (unpair, revocation or re-pairing), any submission from
+    /// the old pairing is invalidated so its late completion can never settle,
+    /// report an upload error or clean up this composer, and `composerSubmitting`
+    /// is released so the new pairing is usable while the old task is still
+    /// suspended. Draft, images and target are kept so a re-pair that leaves
+    /// this page mounted does not discard user content; the target is
+    /// re-validated against the new pairing's roles below.
+    private func synchronizePairingEpoch() {
+        guard submissionTracker.currentPairingEpoch != store.pairingEpoch else { return }
+        submissionTracker.updateCurrentPairingEpoch(store.pairingEpoch)
+        composerSubmitting = false
+        composerError = nil
+        engineHint = nil
+        synchronizeComposerContext()
+    }
+
     private func synchronizeComposerContext(reset: Bool = false) {
         if reset {
-            ComposerDraftMutation.setDraft("", draft: &draft, revisions: &revisions)
-            ComposerDraftMutation.clearImages(&pendingImages, revisions: &revisions)
+            ComposerDraftMutation.resetContext(
+                draft: &draft,
+                pendingImages: &pendingImages,
+                revisions: &revisions,
+                tracker: submissionTracker
+            )
             composerError = nil
             engineHint = nil
             composerSubmitting = false
-            submissionTracker.reset()
             didChooseTarget = false
             sessionFeedback = nil
         }
