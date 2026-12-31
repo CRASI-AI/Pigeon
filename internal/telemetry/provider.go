@@ -218,16 +218,15 @@ func (a *Aggregator) SnapshotForSession(ctx context.Context, providerName, sessi
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	a.mu.RLock()
-	entries := append([]aggregatorEntry(nil), a.entries...)
-	timeout := a.timeout
-	now := a.now()
-	a.mu.RUnlock()
+	entries := a.engine.Entries()
+	config := a.engine.Config()
+	timeout := config.Timeout
+	now := config.Now()
 	for _, entry := range entries {
-		if canonicalTelemetryProvider(entry.providerName) != want {
+		if canonicalTelemetryProvider(entry.ProviderName) != want {
 			continue
 		}
-		source, ok := entry.provider.(sessionSnapshotter)
+		source, ok := entry.Provider.(sessionSnapshotter)
 		if !ok {
 			continue
 		}
@@ -247,20 +246,20 @@ func (a *Aggregator) SnapshotForSession(ctx context.Context, providerName, sessi
 		case fresh = <-resultCh:
 		case <-cctx.Done():
 			fresh = protocol.SessionTelemetry{
-				Provider: entry.providerName, Status: protocol.TelemetryStatusUnavailable,
-				HealthTier: protocol.HealthTierUnknown, Source: entry.providerName,
+				Provider: entry.ProviderName, Status: protocol.TelemetryStatusUnavailable,
+				HealthTier: protocol.HealthTierUnknown, Source: entry.ProviderName,
 				Note: "session telemetry timed out",
 			}
 		}
 		cancel()
 		if fresh.Slot == "" {
-			fresh.Slot = entry.slot
+			fresh.Slot = entry.Slot
 		}
 		if fresh.Provider == "" {
-			fresh.Provider = entry.providerName
+			fresh.Provider = entry.ProviderName
 		}
 		if fresh.Source == "" {
-			fresh.Source = entry.providerName
+			fresh.Source = entry.ProviderName
 		}
 		if fresh.SampledAt == "" {
 			fresh.SampledAt = now.UTC().Format(time.RFC3339)

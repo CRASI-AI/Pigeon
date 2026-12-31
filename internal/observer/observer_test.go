@@ -13,6 +13,8 @@ import (
 	"pigeon/internal/core"
 	"pigeon/internal/protocol"
 	"pigeon/internal/store"
+
+	_ "modernc.org/sqlite"
 )
 
 const (
