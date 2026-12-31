@@ -252,6 +252,14 @@ type DispatchJob struct {
 	Model           string   `json:"model,omitempty"`
 	ReasoningEffort string   `json:"reasoning_effort,omitempty"`
 	AttachmentIDs   []string `json:"attachment_ids,omitempty"`
+	// Epoch is the control epoch under which the dispatch intent was
+	// authorized. It lets Stop notifications cancel only the generations the
+	// stop actually invalidated.
+	Epoch int64 `json:"epoch,omitempty"`
+	// WorkspaceScopeDigest pins the execution-relevant workspace binding
+	// scope (primary path, extra paths, provider hints) that approval and
+	// execution admission were authorized against. Empty for legacy jobs.
+	WorkspaceScopeDigest string `json:"workspace_scope_digest,omitempty"`
 }
 
 // ExecutionSession is the Hub-owned session generation prepared for one
@@ -262,12 +270,15 @@ type ExecutionSession struct {
 	Generation int64  `json:"generation"`
 	ActorID    string `json:"actor_id"`
 	RunID      string `json:"run_id"`
+	Epoch      int64  `json:"epoch,omitempty"`
 }
 
 // ExecutionFinish closes the active logical turn of an execution session.
 type ExecutionFinish struct {
-	SessionID string `json:"session_id"`
-	State     string `json:"state,omitempty"`
+	SessionID   string `json:"session_id"`
+	OperationID string `json:"operation_id,omitempty"`
+	TurnID      string `json:"turn_id,omitempty"`
+	State       string `json:"state,omitempty"`
 }
 
 // WorkspaceLease is the neutral lease receipt used by the execution manager.
@@ -321,6 +332,7 @@ type RunDoneReport struct {
 	RunID       string   `json:"run_id"`
 	OperationID string   `json:"operation_id,omitempty"`
 	SessionID   string   `json:"session_id,omitempty"`
+	TurnID      string   `json:"turn_id,omitempty"`
 	AuthorID    string   `json:"author_id"`
 	Summary     string   `json:"summary"`
 	ArtifactIDs []string `json:"artifact_ids,omitempty"`
@@ -333,6 +345,7 @@ type RunFailedReport struct {
 	RunID       string `json:"run_id"`
 	OperationID string `json:"operation_id,omitempty"`
 	SessionID   string `json:"session_id,omitempty"`
+	TurnID      string `json:"turn_id,omitempty"`
 	AuthorID    string `json:"author_id"`
 	Code        string `json:"code"`
 	Message     string `json:"message"`
