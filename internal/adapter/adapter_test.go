@@ -1916,7 +1916,11 @@ type fakeHub struct {
 	renewErr   error
 	renewFn    func(ctx context.Context, workspaceKey, sessionID, turnID string, expectedFence int64) (protocol.WorkspaceLease, error)
 	doneErr    error
+	failErr    error
 	proposeErr error
+
+	sessionEpoch    int64
+	sessionEpochSet bool
 
 	acquireCalls    int
 	renewCalls      int
@@ -1935,7 +1939,7 @@ type fakeHub struct {
 	attachmentCalls int
 
 	dispatchHook     func(protocol.DispatchJob)
-	stopHook         func()
+	stopHook         func(int64)
 	missionEndedHook func(string)
 }
 
@@ -1947,8 +1951,12 @@ func (h *fakeHub) GetWorkspaceBinding(context.Context, string) (protocol.Workspa
 	return h.binding, nil
 }
 func (h *fakeHub) BeginExecution(_ context.Context, job protocol.DispatchJob) (protocol.ExecutionSession, error) {
+	epoch := job.Epoch
+	if h.sessionEpochSet {
+		epoch = h.sessionEpoch
+	}
 	return protocol.ExecutionSession{
-		SessionID: "ses_fake", TurnID: "trn_fake", Generation: 1,
+		SessionID: "ses_fake", TurnID: "trn_fake", Generation: 1, Epoch: epoch,
 		ActorID: "runner:fake", RunID: job.RunID,
 	}, nil
 }
@@ -2023,8 +2031,9 @@ func (h *fakeHub) ReportExecutionDone(_ context.Context, report protocol.RunDone
 func (h *fakeHub) ReportExecutionFailed(_ context.Context, report protocol.RunFailedReport) error {
 	h.mu.Lock()
 	h.failed = append(h.failed, report)
+	err := h.failErr
 	h.mu.Unlock()
-	return nil
+	return err
 }
 func (h *fakeHub) StoreExecutionArtifact(_ context.Context, in protocol.RunArtifactInput) (string, error) {
 	h.mu.Lock()
@@ -2056,7 +2065,7 @@ func (h *fakeHub) ResolveAttachmentArtifacts(_ context.Context, missionID string
 	return append([]protocol.ImageAttachment(nil), h.attachments...), nil
 }
 func (h *fakeHub) SetDispatchHook(fn func(protocol.DispatchJob)) { h.dispatchHook = fn }
-func (h *fakeHub) SetStopHook(fn func())                         { h.stopHook = fn }
+func (h *fakeHub) SetStopHook(fn func(int64))                    { h.stopHook = fn }
 func (h *fakeHub) SetMissionEndedHook(fn func(string))           { h.missionEndedHook = fn }
 
 type leaseAwareHub struct {

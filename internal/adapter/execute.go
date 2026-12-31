@@ -95,10 +95,19 @@ func (m *Manager) execute(ctx context.Context, handle *runHandle, job protocol.D
 		m.reportFailure(job, "", code, detail)
 		return
 	}
+	// The durable execution session is authoritative for the control epoch
+	// once it exists; legacy Hubs that return zero keep the dispatch epoch.
+	if execSession.Epoch != 0 {
+		handle.setEpoch(execSession.Epoch)
+	}
 	defer func() {
 		finishCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = m.hub.FinishExecution(finishCtx, protocol.ExecutionFinish{SessionID: execSession.SessionID})
+		_ = m.hub.FinishExecution(finishCtx, protocol.ExecutionFinish{
+			SessionID:   execSession.SessionID,
+			OperationID: job.OperationID,
+			TurnID:      execSession.TurnID,
+		})
 	}()
 	handle.mu.Lock()
 	// The execution session is now durable; cancellation callbacks continue to

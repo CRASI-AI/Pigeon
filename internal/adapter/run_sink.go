@@ -12,6 +12,7 @@ package adapter
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +20,33 @@ import (
 
 	"pigeon/internal/protocol"
 )
+
+const (
+	finalReportFailureCode      = "FINAL_REPORT_FAILED"
+	maxReportFailureReasonRunes = 200
+)
+
+// reportFailureSecretPattern redacts the common credential shapes that an
+// underlying persistence error might echo back before the cause is surfaced in
+// a chat failure report.
+var reportFailureSecretPattern = regexp.MustCompile(
+	`(?i)\b(password|passwd|token|secret|api[_-]?key|authorization)\b\s*[:=]\s*(?:bearer\s+)?\S+`,
+)
+
+// sanitizedReportReason turns a lower-level persistence error into a short,
+// single-line, credential-redacted cause for a failed report message.
+func sanitizedReportReason(err error) string {
+	if err == nil {
+		return "未知原因"
+	}
+	value := strings.Join(strings.Fields(err.Error()), " ")
+	value = reportFailureSecretPattern.ReplaceAllString(value, "${1}=<已脱敏>")
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return "未知原因"
+	}
+	return truncateRunes(value, maxReportFailureReasonRunes)
+}
 
 // --- Per-run sink ----------------------------------------------------------
 
@@ -239,15 +267,22 @@ func (s *runSink) OnDone(summary string) {
 		summary = truncateUTF8Bytes(summary, keep) + note
 	}
 	s.setTerminalText(originalSummary)
-	ctx, cancel := context.WithTimeout(context.Background(), defaultReportTimeout)
-	defer cancel()
-	if err := s.hub.ReportExecutionDone(ctx, protocol.RunDoneReport{
+	doneCtx, doneCancel := context.WithTimeout(context.Background(), defaultReportTimeout)
+	err := s.hub.ReportExecutionDone(doneCtx, protocol.RunDoneReport{
 		MissionID: s.job.MissionID, RunID: s.job.RunID, OperationID: s.job.OperationID,
-		SessionID: s.session.SessionID, AuthorID: s.authorID(), Summary: summary,
+		SessionID: s.session.SessionID, TurnID: s.session.TurnID,
+		AuthorID: s.authorID(), Summary: summary,
 		ArtifactIDs: ids, Truncated: len([]byte(originalSummary)) > maxChatSummaryBytes,
-	}); err != nil {
+	})
+	doneCancel()
+	if err != nil {
 		// The final answer did not land. Never open proposal cards for an
-		// execution whose result the group never received.
+		// execution whose result the group never received, and never let the
+		// terminal state disappear silently: report the failure with the same
+		// operation/session/turn identity. If that report is rejected too
+		// (stale stop/rearm), no message is committed and the observer can
+		// still publish the native reply.
+		s.reportFinalFailure(err)
 		return
 	}
 	s.markTerminalCommitted()
@@ -265,6 +300,21 @@ func (s *runSink) OnDone(summary string) {
 		// reply that was already committed above.
 		_, _ = s.hub.ProposeHandoffDispatch(proposalCtx, proposal)
 		proposalCancel()
+	}
+}
+
+// reportFinalFailure persists a failed terminal report after ReportExecutionDone
+// itself failed. Only a stored failure report marks the sink terminal-reported.
+func (s *runSink) reportFinalFailure(cause error) {
+	detail := "最终答复写入失败：" + sanitizedReportReason(cause)
+	ctx, cancel := context.WithTimeout(context.Background(), defaultReportTimeout)
+	defer cancel()
+	if err := s.hub.ReportExecutionFailed(ctx, protocol.RunFailedReport{
+		MissionID: s.job.MissionID, RunID: s.job.RunID, OperationID: s.job.OperationID,
+		SessionID: s.session.SessionID, TurnID: s.session.TurnID, AuthorID: s.authorID(),
+		Code: finalReportFailureCode, Message: truncateRunes(detail, 600),
+	}); err == nil {
+		s.markTerminalCommitted()
 	}
 }
 
@@ -294,7 +344,7 @@ func (s *runSink) OnFailed(code, message string) {
 	defer cancel()
 	if err := s.hub.ReportExecutionFailed(ctx, protocol.RunFailedReport{
 		MissionID: s.job.MissionID, RunID: s.job.RunID, OperationID: s.job.OperationID,
-		SessionID: s.session.SessionID, AuthorID: s.authorID(),
+		SessionID: s.session.SessionID, TurnID: s.session.TurnID, AuthorID: s.authorID(),
 		Code: code, Message: truncateRunes(detail, 600),
 	}); err == nil {
 		s.markTerminalCommitted()
