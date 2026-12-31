@@ -191,6 +191,7 @@ func handoffPayloadFor(
 	role store.RoleProfile,
 	mission store.Mission,
 	gateID string,
+	scopeDigest string,
 	expiresAt int64,
 ) handoffDispatchPayload {
 	provider := strings.ToLower(strings.TrimSpace(role.ProviderKind))
@@ -200,6 +201,7 @@ func handoffPayloadFor(
 		WorkspaceKey: mission.WorkspaceKey, Permission: proposal.PermissionTier,
 		Prompt: proposal.Prompt, NativeSessionID: proposal.NativeSessionID,
 		GateID: gateID, ObjectiveRef: handoffDefaultObjective,
+		WorkspaceScopeDigest: scopeDigest,
 	}
 	return handoffDispatchPayload{
 		gatePayload: gatePayload{
@@ -221,7 +223,7 @@ func handoffPayloadFor(
 	}
 }
 
-func handoffSubject(proposal protocol.HandoffDispatchProposal, provider string, epoch, expiresAt int64) (string, *protocol.Error) {
+func handoffSubject(proposal protocol.HandoffDispatchProposal, provider string, scopeDigest string, epoch, expiresAt int64) (string, *protocol.Error) {
 	return canonicalSHA(map[string]any{
 		"mission_id": proposal.MissionID, "run_id": proposal.RunID,
 		"target_slot": proposal.TargetSlot, "target_provider": provider,
@@ -230,6 +232,7 @@ func handoffSubject(proposal protocol.HandoffDispatchProposal, provider string, 
 		"native_session_id": proposal.NativeSessionID,
 		"source_slot":       proposal.SourceSlot, "source_session_id": proposal.SourceSessionID,
 		"epoch": epoch, "expires_at": expiresAt,
+		"workspace_scope_digest": scopeDigest,
 	})
 }
 
@@ -248,11 +251,16 @@ func (h *Hub) insertHandoffGateTx(
 	}
 	expiresAt := now + h.opts.GateTTL.Milliseconds()
 	provider := strings.ToLower(strings.TrimSpace(role.ProviderKind))
-	subject, se := handoffSubject(proposal, provider, ctrl.Epoch, expiresAt)
+	scopeDigest, pe := h.currentWorkspaceScopeDigestTx(ctx, q, mission.WorkspaceKey)
+	if pe != nil {
+		return handoffGateResult{}, pe
+	}
+	subject, se := handoffSubject(proposal, provider, scopeDigest, ctrl.Epoch, expiresAt)
 	if se != nil {
 		return handoffGateResult{}, se
 	}
-	payload := handoffPayloadFor(proposal, role, mission, gateID, expiresAt)
+	payload := handoffPayloadFor(proposal, role, mission, gateID, scopeDigest, expiresAt)
+	payload.Job.Epoch = ctrl.Epoch
 	gate := store.Gate{
 		ID: gateID, MissionID: mission.ID, RunID: proposal.RunID,
 		OwnerSession: ownerSession, TurnID: ownerTurn,
@@ -371,6 +379,9 @@ func (h *Hub) ensureHandoffRunBudgetTx(
 // source run's handoff budget and persists a pending human approval gate. It
 // never creates a DispatchJob and never starts an executor.
 func (h *Hub) ProposeHandoffDispatch(ctx context.Context, proposal protocol.HandoffDispatchProposal) (string, error) {
+	if pe := h.failClosedStopped(); pe != nil {
+		return "", pe
+	}
 	normalized, pe := normalizeHandoffProposal(proposal)
 	if pe != nil {
 		return "", pe
@@ -383,6 +394,9 @@ func (h *Hub) ProposeHandoffDispatch(ctx context.Context, proposal protocol.Hand
 			return protocol.E(protocol.CodeUnavailable, "control state unavailable")
 		}
 		if ctrl.Stopped {
+			return protocol.E(protocol.CodeStopped, "hub is stopped")
+		}
+		if h.failClosed.Load() {
 			return protocol.E(protocol.CodeStopped, "hub is stopped")
 		}
 		mission, err := q.GetMission(ctx, normalized.MissionID)
@@ -476,6 +490,9 @@ func (h *Hub) consumeHandoffDispatch(ctx context.Context, approved store.Gate) (
 	var job protocol.DispatchJob
 	fired := false
 	err := h.st.Write(ctx, func(q *store.Queries) error {
+		if h.failClosed.Load() {
+			return protocol.E(protocol.CodeStopped, "hub is stopped")
+		}
 		gate, err := q.GetGate(ctx, approved.ID)
 		if errors.Is(err, store.ErrNotFound) {
 			return protocol.E(protocol.CodeNotFound, "gate not found")
@@ -516,6 +533,18 @@ func (h *Hub) consumeHandoffDispatch(ctx context.Context, approved store.Gate) (
 		}
 		if mission.State == "archived" {
 			return protocol.E(protocol.CodeDenied, "mission is archived")
+		}
+		// Recompute the current binding scope and compare it with the digest
+		// pinned in the approved proposal. A mismatch means the workspace was
+		// rebound after the human approved this exact scope: refuse to consume
+		// the gate or dispatch anything. Legacy proposals without a pinned
+		// digest stay admissible.
+		currentDigest, derr := h.currentWorkspaceScopeDigestTx(ctx, q, mission.WorkspaceKey)
+		if derr != nil {
+			return derr
+		}
+		if payload.Job.WorkspaceScopeDigest != "" && payload.Job.WorkspaceScopeDigest != currentDigest {
+			return protocol.E(protocol.CodeStaleGeneration, "workspace binding changed since the handoff was approved")
 		}
 		permission, pe := normalizeDispatchPermission(payload.PermissionTier)
 		if pe != nil {
@@ -565,6 +594,7 @@ func (h *Hub) consumeHandoffDispatch(ctx context.Context, approved store.Gate) (
 			Slot: payload.TargetSlot, ProviderKind: payload.TargetProvider,
 			WorkspaceKey: mission.WorkspaceKey, Permission: permission, Prompt: payload.Prompt,
 			NativeSessionID: nativeRef, GateID: gate.ID, ObjectiveRef: objective,
+			Epoch: ctrl.Epoch, WorkspaceScopeDigest: currentDigest,
 		}
 		state := "queued"
 		if h.hasDispatchHook() {
@@ -576,15 +606,21 @@ func (h *Hub) consumeHandoffDispatch(ctx context.Context, approved store.Gate) (
 			"provider_kind": payload.TargetProvider, "workspace_key": mission.WorkspaceKey,
 			"gate_id": gate.ID, "dispatch_kind": handoffDispatchKind,
 		}
+		// This dispatch operation is a fresh execution target, not the source
+		// MCP turn. Keep the source session/turn only on the gate and proposal
+		// records; the execution boundary is written by BeginExecution. Filling
+		// it here would let a pre-BeginExecution failure report finalize the
+		// still-active source turn or be rejected after that turn ended.
 		if err := q.InsertOperation(ctx, store.Operation{
 			ID: opID, PrincipalID: handoffProposalPrincipal, MsgID: "handoff-approved:" + gate.ID,
 			RequestHash: gate.SubjectHash, Kind: "dispatch", RunID: runID,
-			SessionID: gate.OwnerSession, TurnID: gate.TurnID, Epoch: ctrl.Epoch,
+			Epoch: ctrl.Epoch,
 			PayloadJSON: string(marshalRaw(map[string]any{
 				"slot": payload.TargetSlot, "objective_ref": objective,
 				"permission_tier": permission, "provider_kind": payload.TargetProvider,
 				"workspace_key": mission.WorkspaceKey, "native_ref": nativeRef,
 				"prompt": payload.Prompt, "gate_id": gate.ID,
+				"workspace_scope_digest": currentDigest,
 			})),
 			ResultJSON: string(marshalRaw(opResult)), State: "queued",
 			Rev: 1, CreatedAt: now, UpdatedAt: now,

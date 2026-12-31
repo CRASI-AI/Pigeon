@@ -42,6 +42,9 @@ func (h *Hub) leaseSession(ctx context.Context, q *store.Queries, sessionID, tur
 	var zeroSession store.Session
 	var zeroRun store.Run
 	var zeroControl store.ControlState
+	if h.failClosed.Load() {
+		return zeroSession, zeroRun, zeroControl, protocol.E(protocol.CodeStopped, "hub is stopped")
+	}
 	ctrl, err := q.GetControl(ctx)
 	if err != nil {
 		return zeroSession, zeroRun, zeroControl, protocol.E(protocol.CodeUnavailable, "control state unavailable")
@@ -74,6 +77,9 @@ func (h *Hub) leaseSession(ctx context.Context, q *store.Queries, sessionID, tur
 // Re-acquiring within the same live owner/turn is treated as a renewal at the
 // same fence rather than a new grant.
 func (h *Hub) AcquireLease(ctx context.Context, workspaceKey, sessionID, turnID string, ttl time.Duration) (LeaseView, error) {
+	if pe := h.failClosedStopped(); pe != nil {
+		return LeaseView{}, pe
+	}
 	if !protocol.IsSafeRef(workspaceKey, 256) || !protocol.IsSafeRef(sessionID, 128) || !protocol.IsSafeRef(turnID, 128) {
 		return LeaseView{}, protocol.E(protocol.CodeInvalidArgument, "workspace_key, session_id, and turn_id are required")
 	}
@@ -135,6 +141,9 @@ func (h *Hub) AcquireLease(ctx context.Context, workspaceKey, sessionID, turnID 
 // fence. A missing, expired, released, invalidated or mismatched lease is
 // rejected; only AcquireLease may grant a new fence.
 func (h *Hub) RenewLease(ctx context.Context, workspaceKey, sessionID, turnID string, expectedFence int64, ttl time.Duration) (LeaseView, error) {
+	if pe := h.failClosedStopped(); pe != nil {
+		return LeaseView{}, pe
+	}
 	if !protocol.IsSafeRef(workspaceKey, 256) || !protocol.IsSafeRef(sessionID, 128) || !protocol.IsSafeRef(turnID, 128) {
 		return LeaseView{}, protocol.E(protocol.CodeInvalidArgument, "workspace_key, session_id, and turn_id are required")
 	}
@@ -151,6 +160,9 @@ func (h *Hub) RenewLease(ctx context.Context, workspaceKey, sessionID, turnID st
 		if ctrl.Stopped {
 			return protocol.E(protocol.CodeStopped, "hub is stopped")
 		}
+		if h.failClosed.Load() {
+			return protocol.E(protocol.CodeStopped, "hub is stopped")
+		}
 		l, err := q.GetLease(ctx, workspaceKey)
 		if errors.Is(err, store.ErrNotFound) {
 			return protocol.E(protocol.CodeLeaseStale, "workspace has no lease")
@@ -165,6 +177,13 @@ func (h *Hub) RenewLease(ctx context.Context, workspaceKey, sessionID, turnID st
 		if l.State != "active" || l.OwnerSession != sessionID || l.TurnID != turnID ||
 			l.Fence != expectedFence || l.Epoch != ctrl.Epoch {
 			return protocol.E(protocol.CodeLeaseStale, "lease fence or owner is stale")
+		}
+		// P0-03: the lease row alone is not sufficient ownership proof. The
+		// session must still be active on this turn and its run must still be
+		// active, otherwise a rebound/unbound or finished execution could keep
+		// extending a writer lease it no longer owns.
+		if _, _, _, pe := h.leaseSession(ctx, q, sessionID, turnID); pe != nil {
+			return pe
 		}
 		l.ExpiresAt = now + ttl.Milliseconds()
 		l.Rev++
@@ -229,8 +248,15 @@ func (h *Hub) ReleaseLease(ctx context.Context, workspaceKey, sessionID, turnID 
 // CheckLease is the write-point fence check: owner, turn, fence, epoch, global
 // stop latch, and expiry must all match.
 func (h *Hub) CheckLease(ctx context.Context, workspaceKey, sessionID, turnID string, fence int64) error {
+	if pe := h.failClosedStopped(); pe != nil {
+		return pe
+	}
 	var result *protocol.Error
 	err := h.st.Read(ctx, func(q *store.Queries) error {
+		if h.failClosed.Load() {
+			result = protocol.E(protocol.CodeStopped, "hub is stopped")
+			return nil
+		}
 		ctrl, err := q.GetControl(ctx)
 		if err != nil {
 			result = protocol.E(protocol.CodeUnavailable, "control state unavailable")

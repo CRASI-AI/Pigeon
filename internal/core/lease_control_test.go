@@ -762,7 +762,7 @@ func TestStopHookFiresForEveryStopAndNotFromPushEvent(t *testing.T) {
 	t.Run("direct control.stopped push event never triggers stop hook", func(t *testing.T) {
 		env := newTestEnv(t, nil, nil)
 		var calls atomic.Int64
-		env.h.SetStopHook(func() { calls.Add(1) })
+		env.h.SetStopHook(func(int64) { calls.Add(1) })
 		env.h.firePushEvent(protocol.EventView{Kind: "control.stopped", EntityRef: "control:global"})
 		if got := calls.Load(); got != 0 {
 			t.Fatalf("firePushEvent(control.stopped) triggered StopHook: calls = %d, want 0", got)
@@ -772,7 +772,7 @@ func TestStopHookFiresForEveryStopAndNotFromPushEvent(t *testing.T) {
 	t.Run("first stop without push hook still notifies", func(t *testing.T) {
 		env := newTestEnv(t, nil, nil)
 		var calls atomic.Int64
-		env.h.SetStopHook(func() { calls.Add(1) })
+		env.h.SetStopHook(func(int64) { calls.Add(1) })
 
 		first, err := env.h.Stop(ctx, "first stop")
 		if err != nil {
@@ -789,7 +789,7 @@ func TestStopHookFiresForEveryStopAndNotFromPushEvent(t *testing.T) {
 	t.Run("repeated stop still notifies", func(t *testing.T) {
 		env := newTestEnv(t, nil, nil)
 		var calls atomic.Int64
-		env.h.SetStopHook(func() { calls.Add(1) })
+		env.h.SetStopHook(func(int64) { calls.Add(1) })
 
 		first, err := env.h.Stop(ctx, "first stop")
 		if err != nil {
@@ -815,7 +815,7 @@ func TestStopHookFiresForEveryStopAndNotFromPushEvent(t *testing.T) {
 		pushes := make(chan protocol.EventView, 2)
 		env.h.SetPushEventHook(func(ev protocol.EventView) { pushes <- ev })
 		var calls atomic.Int64
-		env.h.SetStopHook(func() { calls.Add(1) })
+		env.h.SetStopHook(func(int64) { calls.Add(1) })
 
 		if _, err := env.h.Stop(ctx, "stop with push"); err != nil {
 			t.Fatalf("Stop with push hook: %v", err)

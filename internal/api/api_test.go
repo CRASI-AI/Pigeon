@@ -597,6 +597,90 @@ func TestStopBroadcastAdvancesEpochAndIsIdempotent(t *testing.T) {
 	}
 }
 
+func TestStopMsgIDReplayAfterRearmDoesNotStopNewGeneration(t *testing.T) {
+	e := newAPIEnv(t)
+	before := e.snapshot(e.macToken)
+
+	status, body := e.do("POST", "/v0/stop", e.macToken, map[string]any{
+		"reason": "idempotent stop", "msg_id": "api_stop_idem_1",
+	})
+	if status != http.StatusOK {
+		t.Fatalf("first stop status=%d body=%s", status, body)
+	}
+	var first struct {
+		Epoch    int64 `json:"epoch"`
+		Stopped  bool  `json:"stopped"`
+		Rev      int64 `json:"rev"`
+		EventSeq int64 `json:"event_seq"`
+	}
+	if err := json.Unmarshal(body, &first); err != nil {
+		t.Fatalf("decode first stop: %v body=%s", err, body)
+	}
+	if !first.Stopped || first.Epoch != before.Control.Epoch+1 || first.Rev == 0 || first.EventSeq == 0 {
+		t.Fatalf("first stop = %+v before=%+v", first, before.Control)
+	}
+
+	status, body = e.do("POST", "/v0/commands", e.macToken, map[string]any{
+		"v": protocol.Version, "msg_id": "api_rearm_after_stop", "action": "rearm",
+		"expected_rev": first.Rev, "expected_epoch": first.Epoch,
+	})
+	if status != http.StatusOK {
+		t.Fatalf("rearm status=%d body=%s", status, body)
+	}
+	rearmed := e.snapshot(e.macToken)
+	if rearmed.Control.Stopped || rearmed.Control.Epoch != first.Epoch || rearmed.Control.Rev != first.Rev+1 {
+		t.Fatalf("control after rearm = %+v, want rearmed epoch=%d rev=%d", rearmed.Control, first.Epoch, first.Rev+1)
+	}
+
+	// The same device retries the original Stop (lost receipt) after Rearm.
+	// It must replay the original receipt and must not stop the new epoch.
+	status, body = e.do("POST", "/v0/stop", e.macToken, map[string]any{
+		"reason": "idempotent stop", "msg_id": "api_stop_idem_1",
+	})
+	if status != http.StatusOK {
+		t.Fatalf("replayed stop status=%d body=%s", status, body)
+	}
+	var replayed struct {
+		Epoch   int64 `json:"epoch"`
+		Stopped bool  `json:"stopped"`
+		Rev     int64 `json:"rev"`
+	}
+	if err := json.Unmarshal(body, &replayed); err != nil {
+		t.Fatalf("decode replayed stop: %v body=%s", err, body)
+	}
+	if replayed.Epoch != first.Epoch || replayed.Rev != first.Rev {
+		t.Fatalf("replayed stop receipt = %+v, want original epoch=%d rev=%d", replayed, first.Epoch, first.Rev)
+	}
+	afterReplay := e.snapshot(e.macToken)
+	if afterReplay.Control.Stopped || afterReplay.Control.Epoch != rearmed.Control.Epoch ||
+		afterReplay.Control.Rev != rearmed.Control.Rev {
+		t.Fatalf("replayed Stop changed control state: after=%+v rearmed=%+v", afterReplay.Control, rearmed.Control)
+	}
+
+	// A fresh Stop still works and advances the epoch exactly once.
+	status, body = e.do("POST", "/v0/stop", e.macToken, map[string]any{
+		"reason": "new stop", "msg_id": "api_stop_idem_2",
+	})
+	if status != http.StatusOK {
+		t.Fatalf("second real stop status=%d body=%s", status, body)
+	}
+	var second struct {
+		Epoch   int64 `json:"epoch"`
+		Stopped bool  `json:"stopped"`
+	}
+	if err := json.Unmarshal(body, &second); err != nil || !second.Stopped || second.Epoch != first.Epoch+1 {
+		t.Fatalf("second real stop = %s err=%v", body, err)
+	}
+
+	// Reusing the original msg_id with a different reason is a conflict.
+	status, body = e.do("POST", "/v0/stop", e.macToken, map[string]any{
+		"reason": "different reason", "msg_id": "api_stop_idem_1",
+	})
+	if status != http.StatusConflict {
+		t.Fatalf("conflicting stop msg_id status=%d body=%s, want 409", status, body)
+	}
+}
+
 type blockingQuotaProvider struct{}
 
 func (blockingQuotaProvider) Snapshot(ctx context.Context) protocol.QuotaSnapshot {

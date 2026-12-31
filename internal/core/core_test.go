@@ -1251,7 +1251,7 @@ func TestStopAndMissionArchiveNotifyNeutralHooks(t *testing.T) {
 	dev, _ := pairTestDevice(t, e, "mac", "macos")
 	stops := make(chan struct{}, 1)
 	ended := make(chan string, 1)
-	e.h.SetStopHook(func() { stops <- struct{}{} })
+	e.h.SetStopHook(func(int64) { stops <- struct{}{} })
 	e.h.SetMissionEndedHook(func(missionID string) { ended <- missionID })
 	ctrl, err := e.h.Stop(ctx, "hook test")
 	if err != nil {

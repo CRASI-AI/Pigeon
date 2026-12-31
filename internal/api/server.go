@@ -892,7 +892,7 @@ func (s *Server) handleMissionSyncExternal(w http.ResponseWriter, r *http.Reques
 	s.broadcast()
 }
 
-func (s *Server) handleStop(w http.ResponseWriter, r *http.Request, _ protocol.DeviceView) {
+func (s *Server) handleStop(w http.ResponseWriter, r *http.Request, device protocol.DeviceView) {
 	body, err := readLimitedBody(w, r, maxStopBody)
 	if err != nil {
 		writeProtocolError(w, protocol.E(protocol.CodeInvalidArgument, "request body is unreadable or too large"))
@@ -908,7 +908,9 @@ func (s *Server) handleStop(w http.ResponseWriter, r *http.Request, _ protocol.D
 			return
 		}
 	}
-	ctrl, err := s.hub.Stop(r.Context(), req.Reason)
+	// Stop is idempotent per (device, msg_id): a retried request after Rearm
+	// returns the original receipt instead of stopping the new generation.
+	ctrl, err := s.hub.StopCommand(r.Context(), device.ID, req.MsgID, req.Reason)
 	if err != nil {
 		writeProtocolError(w, err)
 		return

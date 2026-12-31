@@ -31,10 +31,13 @@ const (
 )
 
 // DispatchHook receives one committed dispatch job that is ready to leave the
-// Hub. StopHook cancels every in-flight job after a committed global stop.
-// MissionEndedHook cancels jobs for one archived or deleted mission.
+// Hub. StopHook cancels in-flight jobs after a global stop. maxEpoch is the
+// highest execution epoch invalidated by that stop; a negative value means the
+// stop could not be persisted and every in-flight job must be cancelled
+// (fail-closed). MissionEndedHook cancels jobs for one archived or deleted
+// mission.
 type DispatchHook = func(protocol.DispatchJob)
-type StopHook = func()
+type StopHook = func(maxEpoch int64)
 type MissionEndedHook = func(missionID string)
 
 func (h *Hub) SetDispatchHook(fn DispatchHook) {
@@ -77,7 +80,7 @@ func (h *Hub) fireDispatch(job protocol.DispatchJob) {
 	}()
 }
 
-func (h *Hub) fireStopHook() {
+func (h *Hub) fireStopHook(maxEpoch int64) {
 	h.stopHookMu.Lock()
 	fn := h.stopHook
 	h.stopHookMu.Unlock()
@@ -85,7 +88,7 @@ func (h *Hub) fireStopHook() {
 		return
 	}
 	defer func() { _ = recover() }()
-	fn()
+	fn(maxEpoch)
 }
 
 func (h *Hub) fireMissionEnded(missionID string) {

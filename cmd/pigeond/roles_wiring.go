@@ -39,6 +39,82 @@ func defaultRoleSeeds() []protocol.RoleProfile {
 	}
 }
 
+// quotaProviderForSpec returns the native quota provider declared by spec. It
+// returns nil when the engine does not advertise CanQuota or when the
+// capability is declared but no provider is integrated yet; callers must
+// degrade to an explicit EmptyProvider instead of constructing a provider for
+// an unsupported engine or passing nil into the aggregator.
+func quotaProviderForSpec(spec engine.Spec, agyProxy, codexSessionsDir string) quota.Provider {
+	if !spec.CanQuota {
+		return nil
+	}
+	switch spec.ID {
+	case "agy":
+		return quota.NewAgyProvider(quota.AgyOptions{Proxy: agyProxy})
+	case "codex":
+		return quota.NewCodexProvider(quota.CodexOptions{Dir: codexSessionsDir})
+	case "dsh":
+		return quota.NewDeepSeekProvider(quota.DeepSeekOptions{})
+	case "mcode":
+		return quota.NewMiniMaxProvider(quota.MiniMaxOptions{})
+	default:
+		return nil
+	}
+}
+
+// quotaProviderOrPlaceholder guarantees a non-nil provider for a known engine:
+// unsupported capabilities and unintegrated branches both fall back to an
+// honest EmptyProvider with a distinct note.
+func quotaProviderOrPlaceholder(spec engine.Spec, agyProxy, codexSessionsDir string) quota.Provider {
+	if provider := quotaProviderForSpec(spec, agyProxy, codexSessionsDir); provider != nil {
+		return provider
+	}
+	note := "native quota source for this engine is not integrated yet"
+	if !spec.CanQuota {
+		note = "this engine does not support quota reporting"
+	}
+	return quota.EmptyProvider{ProviderName: spec.ID, Note: note}
+}
+
+// telemetryProviderForSpec returns the local telemetry reader declared by
+// spec. It returns nil when the engine does not advertise CanTelemetry or when
+// the capability is declared but no reader is integrated yet; callers must
+// degrade to an explicit EmptyProvider instead of a nil provider.
+func telemetryProviderForSpec(spec engine.Spec, agyBrainDir, codexSessionsDir, dshSessionsDir, mcodeSessionsDir, mcodeConfigFile string) telemetry.Provider {
+	if !spec.CanTelemetry {
+		return nil
+	}
+	switch spec.ID {
+	case "agy":
+		return telemetry.NewAgyProvider(telemetry.AgyOptions{Dir: agyBrainDir})
+	case "codex":
+		return telemetry.NewCodexProvider(telemetry.CodexOptions{Dir: codexSessionsDir})
+	case "dsh":
+		return telemetry.NewDSHProvider(telemetry.DSHOptions{Dir: dshSessionsDir})
+	case "mcode":
+		return telemetry.NewMCodeProvider(telemetry.MCodeOptions{
+			Dir: mcodeSessionsDir, ConfigFile: mcodeConfigFile,
+		})
+	default:
+		return nil
+	}
+}
+
+// telemetryProviderOrPlaceholder guarantees a non-nil provider for a known
+// engine: unsupported capabilities and unintegrated branches both fall back to
+// an honest EmptyProvider with a distinct note.
+func telemetryProviderOrPlaceholder(spec engine.Spec, agyBrainDir, codexSessionsDir, dshSessionsDir, mcodeSessionsDir, mcodeConfigFile string) telemetry.Provider {
+	if provider := telemetryProviderForSpec(spec, agyBrainDir, codexSessionsDir,
+		dshSessionsDir, mcodeSessionsDir, mcodeConfigFile); provider != nil {
+		return provider
+	}
+	note := "local telemetry source for this engine is not integrated yet"
+	if !spec.CanTelemetry {
+		note = "this engine does not support local telemetry"
+	}
+	return telemetry.EmptyProvider{ProviderName: spec.ID, Note: note}
+}
+
 // buildQuotaEntriesFromRoles turns the durable role table into bound quota
 // cards. Disabled roles and roles without an engine binding are omitted.
 // Unknown or not-yet-integrated engines stay visible through the honest
@@ -65,7 +141,6 @@ func buildQuotaEntriesFromRoles(roles []protocol.RoleProfile, agyProxy, codexSes
 		if kind == "" || strings.EqualFold(kind, "none") {
 			continue
 		}
-		var provider quota.Provider
 		spec, known := engine.Lookup(kind)
 		if !known {
 			entries = append(entries, quota.Entry{
@@ -77,17 +152,10 @@ func buildQuotaEntriesFromRoles(roles []protocol.RoleProfile, agyProxy, codexSes
 			})
 			continue
 		}
-		switch spec.ID {
-		case "agy":
-			provider = quota.NewAgyProvider(quota.AgyOptions{Proxy: agyProxy})
-		case "codex":
-			provider = quota.NewCodexProvider(quota.CodexOptions{Dir: codexSessionsDir})
-		case "dsh":
-			provider = quota.NewDeepSeekProvider(quota.DeepSeekOptions{})
-		case "mcode":
-			provider = quota.NewMiniMaxProvider(quota.MiniMaxOptions{})
-		}
-		entries = append(entries, quota.Entry{Slot: role.Slot, ProviderName: spec.ID, Provider: provider})
+		entries = append(entries, quota.Entry{
+			Slot: role.Slot, ProviderName: spec.ID,
+			Provider: quotaProviderOrPlaceholder(spec, agyProxy, codexSessionsDir),
+		})
 	}
 	return entries
 }
@@ -113,11 +181,10 @@ func buildTelemetryEntriesFromRoles(roles []protocol.RoleProfile, agyBrainDir, c
 		if kind == "" || strings.EqualFold(kind, "none") {
 			continue
 		}
-		var provider telemetry.Provider
 		providerName := kind
 		spec, known := engine.Lookup(kind)
 		if !known {
-			provider = telemetry.EmptyProvider{
+			provider := telemetry.EmptyProvider{
 				ProviderName: kind,
 				Note:         "local telemetry source for this engine is not integrated yet",
 			}
@@ -125,19 +192,11 @@ func buildTelemetryEntriesFromRoles(roles []protocol.RoleProfile, agyBrainDir, c
 			continue
 		}
 		providerName = spec.ID
-		switch spec.ID {
-		case "agy":
-			provider = telemetry.NewAgyProvider(telemetry.AgyOptions{Dir: agyBrainDir})
-		case "codex":
-			provider = telemetry.NewCodexProvider(telemetry.CodexOptions{Dir: codexSessionsDir})
-		case "dsh":
-			provider = telemetry.NewDSHProvider(telemetry.DSHOptions{Dir: dshSessionsDir})
-		case "mcode":
-			provider = telemetry.NewMCodeProvider(telemetry.MCodeOptions{
-				Dir: mcodeSessionsDir, ConfigFile: mcodeConfigFile,
-			})
-		}
-		entries = append(entries, telemetry.Entry{Slot: role.Slot, ProviderName: providerName, Provider: provider})
+		entries = append(entries, telemetry.Entry{
+			Slot: role.Slot, ProviderName: providerName,
+			Provider: telemetryProviderOrPlaceholder(spec, agyBrainDir, codexSessionsDir,
+				dshSessionsDir, mcodeSessionsDir, mcodeConfigFile),
+		})
 	}
 	return entries
 }

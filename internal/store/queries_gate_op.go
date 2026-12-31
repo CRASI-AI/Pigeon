@@ -147,8 +147,8 @@ func (q *Queries) GetOperationByID(ctx context.Context, id string) (Operation, e
 
 func (q *Queries) SaveOperation(ctx context.Context, o Operation) error {
 	_, err := q.tx.ExecContext(ctx,
-		`UPDATE operations SET payload_json=?, result_json=?, state=?, attempt=?, native_ref=?, rev=?, updated_at=? WHERE id=?`,
-		o.PayloadJSON, o.ResultJSON, o.State, o.Attempt, o.NativeRef, o.Rev, o.UpdatedAt, o.ID)
+		`UPDATE operations SET run_id=?, session_id=?, turn_id=?, epoch=?, payload_json=?, result_json=?, state=?, attempt=?, native_ref=?, rev=?, updated_at=? WHERE id=?`,
+		o.RunID, o.SessionID, o.TurnID, o.Epoch, o.PayloadJSON, o.ResultJSON, o.State, o.Attempt, o.NativeRef, o.Rev, o.UpdatedAt, o.ID)
 	return err
 }
 

@@ -59,7 +59,7 @@ type EscalationProposer interface {
 // for simpler fake Hubs used by focused adapter tests.
 type HookRegistrar interface {
 	SetDispatchHook(func(protocol.DispatchJob))
-	SetStopHook(func())
+	SetStopHook(func(int64))
 	SetMissionEndedHook(func(string))
 }
 
@@ -82,6 +82,25 @@ type runHandle struct {
 	nativeRef  string
 
 	finalCommitted atomic.Bool
+	// epoch is the control generation the execution belongs to. It starts as
+	// the dispatch epoch and follows the durable ExecutionSession.Epoch once
+	// BeginExecution returns. Zero means legacy/unstarted and is treated as
+	// cancelable by any non-negative stop boundary.
+	epoch atomic.Int64
+}
+
+func (h *runHandle) setEpoch(epoch int64) {
+	if h == nil {
+		return
+	}
+	h.epoch.Store(epoch)
+}
+
+func (h *runHandle) epochValue() int64 {
+	if h == nil {
+		return 0
+	}
+	return h.epoch.Load()
 }
 
 func (h *runHandle) setFailure(code, detail string) {
@@ -193,7 +212,7 @@ func (m *Manager) Attach() bool {
 		return false
 	}
 	hooks.SetDispatchHook(m.HandleDispatch)
-	hooks.SetStopHook(m.CancelAll)
+	hooks.SetStopHook(m.CancelStoppedEpochs)
 	hooks.SetMissionEndedHook(m.CancelMission)
 	return true
 }
@@ -331,6 +350,7 @@ func (m *Manager) HandleDispatch(job protocol.DispatchJob) {
 	handle := &runHandle{
 		job: job, missionID: job.MissionID, ctrl: ctrl, done: make(chan struct{}),
 	}
+	handle.setEpoch(job.Epoch)
 	m.runs[key] = handle
 	m.mu.Unlock()
 	go func() {
@@ -361,9 +381,28 @@ func (m *Manager) HandleDispatch(job protocol.DispatchJob) {
 }
 
 func (m *Manager) CancelAll() {
+	m.CancelStoppedEpochs(-1)
+}
+
+// CancelStoppedEpochs cancels every in-flight run invalidated by a committed
+// stop. A negative maxEpoch means the durable stop boundary is unknown
+// (fail-closed) and cancels all runs. Runs whose epoch is still zero (not yet
+// started or legacy) are treated as old enough to cancel; newer epochs are
+// left untouched.
+func (m *Manager) CancelStoppedEpochs(maxEpoch int64) {
+	if m == nil {
+		return
+	}
 	m.mu.Lock()
 	handles := make([]*runHandle, 0, len(m.runs))
 	for _, handle := range m.runs {
+		if handle == nil {
+			continue
+		}
+		epoch := handle.epochValue()
+		if maxEpoch >= 0 && epoch != 0 && epoch > maxEpoch {
+			continue
+		}
 		handles = append(handles, handle)
 	}
 	m.mu.Unlock()

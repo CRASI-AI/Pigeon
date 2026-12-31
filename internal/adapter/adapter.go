@@ -159,6 +159,9 @@ type runControl struct {
 	mu        sync.Mutex
 	cancel    context.CancelFunc
 	terminate func()
+	// canceled latches stop() so a startManagedCommand that races with
+	// cancellation can never spawn a child after the run was stopped.
+	canceled bool
 }
 
 func newRunControl(cancel context.CancelFunc) *runControl {
@@ -195,8 +198,10 @@ func (c *runControl) stop() {
 		return
 	}
 	c.mu.Lock()
+	c.canceled = true
 	cancel := c.cancel
 	terminate := c.terminate
+	c.terminate = nil
 	c.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -262,21 +267,62 @@ func startManagedCommand(ctx context.Context, cmd *exec.Cmd) (*managedProcess, e
 	}
 	stderr := &limitedWriter{max: maxStderr}
 	cmd.Stderr = stderr
-	if err := cmd.Start(); err != nil {
+	if err := ctx.Err(); err != nil {
+		_ = stdout.Close()
 		return nil, err
 	}
-	pid := 0
-	if cmd.Process != nil {
-		pid = cmd.Process.Pid
+	ctrl, _ := ctx.Value(runControlKey{}).(*runControl)
+	var mp *managedProcess
+	if ctrl != nil {
+		// Single arbitration point: stop() and startManagedCommand serialize
+		// on ctrl.mu. Whichever wins is authoritative: a latched stop prevents
+		// cmd.Start entirely, while a started child always has its terminate
+		// handle visible to a concurrent stop before the lock is released.
+		ctrl.mu.Lock()
+		if ctrl.canceled || ctx.Err() != nil {
+			ctrl.terminate = nil
+			ctrl.mu.Unlock()
+			_ = stdout.Close()
+			return nil, context.Canceled
+		}
+		if err := cmd.Start(); err != nil {
+			ctrl.terminate = nil
+			ctrl.mu.Unlock()
+			_ = stdout.Close()
+			return nil, err
+		}
+		pid := 0
+		if cmd.Process != nil {
+			pid = cmd.Process.Pid
+		}
+		if pid <= 0 {
+			ctrl.terminate = nil
+			ctrl.mu.Unlock()
+			_ = stdout.Close()
+			return nil, errors.New("child process did not expose a pid")
+		}
+		mp = &managedProcess{
+			cmd: cmd, pid: pid, ctx: ctx, stdout: stdout, stderr: stderr, done: make(chan struct{}),
+		}
+		ctrl.terminate = mp.Terminate
+		ctrl.mu.Unlock()
+	} else {
+		if err := cmd.Start(); err != nil {
+			_ = stdout.Close()
+			return nil, err
+		}
+		pid := 0
+		if cmd.Process != nil {
+			pid = cmd.Process.Pid
+		}
+		if pid <= 0 {
+			_ = stdout.Close()
+			return nil, errors.New("child process did not expose a pid")
+		}
+		mp = &managedProcess{
+			cmd: cmd, pid: pid, ctx: ctx, stdout: stdout, stderr: stderr, done: make(chan struct{}),
+		}
 	}
-	if pid <= 0 {
-		_ = stdout.Close()
-		return nil, errors.New("child process did not expose a pid")
-	}
-	mp := &managedProcess{
-		cmd: cmd, pid: pid, ctx: ctx, stdout: stdout, stderr: stderr, done: make(chan struct{}),
-	}
-	registerProcessTermination(ctx, mp.Terminate)
 	go func() {
 		select {
 		case <-ctx.Done():
