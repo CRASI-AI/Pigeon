@@ -994,3 +994,648 @@ func TestAgySkipsToolCallIntermediateTranscriptRecords(t *testing.T) {
 	}
 	env.requireNoPush()
 }
+
+// TestObserverSyncMissionNowPublishesFinalizedReplyWhileRunningWithoutConsumingWatermark
+// reproduces the cross-path divergence where a manual sync skipped a finalized
+// reply that was still marked running but advanced the baseline anyway. The
+// following poll then saw the same watermark and the reply was never written.
+func TestObserverSyncMissionNowPublishesFinalizedReplyWhileRunningWithoutConsumingWatermark(t *testing.T) {
+	nativeRef := "agy-sync-now-running-finalized"
+	fixture := newAgyFixture(t, nativeRef)
+	env := newObserverTestEnv(t, "agy", nativeRef)
+	obs := New(env.h, nil, Options{PollInterval: 20 * time.Millisecond, Paths: fixture.paths})
+	ctx := context.Background()
+
+	obs.PollOnce(ctx)
+	if reports := env.reportMessages(); len(reports) != 0 {
+		t.Fatalf("initial poll published %d reports", len(reports))
+	}
+	fixture.setRunning()
+	obs.PollOnce(ctx)
+	if got := env.session().State; got != "running" {
+		t.Fatalf("session state after summary running = %q", got)
+	}
+	if reports := env.reportMessages(); len(reports) != 0 {
+		t.Fatalf("running poll published %d reports", len(reports))
+	}
+
+	const finalizedReply = "同步时仍在运行但已定稿"
+	logsDir := filepath.Join(fixture.paths.AgyBrainDirs[0], nativeRef, ".system_generated", "logs")
+	appendJSONLines(t, filepath.Join(logsDir, "transcript.jsonl"), map[string]any{
+		"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+		"created_at": "2026-12-29T00:00:02Z", "content": finalizedReply,
+	})
+	key := bindingKey{missionID: env.missionID, slot: testSlot, nativeRef: nativeRef}
+	baseline := func() string {
+		obs.mu.Lock()
+		defer obs.mu.Unlock()
+		return obs.baselines[key]
+	}
+	if got := baseline(); got != "agy:1" {
+		t.Fatalf("baseline before sync = %q, want agy:1", got)
+	}
+
+	synced, err := obs.SyncMissionNow(ctx, env.missionID, "")
+	if err != nil {
+		t.Fatalf("SyncMissionNow: %v", err)
+	}
+	if synced != 1 {
+		t.Fatalf("SyncMissionNow synced = %d, want 1", synced)
+	}
+	if got := env.session().State; got != "running" {
+		t.Fatalf("session state immediately after SyncMissionNow = %q, want running", got)
+	}
+	reports := env.reportMessages()
+	if len(reports) != 1 {
+		t.Fatalf("after SyncMissionNow reports = %d, want 1", len(reports))
+	}
+	outcome, _ := decodeReportBody(t, reports[0].BodyJSON)
+	if !strings.Contains(outcome, finalizedReply) {
+		t.Fatalf("synced outcome = %q", outcome)
+	}
+	if got := baseline(); got != "agy:2" {
+		t.Fatalf("baseline after sync = %q, want agy:2", got)
+	}
+	env.requireNoPush()
+
+	obs.PollOnce(ctx)
+	if got := len(env.reportMessages()); got != 1 {
+		t.Fatalf("poll after sync produced %d reports, want 1", got)
+	}
+	if got := env.session().State; got != "running" {
+		t.Fatalf("session state after post-sync poll = %q, want running", got)
+	}
+	if synced, err := obs.SyncMissionNow(ctx, env.missionID, ""); err != nil || synced != 0 {
+		t.Fatalf("repeat sync = %d, %v; want 0, nil", synced, err)
+	}
+	if got := len(env.reportMessages()); got != 1 {
+		t.Fatalf("final reports = %d, want exactly 1", got)
+	}
+}
+
+// TestObserverSyncMissionNowFirstSyncMarksEmptyWatermarkBaseline ensures the
+// first manual sync still records an existing baseline when the provider has
+// no completed reply yet, so the first subsequent reply is not mistaken for
+// first-sight history and silently dropped.
+func TestObserverSyncMissionNowFirstSyncMarksEmptyWatermarkBaseline(t *testing.T) {
+	nativeRef := "agy-sync-now-empty-baseline"
+	fixture := newAgyFixture(t, nativeRef)
+	env := newObserverTestEnv(t, "agy", nativeRef)
+	obs := New(env.h, nil, Options{PollInterval: 20 * time.Millisecond, Paths: fixture.paths})
+	ctx := context.Background()
+
+	transcript := filepath.Join(fixture.paths.AgyBrainDirs[0], nativeRef, ".system_generated", "logs", "transcript.jsonl")
+	if err := os.Remove(transcript); err != nil {
+		t.Fatalf("remove initial transcript: %v", err)
+	}
+	synced, err := obs.SyncMissionNow(ctx, env.missionID, "")
+	if err != nil || synced != 0 {
+		t.Fatalf("empty sync = %d, %v; want 0, nil", synced, err)
+	}
+	key := bindingKey{missionID: env.missionID, slot: testSlot, nativeRef: nativeRef}
+	obs.mu.Lock()
+	baseline, hasBaseline := obs.baselines[key]
+	obs.mu.Unlock()
+	if !hasBaseline || baseline != "" {
+		t.Fatalf("first sync baseline = %q, present=%v; want a present empty baseline", baseline, hasBaseline)
+	}
+
+	fixture.setDone(newReplyText)
+	obs.PollOnce(ctx)
+	reports := env.reportMessages()
+	if len(reports) != 1 {
+		t.Fatalf("poll after empty baseline published %d reports, want 1", len(reports))
+	}
+	outcome, _ := decodeReportBody(t, reports[0].BodyJSON)
+	if !strings.Contains(outcome, newReplyText) {
+		t.Fatalf("published outcome = %q", outcome)
+	}
+}
+
+func TestDecideObservation(t *testing.T) {
+	reply := "定稿回复"
+	cases := []struct {
+		name string
+		in   observationInput
+		want observationDecision
+	}{
+		{
+			name: "dispatch active skips mirror publish and baseline",
+			in: observationInput{
+				source: observationSourcePoll, hasBaseline: true, lastWatermark: "w1",
+				snapshot:       ObservedSnapshot{Found: true, Watermark: "w2", FinalReply: reply, ReplyCompleted: true},
+				dispatchActive: true,
+			},
+			want: observationDecision{Skip: true},
+		},
+		{
+			name: "missing session skips everything",
+			in: observationInput{
+				source: observationSourceSyncNow, hasBaseline: true, lastWatermark: "w1",
+				snapshot: ObservedSnapshot{Found: false, Watermark: "w2", FinalReply: reply, ReplyCompleted: true},
+			},
+			want: observationDecision{Skip: true},
+		},
+		{
+			name: "first poll establishes empty baseline without publishing",
+			in: observationInput{
+				source: observationSourcePoll, hasBaseline: false,
+				snapshot: ObservedSnapshot{Found: true},
+			},
+			want: observationDecision{DesiredState: "idle", AdvanceBaseline: true, Baseline: ""},
+		},
+		{
+			name: "first poll with historical reply only establishes baseline",
+			in: observationInput{
+				source: observationSourcePoll, hasBaseline: false,
+				snapshot: ObservedSnapshot{Found: true, Watermark: "w1", FinalReply: reply, ReplyCompleted: true},
+			},
+			want: observationDecision{DesiredState: "idle", AdvanceBaseline: true, Baseline: "w1"},
+		},
+		{
+			name: "first poll mirrors running state",
+			in: observationInput{
+				source: observationSourcePoll, hasBaseline: false,
+				snapshot: ObservedSnapshot{Found: true, Running: true, Watermark: "w1"},
+			},
+			want: observationDecision{DesiredState: "running", AdvanceBaseline: true, Baseline: "w1"},
+		},
+		{
+			name: "first sync publishes finalized reply silently",
+			in: observationInput{
+				source: observationSourceSyncNow, hasBaseline: false,
+				snapshot: ObservedSnapshot{Found: true, Watermark: "w1", FinalReply: reply, ReplyCompleted: true},
+			},
+			want: observationDecision{
+				DesiredState: "idle", Publish: true, SilentPush: true,
+				AdvanceBaseline: true, Baseline: "w1",
+			},
+		},
+		{
+			name: "first sync publishes running finalized reply silently",
+			in: observationInput{
+				source: observationSourceSyncNow, hasBaseline: false,
+				snapshot: ObservedSnapshot{
+					Found: true, Running: true, ReplyCompleted: true, Watermark: "w2", FinalReply: reply,
+				},
+			},
+			want: observationDecision{
+				DesiredState: "running", Publish: true, SilentPush: true,
+				AdvanceBaseline: true, Baseline: "w2",
+			},
+		},
+		{
+			name: "first sync running unfinalized advances baseline without publishing",
+			in: observationInput{
+				source: observationSourceSyncNow, hasBaseline: false,
+				snapshot: ObservedSnapshot{
+					Found: true, Running: true, ReplyCompleted: false, Watermark: "w2", FinalReply: "partial",
+				},
+			},
+			want: observationDecision{
+				DesiredState: "running", AdvanceBaseline: true, Baseline: "w2",
+			},
+		},
+		{
+			name: "first sync without reply marks empty baseline",
+			in: observationInput{
+				source: observationSourceSyncNow, hasBaseline: false,
+				snapshot: ObservedSnapshot{Found: true},
+			},
+			want: observationDecision{DesiredState: "idle", AdvanceBaseline: true, Baseline: ""},
+		},
+		{
+			name: "first sync with empty final reply advances baseline",
+			in: observationInput{
+				source: observationSourceSyncNow, hasBaseline: false,
+				snapshot: ObservedSnapshot{Found: true, Watermark: "w1", FinalReply: "  "},
+			},
+			want: observationDecision{DesiredState: "idle", AdvanceBaseline: true, Baseline: "w1"},
+		},
+		{
+			name: "same watermark does not republish or advance",
+			in: observationInput{
+				source: observationSourcePoll, hasBaseline: true, lastWatermark: "w1",
+				snapshot: ObservedSnapshot{Found: true, Watermark: "w1", FinalReply: reply, ReplyCompleted: true},
+			},
+			want: observationDecision{DesiredState: "idle"},
+		},
+		{
+			name: "new finalized idle reply publishes and advances",
+			in: observationInput{
+				source: observationSourcePoll, hasBaseline: true, lastWatermark: "w1",
+				snapshot: ObservedSnapshot{Found: true, Watermark: "w2", FinalReply: reply, ReplyCompleted: true},
+			},
+			want: observationDecision{
+				DesiredState: "idle", Publish: true, AdvanceBaseline: true, Baseline: "w2",
+			},
+		},
+		{
+			name: "new running finalized reply publishes in poll",
+			in: observationInput{
+				source: observationSourcePoll, hasBaseline: true, lastWatermark: "w1",
+				snapshot: ObservedSnapshot{
+					Found: true, Running: true, ReplyCompleted: true, Watermark: "w2", FinalReply: reply,
+				},
+			},
+			want: observationDecision{
+				DesiredState: "running", Publish: true, AdvanceBaseline: true, Baseline: "w2",
+			},
+		},
+		{
+			name: "new running unfinalized reply is left for later",
+			in: observationInput{
+				source: observationSourcePoll, hasBaseline: true, lastWatermark: "w1",
+				snapshot: ObservedSnapshot{
+					Found: true, Running: true, ReplyCompleted: false, Watermark: "w2", FinalReply: reply,
+				},
+			},
+			want: observationDecision{DesiredState: "running"},
+		},
+		{
+			name: "new watermark with blank final reply is left for later",
+			in: observationInput{
+				source: observationSourcePoll, hasBaseline: true, lastWatermark: "w1",
+				snapshot: ObservedSnapshot{
+					Found: true, Watermark: "w2", FinalReply: "   ", ReplyCompleted: true,
+				},
+			},
+			want: observationDecision{DesiredState: "idle"},
+		},
+		{
+			name: "sync new running finalized reply publishes silently",
+			in: observationInput{
+				source: observationSourceSyncNow, hasBaseline: true, lastWatermark: "w1",
+				snapshot: ObservedSnapshot{
+					Found: true, Running: true, ReplyCompleted: true, Watermark: "w2", FinalReply: reply,
+				},
+			},
+			want: observationDecision{
+				DesiredState: "running", Publish: true, SilentPush: true,
+				AdvanceBaseline: true, Baseline: "w2",
+			},
+		},
+		{
+			name: "sync new running unfinalized reply does not consume watermark",
+			in: observationInput{
+				source: observationSourceSyncNow, hasBaseline: true, lastWatermark: "w1",
+				snapshot: ObservedSnapshot{
+					Found: true, Running: true, ReplyCompleted: false, Watermark: "w2", FinalReply: reply,
+				},
+			},
+			want: observationDecision{DesiredState: "running"},
+		},
+		{
+			name: "sync new blank final reply does not consume watermark",
+			in: observationInput{
+				source: observationSourceSyncNow, hasBaseline: true, lastWatermark: "w1",
+				snapshot: ObservedSnapshot{Found: true, Watermark: "w2", FinalReply: ""},
+			},
+			want: observationDecision{DesiredState: "idle"},
+		},
+		{
+			name: "empty baseline publishes the first new reply",
+			in: observationInput{
+				source: observationSourcePoll, hasBaseline: true, lastWatermark: "",
+				snapshot: ObservedSnapshot{Found: true, Watermark: "w1", FinalReply: reply, ReplyCompleted: true},
+			},
+			want: observationDecision{
+				DesiredState: "idle", Publish: true, AdvanceBaseline: true, Baseline: "w1",
+			},
+		},
+		{
+			name: "empty watermark after baseline does nothing",
+			in: observationInput{
+				source: observationSourceSyncNow, hasBaseline: true, lastWatermark: "w1",
+				snapshot: ObservedSnapshot{Found: true, FinalReply: reply, ReplyCompleted: true},
+			},
+			want: observationDecision{DesiredState: "idle"},
+		},
+		{
+			name: "codex-style idle without ReplyCompleted publishes in poll",
+			in: observationInput{
+				source: observationSourcePoll, hasBaseline: true, lastWatermark: "w1",
+				snapshot: ObservedSnapshot{Found: true, Watermark: "w2", FinalReply: reply},
+			},
+			want: observationDecision{
+				DesiredState: "idle", Publish: true, AdvanceBaseline: true, Baseline: "w2",
+			},
+		},
+		{
+			name: "codex-style idle without ReplyCompleted first sync publishes silently",
+			in: observationInput{
+				source: observationSourceSyncNow, hasBaseline: false,
+				snapshot: ObservedSnapshot{Found: true, Watermark: "w2", FinalReply: reply},
+			},
+			want: observationDecision{
+				DesiredState: "idle", Publish: true, SilentPush: true,
+				AdvanceBaseline: true, Baseline: "w2",
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := decideObservation(tc.in)
+			if got != tc.want {
+				t.Fatalf("decideObservation() = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+type recordingObserverHub struct {
+	listCalls    int
+	syncCalls    int
+	publishCalls int
+	bindings     []core.ObservedSessionBinding
+}
+
+func (h *recordingObserverHub) ListObservedSessionBindings(context.Context) ([]core.ObservedSessionBinding, error) {
+	h.listCalls++
+	return h.bindings, nil
+}
+
+func (h *recordingObserverHub) SyncObservedSessionState(context.Context, string, string, string, string) error {
+	h.syncCalls++
+	return nil
+}
+
+func (h *recordingObserverHub) PublishObservedTurnReport(context.Context, core.ObservedTurnReportInput) (bool, error) {
+	h.publishCalls++
+	return true, nil
+}
+
+func TestObserverDispatchFinishedUncommittedReturnsBeforeListingBindings(t *testing.T) {
+	hub := &recordingObserverHub{bindings: []core.ObservedSessionBinding{{
+		MissionID: "m1", Slot: testSlot, SessionID: testSessionID, NativeRef: "native-1",
+	}}}
+	obs := New(hub, nil, Options{Paths: emptyPaths(t.TempDir())})
+	obs.OnDispatchFinished("m1", testSlot, "native-1", false)
+	if hub.listCalls != 0 || hub.syncCalls != 0 || hub.publishCalls != 0 {
+		t.Fatalf("uncommitted hook touched hub: list=%d sync=%d publish=%d",
+			hub.listCalls, hub.syncCalls, hub.publishCalls)
+	}
+	obs.mu.Lock()
+	baselineCount := len(obs.baselines)
+	obs.mu.Unlock()
+	if baselineCount != 0 {
+		t.Fatalf("uncommitted hook recorded %d baselines", baselineCount)
+	}
+}
+
+func TestObserverUncommittedDispatchHookLeavesWatermarkForLaterPoll(t *testing.T) {
+	nativeRef := "mcode-uncommitted-hook"
+	fixture := newMCodeFixture(t, nativeRef)
+	env := newObserverTestEnv(t, "mcode", nativeRef)
+	gate := &testDispatchGate{}
+	obs := New(env.h, gate, Options{PollInterval: 20 * time.Millisecond, Paths: fixture.paths})
+	ctx := context.Background()
+	obs.PollOnce(ctx)
+	key := bindingKey{missionID: env.missionID, slot: testSlot, nativeRef: nativeRef}
+	baseline := func() string {
+		obs.mu.Lock()
+		defer obs.mu.Unlock()
+		return obs.baselines[key]
+	}
+	if got := baseline(); got != "mcode:msg_old" {
+		t.Fatalf("initial baseline = %q, want mcode:msg_old", got)
+	}
+
+	gate.active = true
+	fixture.setRunning()
+	obs.PollOnce(ctx)
+	fixture.setDone(newReplyText)
+	obs.PollOnce(ctx)
+	if got := len(env.reportMessages()); got != 0 {
+		t.Fatalf("observer published %d reports while own dispatch was active", got)
+	}
+
+	// The manager calls the hook with committed=false when the terminal report
+	// was not committed. The observer must not consume the reply watermark.
+	obs.OnDispatchFinished(env.missionID, testSlot, nativeRef, false)
+	if got := baseline(); got != "mcode:msg_old" {
+		t.Fatalf("uncommitted hook advanced baseline to %q, want mcode:msg_old", got)
+	}
+
+	gate.active = false
+	obs.PollOnce(ctx)
+	reports := env.reportMessages()
+	if len(reports) != 1 {
+		t.Fatalf("poll after uncommitted hook published %d reports, want 1", len(reports))
+	}
+	outcome, _ := decodeReportBody(t, reports[0].BodyJSON)
+	if !strings.Contains(outcome, newReplyText) {
+		t.Fatalf("published outcome = %q", outcome)
+	}
+	if got := baseline(); got != "mcode:msg_new" {
+		t.Fatalf("baseline after later poll = %q, want mcode:msg_new", got)
+	}
+	push := env.waitPush()
+	if push.Kind != "report.done" || push.MissionID != env.missionID {
+		t.Fatalf("later poll push = %+v", push)
+	}
+	obs.PollOnce(ctx)
+	if got := len(env.reportMessages()); got != 1 {
+		t.Fatalf("repeat poll after recovery produced %d reports, want 1", got)
+	}
+}
+
+// TestObserverOwnershipRejectedPublishDoesNotConsumeWatermark reproduces the
+// combination of the write-transaction ownership guard with watermark
+// advancement: publication is skipped while a local turn owns the session, so
+// the old baseline must be kept for a later retry instead of consuming the
+// unpublished reply forever.
+func TestObserverOwnershipRejectedPublishDoesNotConsumeWatermark(t *testing.T) {
+	nativeRef := "mcode-ownership-retry"
+	fixture := newMCodeFixture(t, nativeRef)
+	env := newObserverTestEnv(t, "mcode", nativeRef)
+	gate := &testDispatchGate{} // always false: only core ownership blocks publication
+	obs := New(env.h, gate, Options{PollInterval: 20 * time.Millisecond, Paths: fixture.paths})
+	ctx := context.Background()
+	key := bindingKey{missionID: env.missionID, slot: testSlot, nativeRef: nativeRef}
+	baseline := func() string {
+		obs.mu.Lock()
+		defer obs.mu.Unlock()
+		return obs.baselines[key]
+	}
+
+	obs.PollOnce(ctx)
+	if got := baseline(); got != "mcode:msg_old" {
+		t.Fatalf("initial baseline = %q, want mcode:msg_old", got)
+	}
+	fixture.setDone(newReplyText)
+	// A local turn starts owning the session; the gate itself stays false so the
+	// core write-transaction ownership guard is what rejects the publication.
+	now := time.Now().UTC().UnixMilli()
+	if err := env.st.Write(ctx, func(q *store.Queries) error {
+		sess, err := q.GetSession(ctx, testSessionID)
+		if err != nil {
+			return err
+		}
+		sess.State = "running"
+		sess.ActiveTurnID = "trn_ownership_retry"
+		sess.Rev++
+		sess.UpdatedAt = now
+		return q.SaveSession(ctx, sess)
+	}); err != nil {
+		t.Fatalf("mark local turn active: %v", err)
+	}
+	owned := env.session()
+
+	obs.PollOnce(ctx)
+	if got := len(env.reportMessages()); got != 0 {
+		t.Fatalf("ownership-rejected poll published %d reports, want 0", got)
+	}
+	after := env.session()
+	if after.State != "running" || after.ActiveTurnID != "trn_ownership_retry" ||
+		after.Rev != owned.Rev || after.UpdatedAt != owned.UpdatedAt {
+		t.Fatalf("ownership-rejected poll clobbered local turn: before=%+v after=%+v", owned, after)
+	}
+	if got := baseline(); got != "mcode:msg_old" {
+		t.Fatalf("ownership-rejected publish advanced baseline to %q, want mcode:msg_old", got)
+	}
+	env.requireNoPush()
+
+	// Once the local turn releases ownership, the pending external reply must
+	// still publish exactly once and advance the baseline.
+	if err := env.h.FinishExecution(ctx, protocol.ExecutionFinish{SessionID: testSessionID, State: "running"}); err != nil {
+		t.Fatalf("FinishExecution: %v", err)
+	}
+	released := env.session()
+	if released.ActiveTurnID != "" || released.State != "running" {
+		t.Fatalf("session after FinishExecution = %+v", released)
+	}
+	obs.PollOnce(ctx)
+	reports := env.reportMessages()
+	if len(reports) != 1 {
+		t.Fatalf("poll after ownership release published %d reports, want 1", len(reports))
+	}
+	outcome, _ := decodeReportBody(t, reports[0].BodyJSON)
+	if !strings.Contains(outcome, newReplyText) {
+		t.Fatalf("recovered outcome = %q", outcome)
+	}
+	if got := baseline(); got != "mcode:msg_new" {
+		t.Fatalf("baseline after recovered poll = %q, want mcode:msg_new", got)
+	}
+	if got := env.session().State; got != "idle" {
+		t.Fatalf("session state after recovered poll = %q, want idle", got)
+	}
+	push := env.waitPush()
+	if push.Kind != "report.done" || push.MissionID != env.missionID {
+		t.Fatalf("recovered push = %+v", push)
+	}
+	obs.PollOnce(ctx)
+	if got := len(env.reportMessages()); got != 1 {
+		t.Fatalf("repeat poll after recovery produced %d reports, want 1", got)
+	}
+}
+
+// flipAfterFirstDispatchGate reports the seat as unowned on the first check
+// of a pass and owned on every later check, reproducing a local dispatch that
+// starts after the observer's initial ownership check.
+type flipAfterFirstDispatchGate struct {
+	calls           int
+	activeFromNowOn bool
+}
+
+func (g *flipAfterFirstDispatchGate) HasActiveDispatch(_, _ string) bool {
+	g.calls++
+	if g.calls == 1 {
+		return false
+	}
+	return g.activeFromNowOn
+}
+
+func TestObserverGateFlipWindowPreservesActiveLocalTurn(t *testing.T) {
+	nativeRef := "mcode-gate-flip"
+	fixture := newMCodeFixture(t, nativeRef)
+	env := newObserverTestEnv(t, "mcode", nativeRef)
+	gate := &flipAfterFirstDispatchGate{}
+	obs := New(env.h, gate, Options{PollInterval: 20 * time.Millisecond, Paths: fixture.paths})
+	ctx := context.Background()
+	key := bindingKey{missionID: env.missionID, slot: testSlot, nativeRef: nativeRef}
+
+	obs.PollOnce(ctx)
+	gate.calls = 0
+	fixture.setRunning()
+	obs.PollOnce(ctx)
+	if got := env.session().State; got != "running" {
+		t.Fatalf("session state after running poll = %q", got)
+	}
+
+	fixture.setDone(newReplyText)
+	// Simulate a local dispatch starting inside the observer's gate window: the
+	// first HasActiveDispatch check is still false, while the session row is
+	// already owned by a local running turn.
+	now := time.Now().UTC().UnixMilli()
+	if err := env.st.Write(ctx, func(q *store.Queries) error {
+		sess, err := q.GetSession(ctx, testSessionID)
+		if err != nil {
+			return err
+		}
+		sess.State = "running"
+		sess.ActiveTurnID = "trn_gate_flip"
+		sess.Rev++
+		sess.UpdatedAt = now
+		return q.SaveSession(ctx, sess)
+	}); err != nil {
+		t.Fatalf("mark local turn active: %v", err)
+	}
+	owned := env.session()
+	obs.mu.Lock()
+	baselineBefore := obs.baselines[key]
+	obs.mu.Unlock()
+
+	gate.calls = 0
+	gate.activeFromNowOn = true
+	obs.PollOnce(ctx)
+
+	after := env.session()
+	if after.State != "running" || after.ActiveTurnID != "trn_gate_flip" ||
+		after.Rev != owned.Rev || after.UpdatedAt != owned.UpdatedAt {
+		t.Fatalf("gate-flip poll clobbered local running turn: before=%+v after=%+v", owned, after)
+	}
+	if got := len(env.reportMessages()); got != 0 {
+		t.Fatalf("gate-flip poll published %d reports while local dispatch was active", got)
+	}
+	obs.mu.Lock()
+	baselineAfter := obs.baselines[key]
+	obs.mu.Unlock()
+	if baselineAfter != baselineBefore {
+		t.Fatalf("gate-flip poll advanced baseline from %q to %q", baselineBefore, baselineAfter)
+	}
+	env.requireNoPush()
+
+	// Release the local turn; the pending external reply must still publish once.
+	if err := env.h.FinishExecution(ctx, protocol.ExecutionFinish{SessionID: testSessionID, State: "running"}); err != nil {
+		t.Fatalf("FinishExecution: %v", err)
+	}
+	released := env.session()
+	if released.ActiveTurnID != "" || released.State != "running" {
+		t.Fatalf("session after FinishExecution = %+v", released)
+	}
+	gate.calls = 0
+	gate.activeFromNowOn = false
+	obs.PollOnce(ctx)
+	reports := env.reportMessages()
+	if len(reports) != 1 {
+		t.Fatalf("poll after local turn release published %d reports, want 1", len(reports))
+	}
+	outcome, _ := decodeReportBody(t, reports[0].BodyJSON)
+	if !strings.Contains(outcome, newReplyText) {
+		t.Fatalf("recovered outcome = %q", outcome)
+	}
+	if got := env.session().State; got != "idle" {
+		t.Fatalf("session state after recovered poll = %q, want idle", got)
+	}
+	push := env.waitPush()
+	if push.Kind != "report.done" || push.MissionID != env.missionID {
+		t.Fatalf("recovered push = %+v", push)
+	}
+	obs.mu.Lock()
+	finalBaseline := obs.baselines[key]
+	obs.mu.Unlock()
+	if finalBaseline != "mcode:msg_new" {
+		t.Fatalf("final baseline = %q, want mcode:msg_new", finalBaseline)
+	}
+}

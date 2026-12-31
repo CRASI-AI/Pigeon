@@ -60,12 +60,16 @@ func (p *CodexProvider) Snapshot(ctx context.Context) protocol.SessionTelemetry 
 }
 
 // SnapshotForSession evaluates only rollout files whose name carries the
-// requested session id (or its short reference). This is an optional read-only
-// helper for workspace-scoped telemetry; Snapshot(ctx) stays unchanged.
+// requested session id (or a uniquely matching short reference). This is an
+// optional read-only helper for workspace-scoped telemetry; Snapshot(ctx)
+// stays unchanged.
 func (p *CodexProvider) SnapshotForSession(ctx context.Context, sessionID string) protocol.SessionTelemetry {
 	candidates := walkCandidates(p.dir, func(name string) bool {
 		return strings.HasPrefix(name, "rollout-") && strings.HasSuffix(name, ".jsonl") &&
 			candidateMatchesSession(name, sessionID)
+	})
+	candidates = filterSessionCandidates(candidates, sessionID, func(candidate candidateFile) string {
+		return filepath.Base(candidate.path)
 	})
 	return p.snapshotFromCandidates(ctx, limitCandidates(candidates, p.maxFiles),
 		"no readable codex rollout matched this session")

@@ -31,6 +31,78 @@ type DispatchGate interface {
 	HasActiveDispatch(missionID, slot string) bool
 }
 
+type observationSource string
+
+const (
+	observationSourcePoll    observationSource = "poll"
+	observationSourceSyncNow observationSource = "sync_now"
+)
+
+type observationInput struct {
+	source         observationSource
+	hasBaseline    bool
+	lastWatermark  string
+	snapshot       ObservedSnapshot
+	dispatchActive bool
+}
+
+// observationDecision is the pure, I/O-free result of interpreting one
+// observed snapshot for a bound seat. Both the background poll and manual
+// SyncMissionNow use this decision so publication, state mirroring and
+// watermark advancement cannot drift apart.
+type observationDecision struct {
+	Skip            bool
+	DesiredState    string
+	Publish         bool
+	SilentPush      bool
+	AdvanceBaseline bool
+	Baseline        string
+}
+
+func decideObservation(in observationInput) observationDecision {
+	if in.dispatchActive || !in.snapshot.Found {
+		return observationDecision{Skip: true}
+	}
+	desiredState := "idle"
+	if in.snapshot.Running {
+		desiredState = "running"
+	}
+	watermark := in.snapshot.Watermark
+	hasWatermark := strings.TrimSpace(watermark) != ""
+	publishable := hasWatermark && strings.TrimSpace(in.snapshot.FinalReply) != "" &&
+		(!in.snapshot.Running || in.snapshot.ReplyCompleted)
+	out := observationDecision{DesiredState: desiredState}
+	if !in.hasBaseline {
+		// First sighting establishes a baseline only: historical replies are
+		// never backfilled into the group chat. A manual sync is the one
+		// deliberate exception; binding a session surfaces an already
+		// finalized reply immediately with a silent push. Even an empty
+		// watermark marks the baseline so the first later reply is published
+		// instead of being mistaken for first-sight history.
+		out.AdvanceBaseline = true
+		out.Baseline = watermark
+		if in.source == observationSourceSyncNow && publishable {
+			out.Publish = true
+			out.SilentPush = true
+		}
+		return out
+	}
+	if !hasWatermark || watermark == in.lastWatermark {
+		return out
+	}
+	if !publishable {
+		// A running-but-unfinalized turn (or a snapshot without a reply body)
+		// must not consume the watermark: the baseline stays untouched so a
+		// later poll or sync can still publish the reply once it is complete.
+		return out
+	}
+	out.Publish = true
+	out.SilentPush = in.source == observationSourceSyncNow
+	out.AdvanceBaseline = true
+	out.Baseline = watermark
+	return out
+}
+
 // Options tunes the observation loop and its provider data sources.
 type Options struct {
 	PollInterval time.Duration
@@ -146,52 +218,11 @@ func (o *Observer) poll(ctx context.Context) {
 		}
 		seen[key] = struct{}{}
 		// While Pigeon itself owns this seat, the execution manager's reports
-		// are the single source of truth. Skip state mirroring and publication.
-		if o.dispatch != nil && o.dispatch.HasActiveDispatch(binding.MissionID, binding.Slot) {
+		// are the single source of truth. observeBinding skips state mirroring,
+		// publication and baseline advancement in that case.
+		if _, err := o.observeBinding(ctx, binding, key, observationSourcePoll); err != nil {
 			continue
 		}
-		snapshot := o.resolver.snapshot(ctx, binding.ProviderKind, binding.NativeRef)
-		if !snapshot.Found {
-			continue
-		}
-		desiredState := "idle"
-		if snapshot.Running {
-			desiredState = "running"
-		}
-		if err := o.hub.SyncObservedSessionState(
-			ctx, binding.MissionID, binding.SessionID, binding.Slot, desiredState,
-		); err != nil {
-			continue
-		}
-		if ctx.Err() != nil {
-			break
-		}
-		o.mu.Lock()
-		lastWatermark, hasBaseline := o.baselines[key]
-		if !hasBaseline {
-			// First sighting establishes a baseline only: historical replies
-			// are never backfilled into the group chat.
-			o.baselines[key] = snapshot.Watermark
-			o.mu.Unlock()
-			continue
-		}
-		o.mu.Unlock()
-		if snapshot.Watermark == "" || snapshot.Watermark == lastWatermark || (snapshot.Running && !snapshot.ReplyCompleted) {
-			continue
-		}
-		if o.dispatch != nil && o.dispatch.HasActiveDispatch(binding.MissionID, binding.Slot) {
-			continue
-		}
-		_, err := o.hub.PublishObservedTurnReport(ctx, core.ObservedTurnReportInput{
-			MissionID: binding.MissionID, SessionID: binding.SessionID, Slot: binding.Slot,
-			NativeRef: binding.NativeRef, Watermark: snapshot.Watermark, Summary: snapshot.FinalReply,
-		})
-		if err != nil {
-			continue
-		}
-		o.mu.Lock()
-		o.baselines[key] = snapshot.Watermark
-		o.mu.Unlock()
 	}
 	if ctx.Err() != nil {
 		return
@@ -206,6 +237,95 @@ func (o *Observer) poll(ctx context.Context) {
 		}
 	}
 	o.mu.Unlock()
+}
+
+// observeBinding applies the unified observation decision to one binding. It
+// performs the state mirror, the second dispatch-ownership check, publication
+// and baseline advancement in the same order for both polling and manual sync.
+func (o *Observer) observeBinding(ctx context.Context, binding core.ObservedSessionBinding, key bindingKey, source observationSource) (bool, error) {
+	dispatchActive := o.dispatch != nil && o.dispatch.HasActiveDispatch(binding.MissionID, binding.Slot)
+	var snapshot ObservedSnapshot
+	if !dispatchActive {
+		snapshot = o.resolver.snapshot(ctx, binding.ProviderKind, binding.NativeRef)
+	}
+	o.mu.Lock()
+	lastWatermark, hasBaseline := o.baselines[key]
+	o.mu.Unlock()
+	decision := decideObservation(observationInput{
+		source: source, hasBaseline: hasBaseline, lastWatermark: lastWatermark,
+		snapshot: snapshot, dispatchActive: dispatchActive,
+	})
+	if decision.Skip {
+		return false, nil
+	}
+	if err := o.hub.SyncObservedSessionState(
+		ctx, binding.MissionID, binding.SessionID, binding.Slot, decision.DesiredState,
+	); err != nil {
+		return false, err
+	}
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	if decision.Publish || decision.AdvanceBaseline {
+		// Re-check ownership after reading the provider and mirroring state: a
+		// local dispatch that starts in this window keeps the seat owned by the
+		// execution manager, so the observer must neither publish nor consume
+		// the watermark.
+		if o.dispatch != nil && o.dispatch.HasActiveDispatch(binding.MissionID, binding.Slot) {
+			return false, nil
+		}
+	}
+	published := false
+	if decision.Publish {
+		var err error
+		published, err = o.hub.PublishObservedTurnReport(ctx, core.ObservedTurnReportInput{
+			MissionID: binding.MissionID, SessionID: binding.SessionID, Slot: binding.Slot,
+			NativeRef: binding.NativeRef, Watermark: snapshot.Watermark,
+			Summary: snapshot.FinalReply, SilentPush: decision.SilentPush,
+		})
+		if err != nil {
+			return false, err
+		}
+	}
+	if decision.Publish && !published {
+		if hasBaseline {
+			// Publication was skipped even though the snapshot was publishable,
+			// for example because the write transaction observed a local
+			// ActiveTurnID or the mount changed before the write. Keep the old
+			// baseline so a later poll or sync retries the reply instead of
+			// permanently consuming an unpublished watermark. A durable-dedupe
+			// result with a lagging local baseline will be re-read on later
+			// passes; that extra read is preferable to dropping the reply.
+			return false, nil
+		}
+		// Without an existing baseline, a durable-dedupe result is the expected
+		// path for a publishable first-sight sync. If ownership flipped active
+		// in the meantime, leave the baseline unset too; otherwise fall through
+		// to establish the baseline below so historical replies are never
+		// replayed forever.
+		if o.dispatch != nil && o.dispatch.HasActiveDispatch(binding.MissionID, binding.Slot) {
+			return false, nil
+		}
+	}
+	if published && decision.DesiredState == "running" {
+		// PublishObservedTurnReport stores the session as idle. When the provider
+		// still reports a running summary with a finalized reply, restore the
+		// mirrored running state immediately so the interval until the next pass
+		// does not expose a transient idle state. The reply is already committed
+		// and its baseline advances below, so a failed best-effort mirror must
+		// not cause the reply to be retried.
+		if err := o.hub.SyncObservedSessionState(
+			ctx, binding.MissionID, binding.SessionID, binding.Slot, "running",
+		); err != nil && o.logger != nil {
+			o.logger.Printf("observer: restore running state after publish: %v", err)
+		}
+	}
+	if decision.AdvanceBaseline {
+		o.mu.Lock()
+		o.baselines[key] = decision.Baseline
+		o.mu.Unlock()
+	}
+	return published, nil
 }
 
 // SyncMissionNow immediately publishes the latest completed local reply of
@@ -247,46 +367,14 @@ func (o *Observer) SyncMissionNow(ctx context.Context, missionID string, onlySlo
 		if binding.SessionID == "" || binding.Slot == "" || binding.NativeRef == "" {
 			continue
 		}
-		if o.dispatch != nil && o.dispatch.HasActiveDispatch(binding.MissionID, binding.Slot) {
-			continue
-		}
-		snapshot := o.resolver.snapshot(ctx, binding.ProviderKind, binding.NativeRef)
-		if !snapshot.Found {
-			continue
-		}
-		desiredState := "idle"
-		if snapshot.Running {
-			desiredState = "running"
-		}
-		if err := o.hub.SyncObservedSessionState(
-			ctx, binding.MissionID, binding.SessionID, binding.Slot, desiredState,
-		); err != nil {
-			if firstErr == nil {
-				firstErr = err
-			}
-			continue
-		}
 		key := bindingKey{
 			missionID: binding.MissionID, slot: binding.Slot, nativeRef: binding.NativeRef,
 		}
-		if snapshot.Running || strings.TrimSpace(snapshot.FinalReply) == "" ||
-			strings.TrimSpace(snapshot.Watermark) == "" {
-			if snapshot.Watermark != "" {
-				o.mu.Lock()
-				o.baselines[key] = snapshot.Watermark
-				o.mu.Unlock()
-			}
-			continue
-		}
-		if o.dispatch != nil && o.dispatch.HasActiveDispatch(binding.MissionID, binding.Slot) {
-			continue
-		}
-		published, err := o.hub.PublishObservedTurnReport(ctx, core.ObservedTurnReportInput{
-			MissionID: binding.MissionID, SessionID: binding.SessionID, Slot: binding.Slot,
-			NativeRef: binding.NativeRef, Watermark: snapshot.Watermark,
-			Summary: snapshot.FinalReply, SilentPush: true,
-		})
+		published, err := o.observeBinding(ctx, binding, key, observationSourceSyncNow)
 		if err != nil {
+			if ctx.Err() != nil {
+				return synced, ctx.Err()
+			}
 			if firstErr == nil {
 				firstErr = err
 			}
@@ -295,9 +383,6 @@ func (o *Observer) SyncMissionNow(ctx context.Context, missionID string, onlySlo
 		if published {
 			synced++
 		}
-		o.mu.Lock()
-		o.baselines[key] = snapshot.Watermark
-		o.mu.Unlock()
 	}
 	return synced, firstErr
 }
@@ -307,7 +392,9 @@ func (o *Observer) SyncMissionNow(ctx context.Context, missionID string, onlySlo
 // the chat; only a committed completion may advance the baseline. It runs
 // while the manager still reports HasActiveDispatch=true, so it can advance
 // the baseline watermark for exactly the finished seat before polls resume
-// publication. Uncommitted completions return without touching baselines.
+// publication. Uncommitted completions (failed, cancelled, never started)
+// return without listing bindings or touching baselines, so a later poll can
+// still publish the native reply exactly once.
 func (o *Observer) OnDispatchFinished(missionID, slot, nativeRef string, committed bool) {
 	if o == nil || o.hub == nil || !committed {
 		return

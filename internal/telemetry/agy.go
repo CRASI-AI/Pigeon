@@ -71,7 +71,8 @@ func (p *AgyProvider) Snapshot(ctx context.Context) protocol.SessionTelemetry {
 }
 
 // SnapshotForSession evaluates only the brain directory whose session id (or
-// short reference) matches. It never writes to the brain directory.
+// uniquely matching short reference) matches. It never writes to the brain
+// directory.
 func (p *AgyProvider) SnapshotForSession(ctx context.Context, sessionID string) protocol.SessionTelemetry {
 	all := agyCandidatesForSession(p.dirs, sessionID)
 	return p.snapshotFromCandidates(ctx, limitCandidates(all, p.maxFiles),
@@ -122,7 +123,9 @@ func agyCandidatesForSession(dirs []string, sessionID string) []candidateFile {
 		}
 	}
 	sortCandidates(out)
-	return out
+	return filterSessionCandidates(out, sessionID, func(candidate candidateFile) string {
+		return filepath.Base(filepath.Dir(filepath.Dir(filepath.Dir(candidate.path))))
+	})
 }
 
 func (p *AgyProvider) snapshotFromCandidates(ctx context.Context, candidates []candidateFile, missingNote string) protocol.SessionTelemetry {

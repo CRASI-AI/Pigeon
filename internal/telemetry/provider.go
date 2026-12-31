@@ -57,17 +57,162 @@ func canonicalTelemetryProvider(name string) string {
 	}
 }
 
+// normalizeSessionRefText lowercases the reference for case-insensitive
+// identity comparisons, strips path components, then drops known file
+// suffixes so uppercase extensions such as ".JSONL" or ".ZSTD" are recognized.
+func normalizeSessionRefText(value string) string {
+	value = strings.ToLower(strings.TrimSpace(value))
+	if i := strings.LastIndexAny(value, `/\`); i >= 0 {
+		value = value[i+1:]
+	}
+	value = strings.TrimSuffix(value, ".jsonl")
+	value = strings.TrimSuffix(value, ".zstd")
+	return value
+}
+
+// extractSessionUUID returns the last complete UUID embedded in a reference or
+// candidate name (for example rollout-...-<uuid>.jsonl or session-<uuid>), or
+// "" when the value carries no complete UUID.
+func extractSessionUUID(value string) string {
+	value = normalizeSessionRefText(value)
+	if value == "" {
+		return ""
+	}
+	parts := strings.Split(value, "-")
+	for i := len(parts) - 1; i >= 4; i-- {
+		candidate := strings.Join(parts[i-4:i+1], "-")
+		if isUUID(candidate) {
+			return strings.ToLower(candidate)
+		}
+	}
+	return ""
+}
+
+type sessionRefQuery struct {
+	raw      string
+	uuid     string
+	shortRef string
+}
+
+func normalizeSessionQuery(sessionID string) sessionRefQuery {
+	raw := normalizeSessionRefText(sessionID)
+	if raw == "" {
+		return sessionRefQuery{}
+	}
+	return sessionRefQuery{
+		raw: raw, uuid: extractSessionUUID(raw),
+		shortRef: strings.ToLower(shortUUIDRef(raw)),
+	}
+}
+
+func sessionCandidateIdentity(text string) string {
+	normalized := normalizeSessionRefText(text)
+	if normalized == "" {
+		return ""
+	}
+	if uuid := extractSessionUUID(normalized); uuid != "" {
+		return "uuid:" + uuid
+	}
+	return "ref:" + normalized
+}
+
+// candidateMatchesSession reports whether one candidate name refers to the
+// requested session reference. A complete UUID (or a reference embedding one)
+// matches only the exact UUID identity; shorter references keep prefix/name
+// matching. Callers should filter a whole candidate set with
+// filterSessionCandidates so an ambiguous short reference is rejected.
 func candidateMatchesSession(text, sessionID string) bool {
-	id := strings.ToLower(strings.TrimSpace(sessionID))
-	if id == "" {
+	return sessionCandidateMatches(text, normalizeSessionQuery(sessionID))
+}
+
+func sessionCandidateMatches(text string, query sessionRefQuery) bool {
+	candidate := normalizeSessionRefText(text)
+	if candidate == "" || query.raw == "" {
 		return false
 	}
-	haystack := strings.ToLower(text)
-	if strings.Contains(haystack, id) {
+	candidateUUID := extractSessionUUID(candidate)
+	if query.uuid != "" {
+		return candidateUUID == query.uuid
+	}
+	if candidate == query.raw {
 		return true
 	}
-	short := strings.ToLower(shortUUIDRef(sessionID))
-	return len(short) >= 6 && strings.Contains(haystack, short)
+	return sessionCandidateLooseMatch(candidate, candidateUUID, query)
+}
+
+func sessionCandidateLooseMatch(candidate, candidateUUID string, query sessionRefQuery) bool {
+	if candidateUUID != "" && strings.HasPrefix(candidateUUID, query.raw) {
+		return true
+	}
+	if strings.Contains(candidate, query.raw) {
+		return true
+	}
+	return query.shortRef != "" && len(query.shortRef) >= 6 && query.shortRef != query.raw &&
+		strings.Contains(candidate, query.shortRef)
+}
+
+// filterSessionCandidates narrows candidates to those referring to sessionID
+// and enforces reference uniqueness:
+//   - a complete UUID requires an exact UUID identity match;
+//   - a non-UUID reference prefers exact normalized-name matches, then falls
+//     back to prefix/name matches, and keeps candidates only when every match
+//     resolves to exactly one session identity;
+//   - multiple files or roots for the same identity are all retained in their
+//     existing mtime order.
+//
+// An ambiguous short reference yields no candidates so callers report
+// unavailable instead of attributing another session's telemetry.
+func filterSessionCandidates(candidates []candidateFile, sessionID string, candidateText func(candidateFile) string) []candidateFile {
+	query := normalizeSessionQuery(sessionID)
+	if query.raw == "" {
+		return nil
+	}
+	type matchedCandidate struct {
+		file     candidateFile
+		identity string
+	}
+	exact := make([]matchedCandidate, 0, len(candidates))
+	loose := make([]matchedCandidate, 0, len(candidates))
+	for _, candidate := range candidates {
+		normalized := normalizeSessionRefText(candidateText(candidate))
+		if normalized == "" {
+			continue
+		}
+		candidateUUID := extractSessionUUID(normalized)
+		identity := sessionCandidateIdentity(normalized)
+		if query.uuid != "" {
+			if candidateUUID == query.uuid {
+				exact = append(exact, matchedCandidate{file: candidate, identity: identity})
+			}
+			continue
+		}
+		if normalized == query.raw {
+			exact = append(exact, matchedCandidate{file: candidate, identity: identity})
+			continue
+		}
+		if sessionCandidateLooseMatch(normalized, candidateUUID, query) {
+			loose = append(loose, matchedCandidate{file: candidate, identity: identity})
+		}
+	}
+	selected := exact
+	if len(selected) == 0 {
+		selected = loose
+	}
+	if len(selected) == 0 {
+		return nil
+	}
+	identities := make(map[string]struct{}, len(selected))
+	for _, match := range selected {
+		identities[match.identity] = struct{}{}
+	}
+	if len(identities) > 1 {
+		return nil
+	}
+	out := make([]candidateFile, 0, len(selected))
+	for _, match := range selected {
+		out = append(out, match.file)
+	}
+	return out
 }
 
 // SnapshotForSession attempts a read-only sample for one known native session
@@ -445,12 +590,10 @@ func firstTimeValue(m map[string]json.RawMessage, keys ...string) string {
 }
 
 func shortUUIDRef(value string) string {
-	value = strings.TrimSpace(value)
+	value = normalizeSessionRefText(value)
 	if value == "" {
 		return ""
 	}
-	value = strings.TrimSuffix(value, ".jsonl")
-	value = strings.TrimSuffix(value, ".zstd")
 	// Prefer the last UUID-shaped run in a filename or directory name.
 	parts := strings.Split(value, "-")
 	for i := len(parts) - 1; i >= 4; i-- {
