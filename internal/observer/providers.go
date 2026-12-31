@@ -9,7 +9,6 @@ import (
 	"errors"
 	"io"
 	"io/fs"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,17 +17,15 @@ import (
 	"sync"
 
 	"pigeon/internal/engine"
-
-	_ "modernc.org/sqlite"
+	"pigeon/internal/rosqlite"
 )
 
 const (
-	observedSQLiteSuffix = "mode=ro&immutable=1"
-	maxAgyScanBytes      = 16 << 20
-	maxAgyFullScanBytes  = 64 << 20
-	maxCodexScanBytes    = 16 << 20
-	maxCodexFirstLine    = 1 << 20
-	maxAgyFileBytes      = 256 << 20
+	maxAgyScanBytes     = 16 << 20
+	maxAgyFullScanBytes = 64 << 20
+	maxCodexScanBytes   = 16 << 20
+	maxCodexFirstLine   = 1 << 20
+	maxAgyFileBytes     = 256 << 20
 )
 
 // ObservedSnapshot is the provider-neutral result of reading one external
@@ -321,20 +318,7 @@ func lineNumberAtOffset(path string, offset int64) int {
 }
 
 func openObservedSQLite(path string) (*sql.DB, error) {
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return nil, err
-	}
-	dsn := (&url.URL{
-		Scheme: "file", Path: filepath.ToSlash(abs), RawQuery: observedSQLiteSuffix,
-	}).String()
-	db, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		return nil, err
-	}
-	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(1)
-	return db, nil
+	return rosqlite.OpenImmutable(path)
 }
 
 // --- Antigravity -----------------------------------------------------------

@@ -10,34 +10,15 @@ import (
 	"strings"
 	"time"
 
-	_ "modernc.org/sqlite"
+	"pigeon/internal/rosqlite"
 )
 
-const (
-	maxSQLiteRows        = 5000
-	readOnlySQLiteSuffix = "mode=ro&immutable=1"
-	sqliteDriverName     = "sqlite"
-)
+const maxSQLiteRows = 5000
 
 // --- Immutable SQLite helpers ---------------------------------------------
 
 func openImmutableSQLite(path string) (*sql.DB, error) {
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return nil, err
-	}
-	dsn := (&url.URL{
-		Scheme:   "file",
-		Path:     filepath.ToSlash(abs),
-		RawQuery: readOnlySQLiteSuffix,
-	}).String()
-	db, err := sql.Open(sqliteDriverName, dsn)
-	if err != nil {
-		return nil, err
-	}
-	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(1)
-	return db, nil
+	return rosqlite.OpenImmutable(path)
 }
 
 func tableColumns(ctx context.Context, db *sql.DB, table string) (map[string]bool, error) {

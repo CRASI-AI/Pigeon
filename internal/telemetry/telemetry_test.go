@@ -100,12 +100,14 @@ func TestAggregatorDefaultsTimeoutAndSnapshotsDoNotBlock(t *testing.T) {
 	}
 	p := newScriptedTelemetryProvider(protocol.SessionTelemetry{Status: protocol.TelemetryStatusOK})
 	agg := NewAggregator([]Entry{{Slot: "executor", ProviderName: "dsf", Provider: p}}, AggregatorOptions{})
-	if agg.timeout != 10*time.Second || agg.entries[0].timeout != 10*time.Second {
-		t.Fatalf("aggregator timeout = %v, entry timeout = %v; want 10s", agg.timeout, agg.entries[0].timeout)
+	engineConfig := agg.engine.Config()
+	engineEntries := agg.engine.Entries()
+	if engineConfig.Timeout != 10*time.Second || len(engineEntries) != 1 || engineEntries[0].ProviderName != "dsf" {
+		t.Fatalf("aggregator timeout = %v, entries = %+v; want 10s and one dsf entry", engineConfig.Timeout, engineEntries)
 	}
 	capped := NewAggregator([]Entry{{Slot: "executor", ProviderName: "dsf", Provider: p}}, AggregatorOptions{Timeout: time.Minute})
-	if capped.timeout != 15*time.Second {
-		t.Fatalf("timeout above the cap = %v, want 15s", capped.timeout)
+	if got := capped.engine.Config().Timeout; got != 15*time.Second {
+		t.Fatalf("timeout above the cap = %v, want 15s", got)
 	}
 
 	start := time.Now()

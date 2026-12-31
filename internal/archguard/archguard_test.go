@@ -233,17 +233,20 @@ func checkProtocolIsolation(files []parsedFile) []string {
 
 // checkObserverIsolation is the reusable read-only observer import guard. The
 // observer may read provider state through core/protocol/store, the engine
-// registry, SQLite and stdlib, but it must never reach executors, quota,
-// telemetry, MCP, the HTTP API, APNs or raw networking.
+// registry, the shared rosqlite opener and stdlib, but it must never reach
+// executors, quota, telemetry, MCP, the HTTP API, APNs or raw networking.
+// Production code must not import the SQLite driver directly: rosqlite owns it.
 func checkObserverIsolation(files []parsedFile) []string {
 	var violations []string
 	allowedInternal := map[string]bool{
 		"pigeon/internal/core":     true,
 		"pigeon/internal/engine":   true, // Wave 7b: engine is a zero-dependency leaf
 		"pigeon/internal/protocol": true,
+		"pigeon/internal/rosqlite": true, // Wave 7c: the single immutable read-only SQLite opener
 		"pigeon/internal/store":    true,
 	}
 	for _, f := range files {
+		isTest := strings.HasSuffix(filepath.ToSlash(f.path), "_test.go")
 		for _, imp := range f.f.Imports {
 			p := importPath(imp)
 			switch {
@@ -254,7 +257,11 @@ func checkObserverIsolation(files []parsedFile) []string {
 			case p == "net", p == "net/http", strings.HasPrefix(p, "net/http/"):
 				violations = append(violations, fmt.Sprintf("%s imports forbidden observer network package %q", f.path, p))
 			case p == "modernc.org/sqlite":
-				// allowed: read-only observation of provider SQLite stores
+				// Test fixtures may create local SQLite databases; production
+				// must reach SQLite only through internal/rosqlite.
+				if !isTest {
+					violations = append(violations, fmt.Sprintf("%s imports modernc.org/sqlite in production; observer must reach SQLite only through pigeon/internal/rosqlite", f.path))
+				}
 			case isStdlib(p):
 				// allowed: stdlib, including os/exec for zstd decompression
 			default:
@@ -265,18 +272,18 @@ func checkObserverIsolation(files []parsedFile) []string {
 	return violations
 }
 
-const observerImmutableSQLiteDSN = "mode=ro&immutable=1"
+const immutableSQLiteDSN = "mode=ro&immutable=1"
 
-// observerExprEnv holds the local assignments and named results of one
+// dsnExprEnv holds the local assignments and named results of one
 // function so the immutable-SQLite check can follow a DSN built from constants
 // or intermediate variables.
-type observerExprEnv struct {
+type dsnExprEnv struct {
 	local        map[string][]ast.Expr
 	namedResults []string
 }
 
-func buildObserverExprEnv(fd *ast.FuncDecl) *observerExprEnv {
-	env := &observerExprEnv{local: map[string][]ast.Expr{}}
+func buildDSNExprEnv(fd *ast.FuncDecl) *dsnExprEnv {
+	env := &dsnExprEnv{local: map[string][]ast.Expr{}}
 	if fd.Type != nil && fd.Type.Results != nil {
 		for _, field := range fd.Type.Results.List {
 			for _, name := range field.Names {
@@ -321,13 +328,13 @@ func buildObserverExprEnv(fd *ast.FuncDecl) *observerExprEnv {
 	return env
 }
 
-type observerSQLiteAnalyzer struct {
+type dsnAnalyzer struct {
 	packageDefs map[string][]ast.Expr
 	funcs       map[string]*ast.FuncDecl
 }
 
-func newObserverSQLiteAnalyzer(files []parsedFile) *observerSQLiteAnalyzer {
-	a := &observerSQLiteAnalyzer{
+func newDSNAnalyzer(files []parsedFile) *dsnAnalyzer {
+	a := &dsnAnalyzer{
 		packageDefs: map[string][]ast.Expr{},
 		funcs:       map[string]*ast.FuncDecl{},
 	}
@@ -366,7 +373,7 @@ func newObserverSQLiteAnalyzer(files []parsedFile) *observerSQLiteAnalyzer {
 // immutable read-only suffix, following local variables, package constants and
 // same-package helper functions. A plain path or any unresolved identifier
 // fails closed.
-func (a *observerSQLiteAnalyzer) exprGuaranteesImmutable(e ast.Expr, env *observerExprEnv, visiting map[string]bool) bool {
+func (a *dsnAnalyzer) exprGuaranteesImmutable(e ast.Expr, env *dsnExprEnv, visiting map[string]bool) bool {
 	if e == nil {
 		return false
 	}
@@ -376,7 +383,7 @@ func (a *observerSQLiteAnalyzer) exprGuaranteesImmutable(e ast.Expr, env *observ
 			return false
 		}
 		s, err := strconv.Unquote(x.Value)
-		return err == nil && strings.Contains(s, observerImmutableSQLiteDSN)
+		return err == nil && strings.Contains(s, immutableSQLiteDSN)
 	case *ast.Ident:
 		if x.Name == "_" {
 			return false
@@ -459,7 +466,7 @@ func (a *observerSQLiteAnalyzer) exprGuaranteesImmutable(e ast.Expr, env *observ
 
 // functionReturnsImmutable follows same-package helper calls used to build a
 // DSN, so moving the DSN assembly into a helper does not weaken the guard.
-func (a *observerSQLiteAnalyzer) functionReturnsImmutable(name string, visiting map[string]bool) bool {
+func (a *dsnAnalyzer) functionReturnsImmutable(name string, visiting map[string]bool) bool {
 	fd, ok := a.funcs[name]
 	if !ok || fd.Body == nil {
 		return false
@@ -470,7 +477,7 @@ func (a *observerSQLiteAnalyzer) functionReturnsImmutable(name string, visiting 
 	}
 	visiting[key] = true
 	defer delete(visiting, key)
-	env := buildObserverExprEnv(fd)
+	env := buildDSNExprEnv(fd)
 	found := false
 	allReturnsSafe := true
 	ast.Inspect(fd.Body, func(n ast.Node) bool {
@@ -499,52 +506,49 @@ func (a *observerSQLiteAnalyzer) functionReturnsImmutable(name string, visiting 
 	return found && allReturnsSafe
 }
 
-// checkObserverImmutableSQLite audits every production sql.Open call in the
-// aggregated observer package. Each DSN must resolve to the read-only
-// mode=ro&immutable=1 suffix; any second, non-immutable open anywhere fails,
-// and the guard is independent of which observer file owns the helper.
-func checkObserverImmutableSQLite(files []parsedFile) []string {
+// checkSQLiteDelegation audits one package that must reach SQLite only
+// through internal/rosqlite. Production code may keep database/sql for handle
+// types, but it must not call sql.Open or sql.OpenDB directly, must not import
+// the SQLite driver, and must keep the expected unexported helper whose body
+// delegates to rosqlite.OpenImmutable. The guard fails closed when that
+// delegation disappears.
+func checkSQLiteDelegation(owner string, files []parsedFile, requiredHelper string) []string {
+	const rosqlitePath = "pigeon/internal/rosqlite"
 	var violations []string
-	analyzer := newObserverSQLiteAnalyzer(files)
-	openCount := 0
-	checkOpen := func(path string, call *ast.CallExpr, env *observerExprEnv) {
-		driverOK := false
-		if len(call.Args) >= 1 {
-			if lit, ok := call.Args[0].(*ast.BasicLit); ok && lit.Kind == token.STRING {
-				if driver, err := strconv.Unquote(lit.Value); err == nil && driver == "sqlite" {
-					driverOK = true
-				}
-			}
-		}
-		if !driverOK {
-			violations = append(violations, fmt.Sprintf("%s: observer sql.Open must use the literal \"sqlite\" driver", path))
-		}
-		if len(call.Args) < 2 || !analyzer.exprGuaranteesImmutable(call.Args[1], env, map[string]bool{}) {
-			violations = append(violations, fmt.Sprintf("%s: observer sql.Open DSN must use %s", path, observerImmutableSQLiteDSN))
-		}
-	}
+	foundImport := false
+	delegateCalls := 0
+	helperFound := false
+	helperDelegateCalls := 0
 	for _, f := range files {
 		if strings.HasSuffix(filepath.ToSlash(f.path), "_test.go") {
 			continue
 		}
 		sqlAliases := map[string]bool{}
+		rosqliteAliases := map[string]bool{}
 		for _, imp := range f.f.Imports {
-			if importPath(imp) != "database/sql" {
-				continue
-			}
+			p := importPath(imp)
 			alias := importAlias(imp)
-			if alias == "." {
-				violations = append(violations, fmt.Sprintf("%s dot-imports database/sql; the read-only SQLite audit requires an explicit sql alias", f.path))
-				continue
-			}
-			if alias != "_" {
-				sqlAliases[alias] = true
+			switch p {
+			case "modernc.org/sqlite":
+				violations = append(violations, fmt.Sprintf("%s: production %s must not import the SQLite driver directly; %s owns it", f.path, owner, rosqlitePath))
+			case "database/sql":
+				if alias == "." {
+					violations = append(violations, fmt.Sprintf("%s dot-imports database/sql; the %s SQLite delegation audit requires an explicit sql alias", f.path, owner))
+					continue
+				}
+				if alias != "_" {
+					sqlAliases[alias] = true
+				}
+			case rosqlitePath:
+				foundImport = true
+				if alias == "." || alias == "_" {
+					violations = append(violations, fmt.Sprintf("%s imports %s as %q; the %s SQLite delegation audit requires a named rosqlite alias", f.path, rosqlitePath, alias, owner))
+					continue
+				}
+				rosqliteAliases[alias] = true
 			}
 		}
-		findOpens := func(node ast.Node, env *observerExprEnv) {
-			if len(sqlAliases) == 0 {
-				return
-			}
+		scan := func(node ast.Node, fnName string) {
 			ast.Inspect(node, func(n ast.Node) bool {
 				call, ok := n.(*ast.CallExpr)
 				if !ok {
@@ -555,19 +559,386 @@ func checkObserverImmutableSQLite(files []parsedFile) []string {
 					return true
 				}
 				id, ok := sel.X.(*ast.Ident)
-				if !ok || !sqlAliases[id.Name] {
+				if !ok {
 					return true
 				}
-				if sel.Sel.Name == "OpenDB" {
-					openCount++
-					violations = append(violations, fmt.Sprintf("%s: observer must use sql.Open with the immutable DSN, not sql.OpenDB", f.path))
-					return true
+				if sqlAliases[id.Name] {
+					switch sel.Sel.Name {
+					case "Open":
+						violations = append(violations, fmt.Sprintf("%s: %s production must not call sql.Open directly; delegate to rosqlite.OpenImmutable", f.path, owner))
+					case "OpenDB":
+						violations = append(violations, fmt.Sprintf("%s: %s production must not call sql.OpenDB; delegate to rosqlite.OpenImmutable", f.path, owner))
+					}
 				}
-				if sel.Sel.Name != "Open" {
-					return true
+				if rosqliteAliases[id.Name] && sel.Sel.Name == "OpenImmutable" {
+					delegateCalls++
+					if fnName == requiredHelper {
+						helperDelegateCalls++
+					}
 				}
-				openCount++
-				checkOpen(f.path, call, env)
+				return true
+			})
+		}
+		for _, decl := range f.f.Decls {
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				if d.Body == nil {
+					continue
+				}
+				if d.Recv == nil && d.Name.Name == requiredHelper {
+					helperFound = true
+					if d.Name.IsExported() {
+						violations = append(violations, fmt.Sprintf("%s: %s helper %s must stay unexported", f.path, owner, requiredHelper))
+					}
+					checkSQLiteOpenHelperSignature(f.path, owner, d, sqlAliases, &violations)
+				}
+				scan(d.Body, d.Name.Name)
+			case *ast.GenDecl:
+				if d.Tok != token.VAR {
+					continue
+				}
+				for _, spec := range d.Specs {
+					vs, ok := spec.(*ast.ValueSpec)
+					if !ok {
+						continue
+					}
+					for _, v := range vs.Values {
+						scan(v, "")
+					}
+				}
+			}
+		}
+	}
+	if !foundImport {
+		violations = append(violations, fmt.Sprintf("internal/%s production does not import %s; SQLite access must delegate to the shared read-only opener", owner, rosqlitePath))
+	}
+	if delegateCalls == 0 {
+		violations = append(violations, fmt.Sprintf("internal/%s production has no rosqlite.OpenImmutable call; the SQLite delegation guard would be vacuous", owner))
+	}
+	if requiredHelper != "" {
+		if !helperFound {
+			violations = append(violations, fmt.Sprintf("internal/%s production is missing the %s helper", owner, requiredHelper))
+		} else if helperDelegateCalls == 0 {
+			violations = append(violations, fmt.Sprintf("internal/%s helper %s does not delegate to rosqlite.OpenImmutable", owner, requiredHelper))
+		}
+	}
+	return violations
+}
+
+// flattenFieldTypes expands a parameter/result field list into one type per
+// declared name so helper signatures can be audited without source strings.
+func flattenFieldTypes(fields *ast.FieldList) []ast.Expr {
+	if fields == nil {
+		return nil
+	}
+	var out []ast.Expr
+	for _, field := range fields.List {
+		n := len(field.Names)
+		if n == 0 {
+			n = 1
+		}
+		for i := 0; i < n; i++ {
+			out = append(out, field.Type)
+		}
+	}
+	return out
+}
+
+func sqlDBResultType(expr ast.Expr, sqlAliases map[string]bool) bool {
+	star, ok := expr.(*ast.StarExpr)
+	if !ok {
+		return false
+	}
+	sel, ok := star.X.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "DB" {
+		return false
+	}
+	id, ok := sel.X.(*ast.Ident)
+	return ok && sqlAliases[id.Name]
+}
+
+func isErrorType(expr ast.Expr) bool {
+	id, ok := expr.(*ast.Ident)
+	return ok && id.Name == "error"
+}
+
+// checkSQLiteOpenHelperSignature keeps the shared SQLite helpers on the
+// frozen func(path string) (*sql.DB, error) shape.
+func checkSQLiteOpenHelperSignature(path, owner string, d *ast.FuncDecl, sqlAliases map[string]bool, violations *[]string) {
+	params := flattenFieldTypes(d.Type.Params)
+	if len(params) != 1 {
+		*violations = append(*violations, fmt.Sprintf("%s: %s helper %s has %d parameters, want exactly one string path", path, owner, d.Name.Name, len(params)))
+	}
+	for _, p := range params {
+		if id, ok := p.(*ast.Ident); !ok || id.Name != "string" {
+			*violations = append(*violations, fmt.Sprintf("%s: %s helper %s parameters must be a single string path", path, owner, d.Name.Name))
+		}
+	}
+	results := flattenFieldTypes(d.Type.Results)
+	if len(results) != 2 || !sqlDBResultType(results[0], sqlAliases) || !isErrorType(results[1]) {
+		*violations = append(*violations, fmt.Sprintf("%s: %s helper %s must return (*sql.DB, error)", path, owner, d.Name.Name))
+	}
+}
+
+var rosqliteAllowedImports = map[string]bool{
+	"database/sql":       true,
+	"net/url":            true,
+	"path/filepath":      true,
+	"modernc.org/sqlite": true,
+}
+
+var sqlWriteKeywordRE = regexp.MustCompile(`(?i)\b(INSERT\s+INTO|UPDATE|DELETE\s+FROM|CREATE\s+TABLE|DROP\s+TABLE|ALTER\s+TABLE|REPLACE\s+INTO|ATTACH|DETACH|VACUUM)\b`)
+
+func isIntLiteral(expr ast.Expr, want int64) bool {
+	lit, ok := expr.(*ast.BasicLit)
+	if !ok || lit.Kind != token.INT {
+		return false
+	}
+	n, err := strconv.ParseInt(lit.Value, 0, 64)
+	return err == nil && n == want
+}
+
+// checkOpenImmutableSignature enforces the frozen single exported API:
+// func OpenImmutable(path string) (*sql.DB, error). Extra parameters (such as
+// a caller-supplied DSN) or a different result shape fail closed.
+func checkOpenImmutableSignature(path string, d *ast.FuncDecl, sqlAliases map[string]bool, violations *[]string) {
+	if d.Type.TypeParams != nil && len(d.Type.TypeParams.List) > 0 {
+		*violations = append(*violations, fmt.Sprintf("%s: OpenImmutable must not be generic", path))
+	}
+	params := flattenFieldTypes(d.Type.Params)
+	if len(params) != 1 {
+		*violations = append(*violations, fmt.Sprintf("%s: OpenImmutable has %d parameters, want exactly one string path", path, len(params)))
+	}
+	paramName := ""
+	if d.Type.Params != nil && len(d.Type.Params.List) == 1 && len(d.Type.Params.List[0].Names) == 1 {
+		paramName = d.Type.Params.List[0].Names[0].Name
+	}
+	if paramName != "path" {
+		*violations = append(*violations, fmt.Sprintf("%s: OpenImmutable must take a filesystem path named path, not %q", path, paramName))
+	}
+	for _, p := range params {
+		if id, ok := p.(*ast.Ident); !ok || id.Name != "string" {
+			*violations = append(*violations, fmt.Sprintf("%s: OpenImmutable parameters must be a single string path", path))
+		}
+	}
+	results := flattenFieldTypes(d.Type.Results)
+	if len(results) != 2 || !sqlDBResultType(results[0], sqlAliases) || !isErrorType(results[1]) {
+		*violations = append(*violations, fmt.Sprintf("%s: OpenImmutable must return (*sql.DB, error)", path))
+	}
+}
+
+// checkRosqliteBoundary audits internal/rosqlite: it is the single immutable,
+// read-only SQLite opener. Production may import only stdlib plus
+// modernc.org/sqlite, may export only OpenImmutable, must contain exactly one
+// sql.Open with the literal "sqlite" driver whose DSN resolves to the
+// mode=ro&immutable=1 literal, must pin both connection limits to 1, must not
+// use sql.OpenDB, and must not contain a SQL write keyword.
+func checkRosqliteBoundary(files []parsedFile) []string {
+	var violations []string
+	analyzer := newDSNAnalyzer(files)
+	production := 0
+	exportedOpenImmutable := 0
+	sqlOpenSites := 0
+	driverSites := 0
+	sqlOpenDBSites := 0
+	rawQuerySites := 0
+	maxOpenSites := 0
+	maxIdleSites := 0
+	for _, f := range files {
+		if strings.HasSuffix(filepath.ToSlash(f.path), "_test.go") {
+			continue
+		}
+		production++
+		sqlAliases := map[string]bool{}
+		driverImported := false
+		for _, imp := range f.f.Imports {
+			p := importPath(imp)
+			alias := importAlias(imp)
+			if !rosqliteAllowedImports[p] {
+				violations = append(violations, fmt.Sprintf("%s imports forbidden rosqlite dependency %q; rosqlite is a read-only SQLite leaf", f.path, p))
+				continue
+			}
+			switch p {
+			case "database/sql":
+				if alias == "." {
+					violations = append(violations, fmt.Sprintf("%s dot-imports database/sql; the rosqlite audit requires an explicit sql alias", f.path))
+					continue
+				}
+				if alias != "_" {
+					sqlAliases[alias] = true
+				}
+			case "modernc.org/sqlite":
+				if alias != "_" {
+					violations = append(violations, fmt.Sprintf("%s must bind modernc.org/sqlite as a driver-only blank import", f.path))
+				}
+				driverImported = true
+			}
+		}
+		if !driverImported {
+			violations = append(violations, fmt.Sprintf("%s does not import the modernc.org/sqlite driver", f.path))
+		}
+		if len(sqlAliases) == 0 {
+			violations = append(violations, fmt.Sprintf("%s does not import database/sql with an explicit alias", f.path))
+		}
+		for _, decl := range f.f.Decls {
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				if d.Recv != nil {
+					if d.Name.IsExported() {
+						violations = append(violations, fmt.Sprintf("%s exports method %s; rosqlite may export only OpenImmutable", f.path, d.Name.Name))
+					}
+					continue
+				}
+				if d.Name.Name == "OpenImmutable" {
+					exportedOpenImmutable++
+					checkOpenImmutableSignature(f.path, d, sqlAliases, &violations)
+				} else if d.Name.IsExported() {
+					violations = append(violations, fmt.Sprintf("%s exports function %s; rosqlite may export only OpenImmutable", f.path, d.Name.Name))
+				}
+			case *ast.GenDecl:
+				for _, spec := range d.Specs {
+					switch s := spec.(type) {
+					case *ast.TypeSpec:
+						if s.Name.IsExported() {
+							violations = append(violations, fmt.Sprintf("%s exports type %s; rosqlite may export only OpenImmutable", f.path, s.Name.Name))
+						}
+					case *ast.ValueSpec:
+						for _, name := range s.Names {
+							if name.IsExported() {
+								violations = append(violations, fmt.Sprintf("%s exports %s %s; rosqlite may export only OpenImmutable", f.path, d.Tok.String(), name.Name))
+							}
+						}
+					}
+				}
+			}
+		}
+		if m := sqlWriteKeywordRE.Find(f.src); m != nil {
+			violations = append(violations, fmt.Sprintf("%s contains forbidden SQL write keyword %q; rosqlite is read-only", f.path, m))
+		}
+		dbHandles := map[string]bool{}
+		inspect := func(node ast.Node, env *dsnExprEnv) {
+			ast.Inspect(node, func(n ast.Node) bool {
+				switch x := n.(type) {
+				case *ast.AssignStmt:
+					for i, rhs := range x.Rhs {
+						call, ok := rhs.(*ast.CallExpr)
+						if !ok {
+							continue
+						}
+						sel, ok := call.Fun.(*ast.SelectorExpr)
+						if !ok || sel.Sel.Name != "Open" {
+							continue
+						}
+						id, ok := sel.X.(*ast.Ident)
+						if !ok || !sqlAliases[id.Name] {
+							continue
+						}
+						idx := i
+						if len(x.Rhs) == 1 {
+							// db, err := sql.Open(...): the handle is the first result.
+							idx = 0
+						}
+						if idx < len(x.Lhs) {
+							if lhs, ok := x.Lhs[idx].(*ast.Ident); ok && lhs.Name != "_" {
+								dbHandles[lhs.Name] = true
+							}
+						}
+					}
+				case *ast.ValueSpec:
+					for i, value := range x.Values {
+						call, ok := value.(*ast.CallExpr)
+						if !ok {
+							continue
+						}
+						sel, ok := call.Fun.(*ast.SelectorExpr)
+						if !ok || sel.Sel.Name != "Open" {
+							continue
+						}
+						id, ok := sel.X.(*ast.Ident)
+						if !ok || !sqlAliases[id.Name] {
+							continue
+						}
+						if i < len(x.Names) && x.Names[i].Name != "_" {
+							dbHandles[x.Names[i].Name] = true
+						}
+					}
+				case *ast.BasicLit:
+					if x.Kind != token.STRING {
+						return true
+					}
+					s, err := strconv.Unquote(x.Value)
+					if err != nil {
+						return true
+					}
+					if (strings.Contains(s, "mode=") || strings.Contains(s, "immutable=")) && s != immutableSQLiteDSN {
+						violations = append(violations, fmt.Sprintf("%s contains non-immutable mode/immutable literal %q; only %s is allowed", f.path, s, immutableSQLiteDSN))
+					}
+				case *ast.KeyValueExpr:
+					key, ok := x.Key.(*ast.Ident)
+					if !ok || key.Name != "RawQuery" {
+						return true
+					}
+					rawQuerySites++
+					lit, ok := x.Value.(*ast.BasicLit)
+					if !ok || lit.Kind != token.STRING {
+						violations = append(violations, fmt.Sprintf("%s: url.URL RawQuery must be the literal %q", f.path, immutableSQLiteDSN))
+						return true
+					}
+					s, err := strconv.Unquote(lit.Value)
+					if err != nil || s != immutableSQLiteDSN {
+						violations = append(violations, fmt.Sprintf("%s: url.URL RawQuery = %q, want %q", f.path, s, immutableSQLiteDSN))
+					}
+				case *ast.CallExpr:
+					sel, ok := x.Fun.(*ast.SelectorExpr)
+					if !ok {
+						return true
+					}
+					id, ok := sel.X.(*ast.Ident)
+					if !ok {
+						return true
+					}
+					switch {
+					case sqlAliases[id.Name] && sel.Sel.Name == "Open":
+						sqlOpenSites++
+						driverOK := false
+						if len(x.Args) >= 1 {
+							if lit, ok := x.Args[0].(*ast.BasicLit); ok && lit.Kind == token.STRING {
+								if driver, err := strconv.Unquote(lit.Value); err == nil && driver == "sqlite" {
+									driverOK = true
+								}
+							}
+						}
+						if driverOK {
+							driverSites++
+						} else {
+							violations = append(violations, fmt.Sprintf("%s: sql.Open must use the literal \"sqlite\" driver", f.path))
+						}
+						if len(x.Args) < 2 || !analyzer.exprGuaranteesImmutable(x.Args[1], env, map[string]bool{}) {
+							violations = append(violations, fmt.Sprintf("%s: sql.Open DSN must resolve to %s", f.path, immutableSQLiteDSN))
+						}
+					case sqlAliases[id.Name] && sel.Sel.Name == "OpenDB":
+						sqlOpenDBSites++
+						violations = append(violations, fmt.Sprintf("%s: rosqlite must not use sql.OpenDB", f.path))
+					case sel.Sel.Name == "SetMaxOpenConns":
+						if !dbHandles[id.Name] {
+							violations = append(violations, fmt.Sprintf("%s: SetMaxOpenConns must be called on the handle returned by sql.Open", f.path))
+						}
+						if len(x.Args) == 1 && isIntLiteral(x.Args[0], 1) {
+							maxOpenSites++
+						} else {
+							violations = append(violations, fmt.Sprintf("%s: SetMaxOpenConns must be called with the literal 1", f.path))
+						}
+					case sel.Sel.Name == "SetMaxIdleConns":
+						if !dbHandles[id.Name] {
+							violations = append(violations, fmt.Sprintf("%s: SetMaxIdleConns must be called on the handle returned by sql.Open", f.path))
+						}
+						if len(x.Args) == 1 && isIntLiteral(x.Args[0], 1) {
+							maxIdleSites++
+						} else {
+							violations = append(violations, fmt.Sprintf("%s: SetMaxIdleConns must be called with the literal 1", f.path))
+						}
+					}
+				}
 				return true
 			})
 		}
@@ -575,7 +946,7 @@ func checkObserverImmutableSQLite(files []parsedFile) []string {
 			switch d := decl.(type) {
 			case *ast.FuncDecl:
 				if d.Body != nil {
-					findOpens(d.Body, buildObserverExprEnv(d))
+					inspect(d.Body, buildDSNExprEnv(d))
 				}
 			case *ast.GenDecl:
 				if d.Tok != token.VAR {
@@ -587,22 +958,128 @@ func checkObserverImmutableSQLite(files []parsedFile) []string {
 						continue
 					}
 					for _, v := range vs.Values {
-						findOpens(v, &observerExprEnv{local: map[string][]ast.Expr{}})
+						inspect(v, &dsnExprEnv{local: map[string][]ast.Expr{}})
 					}
 				}
 			}
 		}
 	}
-	if openCount == 0 {
-		violations = append(violations, "internal/observer production has no sql.Open call to audit; the read-only SQLite guard would be vacuous")
+	if production == 0 {
+		violations = append(violations, "internal/rosqlite production has no Go files; the read-only SQLite guard would be vacuous")
+	}
+	if exportedOpenImmutable != 1 {
+		violations = append(violations, fmt.Sprintf("internal/rosqlite declares OpenImmutable %d times, want exactly one", exportedOpenImmutable))
+	}
+	if sqlOpenSites != 1 {
+		violations = append(violations, fmt.Sprintf("internal/rosqlite has %d sql.Open calls, want exactly one", sqlOpenSites))
+	}
+	if driverSites != 1 {
+		violations = append(violations, fmt.Sprintf("internal/rosqlite has %d sql.Open sites with the literal \"sqlite\" driver, want exactly one", driverSites))
+	}
+	if sqlOpenDBSites != 0 {
+		violations = append(violations, fmt.Sprintf("internal/rosqlite has %d sql.OpenDB calls, want none", sqlOpenDBSites))
+	}
+	if rawQuerySites != 1 {
+		violations = append(violations, fmt.Sprintf("internal/rosqlite has %d url.URL RawQuery sites, want exactly one using %s", rawQuerySites, immutableSQLiteDSN))
+	}
+	if maxOpenSites != 1 {
+		violations = append(violations, fmt.Sprintf("internal/rosqlite has %d SetMaxOpenConns(1) calls, want exactly one", maxOpenSites))
+	}
+	if maxIdleSites != 1 {
+		violations = append(violations, fmt.Sprintf("internal/rosqlite has %d SetMaxIdleConns(1) calls, want exactly one", maxIdleSites))
+	}
+	return violations
+}
+
+var pollcacheAllowedImports = map[string]bool{"context": true, "sync": true, "time": true}
+
+// checkPollcacheBoundary audits the shared cache engine as a stdlib-only leaf
+// restricted to context, sync and time.
+func checkPollcacheBoundary(files []parsedFile) []string {
+	var violations []string
+	production := 0
+	used := map[string]int{}
+	for _, f := range files {
+		if strings.HasSuffix(filepath.ToSlash(f.path), "_test.go") {
+			continue
+		}
+		production++
+		for _, imp := range f.f.Imports {
+			p := importPath(imp)
+			if strings.HasPrefix(p, "pigeon/") {
+				violations = append(violations, fmt.Sprintf("%s imports pigeon package %q; pollcache must stay a stdlib-only leaf", f.path, p))
+				continue
+			}
+			if !isStdlib(p) {
+				violations = append(violations, fmt.Sprintf("%s imports non-stdlib package %q; pollcache must stay a stdlib-only leaf", f.path, p))
+				continue
+			}
+			if !pollcacheAllowedImports[p] {
+				violations = append(violations, fmt.Sprintf("%s imports %q; pollcache production may import only context, sync and time", f.path, p))
+				continue
+			}
+			used[p]++
+		}
+	}
+	if production == 0 {
+		violations = append(violations, "internal/pollcache production has no Go files; the stdlib-only guard would be vacuous")
+	}
+	for _, p := range []string{"context", "sync", "time"} {
+		if used[p] == 0 {
+			violations = append(violations, fmt.Sprintf("internal/pollcache production does not import %q; the frozen engine surface expects context, sync and time", p))
+		}
+	}
+	return violations
+}
+
+// checkPollcacheImporters rejects the engine-neutral and transport-adjacent
+// packages that must never grow a dependency on the shared poll cache.
+func checkPollcacheImporters(files []parsedFile) []string {
+	var violations []string
+	for _, f := range files {
+		for _, imp := range f.f.Imports {
+			p := importPath(imp)
+			if p == "pigeon/internal/pollcache" || strings.HasPrefix(p, "pigeon/internal/pollcache/") {
+				violations = append(violations, fmt.Sprintf("%s imports forbidden pollcache dependency %q; only quota and telemetry may use the shared cache engine", f.path, p))
+			}
+		}
 	}
 	return violations
 }
 
 const quotaHTTPClientFile = "internal/quota/http_client.go"
 
+// checkTelemetryIsolation is the reusable telemetry import guard. Telemetry
+// stays a stdlib leaf over protocol, the engine registry and the shared
+// pollcache engine; it may never reach quota, persistence or transport.
+func checkTelemetryIsolation(files []parsedFile) []string {
+	var violations []string
+	for _, f := range files {
+		for _, imp := range f.f.Imports {
+			p := importPath(imp)
+			if strings.HasPrefix(p, "pigeon/") {
+				switch p {
+				case "pigeon/internal/protocol", "pigeon/internal/engine", "pigeon/internal/pollcache":
+				default:
+					violations = append(violations, fmt.Sprintf("%s imports forbidden telemetry dependency %q", f.path, p))
+				}
+				continue
+			}
+			if !isStdlib(p) {
+				violations = append(violations, fmt.Sprintf("%s imports external package %q; telemetry is zero-dependency", f.path, p))
+			}
+			switch p {
+			case "net/http", "database/sql":
+				violations = append(violations, fmt.Sprintf("%s imports network/database package %q", f.path, p))
+			}
+		}
+	}
+	return violations
+}
+
 // checkQuotaBoundary is the reusable quota isolation guard. Quota stays a
-// stdlib+protocol leaf; the bounded read-only HTTP client in
+// stdlib leaf over protocol and the shared pollcache engine; the bounded
+// read-only HTTP client in
 // internal/quota/http_client.go is the only place allowed to import net/http,
 // and no quota file may construct a server, listen, or use raw net.
 func checkQuotaBoundary(files []parsedFile) []string {
@@ -617,7 +1094,7 @@ func checkQuotaBoundary(files []parsedFile) []string {
 			p := importPath(imp)
 			alias := importAlias(imp)
 			if strings.HasPrefix(p, "pigeon/") {
-				if p != "pigeon/internal/protocol" {
+				if p != "pigeon/internal/protocol" && p != "pigeon/internal/pollcache" {
 					violations = append(violations, fmt.Sprintf("%s imports forbidden quota dependency %q", f.path, p))
 				}
 				continue
@@ -777,9 +1254,9 @@ func TestProtocolBoundaryIsPureAndEngineNeutral(t *testing.T) {
 // TestObserverBoundaryIsReadOnlyAndIsolated guards the external-session
 // observer package as a whole rather than a fixed file path. All observer
 // files must stay clear of executor/quota/telemetry/MCP/HTTP/APNs coupling,
-// and every production SQLite open path must use the read-only immutable DSN.
-// Moving openObservedSQLite to another observer file must not weaken or break
-// this guard.
+// production must not open SQLite directly, and openObservedSQLite must keep
+// delegating to the shared immutable rosqlite opener. Moving the helper to
+// another observer file must not weaken or break this guard.
 func TestObserverBoundaryIsReadOnlyAndIsolated(t *testing.T) {
 	root := rootDir(t)
 	files := loadGoFiles(t, root, "internal/observer", false, true)
@@ -789,7 +1266,7 @@ func TestObserverBoundaryIsReadOnlyAndIsolated(t *testing.T) {
 	for _, v := range checkObserverIsolation(files) {
 		t.Error(v)
 	}
-	for _, v := range checkObserverImmutableSQLite(files) {
+	for _, v := range checkSQLiteDelegation("observer", files, "openObservedSQLite") {
 		t.Error(v)
 	}
 }
@@ -986,6 +1463,8 @@ func TestMCPIsStatelessAndDoesNotWriteLogsToStdout(t *testing.T) {
 			dep == "pigeon/internal/telemetry" || strings.HasPrefix(dep, "pigeon/internal/telemetry/"),
 			dep == "pigeon/internal/adapter" || strings.HasPrefix(dep, "pigeon/internal/adapter/"),
 			dep == "pigeon/internal/discovery" || strings.HasPrefix(dep, "pigeon/internal/discovery/"),
+			dep == "pigeon/internal/pollcache" || strings.HasPrefix(dep, "pigeon/internal/pollcache/"),
+			dep == "pigeon/internal/rosqlite" || strings.HasPrefix(dep, "pigeon/internal/rosqlite/"),
 			dep == "pigeon/internal/uds",
 			dep == "github.com/coder/websocket" || strings.HasPrefix(dep, "github.com/coder/websocket/"),
 			dep == "modernc.org/sqlite" || strings.HasPrefix(dep, "modernc.org/sqlite/"):
@@ -1228,9 +1707,10 @@ func swiftViewSurfaceSource(t *testing.T, root, relDir string, viewNames, fileNa
 	return b.String()
 }
 
-// The quota package is a read-only leaf: stdlib plus protocol only. It can
-// never read the group chat, ledger, workspace or capability-token state,
-// and its Provider interface stays a single Snapshot method.
+// The quota package is a read-only leaf: stdlib plus protocol and the shared
+// pollcache engine. It can never read the group chat, ledger, workspace or
+// capability-token state, and its Provider interface stays a single Snapshot
+// method.
 func TestQuotaBoundaryIsReadOnlyAndIsolated(t *testing.T) {
 	root := rootDir(t)
 	files := loadGoFiles(t, root, "internal/quota", false, true)
@@ -1288,8 +1768,9 @@ func TestQuotaBoundaryIsReadOnlyAndIsolated(t *testing.T) {
 	}
 }
 
-// The telemetry package is a read-only leaf: stdlib plus protocol only. It
-// can never reach quota, the group chat, the ledger or a database, and its
+// The telemetry package is a read-only leaf: stdlib plus protocol, the engine
+// registry and the shared pollcache engine. It can never reach quota, the
+// group chat, the ledger or a database, and its
 // only Provider method is Snapshot(ctx) called from the background refresh.
 func TestTelemetryBoundaryIsReadOnlyAndIsolated(t *testing.T) {
 	root := rootDir(t)
@@ -1297,27 +1778,12 @@ func TestTelemetryBoundaryIsReadOnlyAndIsolated(t *testing.T) {
 	if len(files) == 0 {
 		t.Fatal("no internal/telemetry files found")
 	}
+	for _, v := range checkTelemetryIsolation(files) {
+		t.Error(v)
+	}
 	providerMethods := -1
 	for _, f := range files {
 		isTest := strings.HasSuffix(f.path, "_test.go")
-		for _, imp := range f.f.Imports {
-			p := importPath(imp)
-			if strings.HasPrefix(p, "pigeon/") {
-				switch p {
-				case "pigeon/internal/protocol", "pigeon/internal/engine":
-				default:
-					t.Errorf("%s imports forbidden telemetry dependency %q", f.path, p)
-				}
-				continue
-			}
-			if !isStdlib(p) {
-				t.Errorf("%s imports external package %q; telemetry is zero-dependency", f.path, p)
-			}
-			switch p {
-			case "net/http", "database/sql":
-				t.Errorf("%s imports network/database package %q", f.path, p)
-			}
-		}
 		if isTest {
 			continue
 		}
@@ -1804,8 +2270,7 @@ func TestWave4b1DiscoveryAndAdapterBoundaries(t *testing.T) {
 		for _, imp := range f.f.Imports {
 			p := importPath(imp)
 			switch {
-			case p == "pigeon/internal/protocol", p == "pigeon/internal/engine":
-			case p == "modernc.org/sqlite":
+			case p == "pigeon/internal/protocol", p == "pigeon/internal/engine", p == "pigeon/internal/rosqlite":
 			case isStdlib(p) && p != "net/http" && p != "os/exec":
 			default:
 				t.Errorf("%s imports forbidden discovery dependency %q", f.path, p)
@@ -1823,9 +2288,8 @@ func TestWave4b1DiscoveryAndAdapterBoundaries(t *testing.T) {
 			}
 		}
 	}
-	discoverySrc := sourceOf(t, root, "internal/discovery")
-	if !strings.Contains(discoverySrc, "mode=ro&immutable=1") {
-		t.Error("internal/discovery is missing the immutable SQLite DSN literal")
+	for _, v := range checkSQLiteDelegation("discovery", discoveryFiles, "openImmutableSQLite") {
+		t.Error(v)
 	}
 
 	adapterFiles := loadGoFiles(t, root, "internal/adapter", false, false)
@@ -2056,6 +2520,7 @@ func TestObserverBoundaryCheckersRejectViolations(t *testing.T) {
 	forced := []string{
 		"pigeon/internal/adapter", "pigeon/internal/quota", "pigeon/internal/telemetry",
 		"pigeon/internal/mcp", "pigeon/internal/api", "pigeon/internal/apns",
+		"pigeon/internal/pollcache",
 		"net/http", "net",
 	}
 	for _, p := range forced {
@@ -2065,147 +2530,116 @@ func TestObserverBoundaryCheckersRejectViolations(t *testing.T) {
 	allowed := syntheticGoFile(t, "internal/observer/fixture.go", `package observer
 
 import (
-	_ "modernc.org/sqlite"
 	_ "net/url"
 	_ "os/exec"
 	_ "pigeon/internal/core"
 	_ "pigeon/internal/engine"
 	_ "pigeon/internal/protocol"
+	_ "pigeon/internal/rosqlite"
 	_ "pigeon/internal/store"
 )
 `)
 	requireNoViolations(t, "observer allowed imports", checkObserverIsolation([]parsedFile{allowed}))
+
+	// The SQLite driver is fixture-only: test files may create local databases,
+	// production must reach SQLite only through rosqlite.
+	allowedTestDriver := syntheticGoFile(t, "internal/observer/observer_test.go", `package observer
+
+import _ "modernc.org/sqlite"
+`)
+	requireNoViolations(t, "observer test driver import", checkObserverIsolation([]parsedFile{allowedTestDriver}))
+	productionDriver := syntheticGoFile(t, "internal/observer/providers.go", `package observer
+
+import _ "modernc.org/sqlite"
+`)
+	requireViolation(t, "observer production driver import", checkObserverIsolation([]parsedFile{productionDriver}), "modernc.org/sqlite")
 }
 
-func TestObserverImmutableSQLiteCheckerRejectsViolations(t *testing.T) {
-	// The immutable helper lives in one file and uses a package constant; moving
-	// it to another observer file must not break the aggregated check.
-	immutableConst := syntheticGoFile(t, "internal/observer/providers.go", `package observer
-
-const observedSQLiteSuffix = "mode=ro&immutable=1"
-`)
-	immutableOpen := syntheticGoFile(t, "internal/observer/sqlite_open.go", `package observer
+// TestSQLiteDelegationCheckerRejectsViolations covers both packages that must
+// reach SQLite only through internal/rosqlite: direct opens, driver imports,
+// dot imports, missing or non-delegating helpers, and vacuous trees all fail.
+func TestSQLiteDelegationCheckerRejectsViolations(t *testing.T) {
+	for _, o := range []struct {
+		owner  string
+		helper string
+	}{
+		{"observer", "openObservedSQLite"},
+		{"discovery", "openImmutableSQLite"},
+	} {
+		t.Run(o.owner, func(t *testing.T) {
+			positive := syntheticGoFile(t, "internal/"+o.owner+"/sqlite_open.go", fmt.Sprintf(`package %s
 
 import (
 	"database/sql"
-	"net/url"
-	"path/filepath"
 
-	_ "modernc.org/sqlite"
+	"pigeon/internal/rosqlite"
 )
 
-func openObservedSQLite(path string) (*sql.DB, error) {
-	abs, err := filepath.Abs(path)
-	if err != nil {
-		return nil, err
-	}
-	dsn := (&url.URL{
-		Scheme: "file", Path: filepath.ToSlash(abs), RawQuery: observedSQLiteSuffix,
-	}).String()
-	db, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		return nil, err
-	}
-	return db, nil
+func %s(path string) (*sql.DB, error) {
+	return rosqlite.OpenImmutable(path)
 }
-`)
-	requireNoViolations(t, "moved immutable open", checkObserverImmutableSQLite([]parsedFile{immutableConst, immutableOpen}))
+`, o.owner, o.helper))
+			requireNoViolations(t, o.owner+" delegating helper", checkSQLiteDelegation(o.owner, []parsedFile{positive}, o.helper))
 
-	// Writable opens in observer tests are fixture setup; only production is
-	// audited for immutable read-only DSNs.
-	writableTestOpen := syntheticGoFile(t, "internal/observer/observer_test.go", `package observer
+			// The helper may live in a different file from other delegation sites.
+			caller := syntheticGoFile(t, "internal/"+o.owner+"/caller.go", fmt.Sprintf(`package %s
+
+import (
+	"database/sql"
+
+	"pigeon/internal/rosqlite"
+)
+
+func firstObservedDB(path string) (*sql.DB, error) {
+	return rosqlite.OpenImmutable(path)
+}
+`, o.owner))
+			requireNoViolations(t, o.owner+" helper in another file", checkSQLiteDelegation(o.owner, []parsedFile{positive, caller}, o.helper))
+
+			// Writable opens in tests are fixture setup; production is audited.
+			testOpen := syntheticGoFile(t, "internal/"+o.owner+"/"+o.owner+"_test.go", fmt.Sprintf(`package %s
 
 import "database/sql"
 
 func openTestDB(path string) (*sql.DB, error) { return sql.Open("sqlite", path) }
-`)
-	requireNoViolations(t, "observer test writable open", checkObserverImmutableSQLite([]parsedFile{immutableConst, immutableOpen, writableTestOpen}))
+`, o.owner))
+			requireNoViolations(t, o.owner+" test-only writable open", checkSQLiteDelegation(o.owner, []parsedFile{positive, testOpen}, o.helper))
 
-	// Wave 7c may extract the DSN assembly into a same-package helper; that must
-	// still resolve to the immutable suffix.
-	helperProviders := syntheticGoFile(t, "internal/observer/providers.go", `package observer
+			// Aliased rosqlite imports are followed.
+			aliased := syntheticGoFile(t, "internal/"+o.owner+"/sqlite_open.go", fmt.Sprintf(`package %s
 
 import (
-	"net/url"
-	"path/filepath"
+	"database/sql"
+
+	rs "pigeon/internal/rosqlite"
 )
 
-const observedSQLiteSuffix = "mode=ro&immutable=1"
-
-func observedSQLiteDSN(abs string) string {
-	return (&url.URL{Scheme: "file", Path: filepath.ToSlash(abs), RawQuery: observedSQLiteSuffix}).String()
+func %s(path string) (*sql.DB, error) {
+	return rs.OpenImmutable(path)
 }
-`)
-	helperOpen := syntheticGoFile(t, "internal/observer/sqlite_open.go", `package observer
+`, o.owner, o.helper))
+			requireNoViolations(t, o.owner+" aliased rosqlite", checkSQLiteDelegation(o.owner, []parsedFile{aliased}, o.helper))
+
+			directOpen := syntheticGoFile(t, "internal/"+o.owner+"/sqlite_open.go", fmt.Sprintf(`package %s
 
 import "database/sql"
 
-func openObservedSQLite(path string) (*sql.DB, error) {
-	return sql.Open("sqlite", observedSQLiteDSN(path))
+func %s(path string) (*sql.DB, error) {
+	return sql.Open("sqlite", "file:"+path+"?mode=ro&immutable=1")
 }
-`)
-	requireNoViolations(t, "helper-built immutable DSN", checkObserverImmutableSQLite([]parsedFile{helperProviders, helperOpen}))
+`, o.owner, o.helper))
+			requireViolation(t, o.owner+" direct sql.Open", checkSQLiteDelegation(o.owner, []parsedFile{directOpen}, o.helper), "must not call sql.Open directly")
 
-	for _, c := range []struct {
-		name string
-		src  string
-	}{
-		{"plain path", `package observer
-
-import "database/sql"
-
-func openObservedSQLite(path string) (*sql.DB, error) { return sql.Open("sqlite", path) }
-`},
-		{"file uri without immutable", `package observer
-
-import "database/sql"
-
-func openObservedSQLite(path string) (*sql.DB, error) {
-	return sql.Open("sqlite", "file:"+path+"?mode=ro")
-}
-`},
-	} {
-		files := []parsedFile{syntheticGoFile(t, "internal/observer/providers.go", c.src)}
-		requireViolation(t, "non-immutable "+c.name, checkObserverImmutableSQLite(files), observerImmutableSQLiteDSN)
-	}
-
-	// A second, non-immutable sql.Open anywhere in the production package fails
-	// even while the original immutable helper remains present.
-	extraBadOpen := syntheticGoFile(t, "internal/observer/extra.go", `package observer
+			// A second direct open next to a correct helper fails too.
+			extraOpen := syntheticGoFile(t, "internal/"+o.owner+"/extra.go", fmt.Sprintf(`package %s
 
 import "database/sql"
 
 func openAnother(path string) (*sql.DB, error) { return sql.Open("sqlite", path) }
-`)
-	requireViolation(t, "second non-immutable open", checkObserverImmutableSQLite([]parsedFile{immutableConst, immutableOpen, extraBadOpen}), "extra.go")
+`, o.owner))
+			requireViolation(t, o.owner+" second direct open", checkSQLiteDelegation(o.owner, []parsedFile{positive, extraOpen}, o.helper), "extra.go")
 
-	mixedReturnHelper := syntheticGoFile(t, "internal/observer/providers.go", `package observer
-
-import (
-	"net/url"
-	"path/filepath"
-)
-
-const observedSQLiteSuffix = "mode=ro&immutable=1"
-
-func observedSQLiteDSN(abs string, safe bool) string {
-	if safe {
-		return (&url.URL{Scheme: "file", Path: filepath.ToSlash(abs), RawQuery: observedSQLiteSuffix}).String()
-	}
-	return "file:" + abs + "?mode=ro"
-}
-`)
-	mixedOpen := syntheticGoFile(t, "internal/observer/sqlite_open.go", `package observer
-
-import "database/sql"
-
-func openObservedSQLite(path string) (*sql.DB, error) {
-	return sql.Open("sqlite", observedSQLiteDSN(path, true))
-}
-`)
-	requireViolation(t, "mixed-return immutable helper", checkObserverImmutableSQLite([]parsedFile{mixedReturnHelper, mixedOpen}), "mode=ro&immutable=1")
-
-	openDB := syntheticGoFile(t, "internal/observer/sqlite_open.go", `package observer
+			openDB := syntheticGoFile(t, "internal/"+o.owner+"/sqlite_open.go", fmt.Sprintf(`package %s
 
 import (
 	"database/sql"
@@ -2213,19 +2647,347 @@ import (
 )
 
 func openWithConnector(c driver.Connector) *sql.DB { return sql.OpenDB(c) }
-`)
-	requireViolation(t, "sql.OpenDB", checkObserverImmutableSQLite([]parsedFile{openDB}), "OpenDB")
+`, o.owner))
+			requireViolation(t, o.owner+" sql.OpenDB", checkSQLiteDelegation(o.owner, []parsedFile{openDB}, o.helper), "OpenDB")
 
-	dotImport := syntheticGoFile(t, "internal/observer/sqlite_open.go", `package observer
+			dotImport := syntheticGoFile(t, "internal/"+o.owner+"/sqlite_open.go", fmt.Sprintf(`package %s
 
 import . "database/sql"
 
-func openObservedSQLite(path string) (*DB, error) { return Open("sqlite", path) }
-`)
-	requireViolation(t, "dot-imported database/sql", checkObserverImmutableSQLite([]parsedFile{dotImport}), "dot-imports database/sql")
+func %s(path string) (*DB, error) { return Open("sqlite", path) }
+`, o.owner, o.helper))
+			requireViolation(t, o.owner+" dot-imported database/sql", checkSQLiteDelegation(o.owner, []parsedFile{dotImport}, o.helper), "dot-imports database/sql")
 
-	// The guard must not pass vacuously if the production SQLite open disappears.
-	requireViolation(t, "no production sql.Open", checkObserverImmutableSQLite([]parsedFile{immutableConst}), "no sql.Open")
+			driverImport := syntheticGoFile(t, "internal/"+o.owner+"/providers.go", fmt.Sprintf(`package %s
+
+import (
+	"database/sql"
+
+	_ "modernc.org/sqlite"
+)
+
+var _ = sql.ErrNoRows
+`, o.owner))
+			requireViolation(t, o.owner+" production driver import", checkSQLiteDelegation(o.owner, []parsedFile{driverImport}, o.helper), "must not import the SQLite driver directly")
+
+			// The guard must not pass vacuously when delegation disappears.
+			noDelegation := syntheticGoFile(t, "internal/"+o.owner+"/providers.go", fmt.Sprintf(`package %s
+
+const placeholder = "nothing opens here"
+`, o.owner))
+			requireViolation(t, o.owner+" no delegation", checkSQLiteDelegation(o.owner, []parsedFile{noDelegation}, o.helper), "does not import pigeon/internal/rosqlite")
+
+			// Importing rosqlite without calling it still fails closed.
+			importOnly := syntheticGoFile(t, "internal/"+o.owner+"/providers.go", fmt.Sprintf(`package %s
+
+import _ "pigeon/internal/rosqlite"
+`, o.owner))
+			requireViolation(t, o.owner+" import only", checkSQLiteDelegation(o.owner, []parsedFile{importOnly}, o.helper), "no rosqlite.OpenImmutable call")
+
+			// A missing required helper fails even when another call exists.
+			wrongHelper := syntheticGoFile(t, "internal/"+o.owner+"/sqlite_open.go", fmt.Sprintf(`package %s
+
+import (
+	"database/sql"
+
+	"pigeon/internal/rosqlite"
+)
+
+func openSomethingElse(path string) (*sql.DB, error) {
+	return rosqlite.OpenImmutable(path)
+}
+`, o.owner))
+			requireViolation(t, o.owner+" missing helper", checkSQLiteDelegation(o.owner, []parsedFile{wrongHelper}, o.helper), "missing the "+o.helper+" helper")
+
+			// The helper must itself delegate, not merely exist.
+			nonDelegatingHelper := syntheticGoFile(t, "internal/"+o.owner+"/sqlite_open.go", fmt.Sprintf(`package %s
+
+import (
+	"database/sql"
+
+	"pigeon/internal/rosqlite"
+)
+
+func %s(path string) (*sql.DB, error) {
+	_ = rosqlite.OpenImmutable
+	return nil, nil
+}
+
+func realOpen(path string) (*sql.DB, error) {
+	return rosqlite.OpenImmutable(path)
+}
+`, o.owner, o.helper))
+			requireViolation(t, o.owner+" non-delegating helper", checkSQLiteDelegation(o.owner, []parsedFile{nonDelegatingHelper}, o.helper), "does not delegate to rosqlite.OpenImmutable")
+
+			// The helper keeps one string path parameter and a (*sql.DB, error) result.
+			wrongSignature := syntheticGoFile(t, "internal/"+o.owner+"/sqlite_open.go", fmt.Sprintf(`package %s
+
+import (
+	"database/sql"
+
+	"pigeon/internal/rosqlite"
+)
+
+func %s(dsn string, readOnly bool) (*sql.DB, error) {
+	return rosqlite.OpenImmutable(dsn)
+}
+`, o.owner, o.helper))
+			requireViolation(t, o.owner+" wrong helper signature", checkSQLiteDelegation(o.owner, []parsedFile{wrongSignature}, o.helper), "want exactly one string path")
+
+			blankRosqlite := syntheticGoFile(t, "internal/"+o.owner+"/sqlite_open.go", fmt.Sprintf(`package %s
+
+import (
+	"database/sql"
+
+	_ "pigeon/internal/rosqlite"
+)
+
+var _ = sql.ErrNoRows
+`, o.owner))
+			requireViolation(t, o.owner+" blank rosqlite import", checkSQLiteDelegation(o.owner, []parsedFile{blankRosqlite}, o.helper), "requires a named rosqlite alias")
+		})
+	}
+}
+
+// TestRosqliteBoundaryAndImmutability guards internal/rosqlite as the only
+// immutable SQLite opener: one exported symbol, leaf imports, one sql.Open
+// with the sqlite driver, the immutable DSN literal, single-connection pins,
+// no OpenDB and no SQL write keyword.
+func TestRosqliteBoundaryAndImmutability(t *testing.T) {
+	root := rootDir(t)
+	files := loadGoFiles(t, root, "internal/rosqlite", false, true)
+	if len(files) < 2 {
+		t.Fatalf("expected rosqlite production and test files, found %d", len(files))
+	}
+	for _, v := range checkRosqliteBoundary(files) {
+		t.Error(v)
+	}
+}
+
+const rosqliteSourceFixture = `package rosqlite
+
+import (
+	"database/sql"
+	"net/url"
+	"path/filepath"
+
+	_ "modernc.org/sqlite"
+)
+
+func OpenImmutable(path string) (*sql.DB, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	dsn := (&url.URL{
+		Scheme: "file", Path: filepath.ToSlash(abs), RawQuery: "mode=ro&immutable=1",
+	}).String()
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	return db, nil
+}
+`
+
+func TestRosqliteBoundaryCheckerRejectsViolations(t *testing.T) {
+	positive := syntheticGoFile(t, "internal/rosqlite/rosqlite.go", rosqliteSourceFixture)
+	requireNoViolations(t, "rosqlite frozen opener", checkRosqliteBoundary([]parsedFile{positive}))
+
+	replace := func(old, new string) string {
+		if !strings.Contains(rosqliteSourceFixture, old) {
+			t.Fatalf("fixture does not contain %q", old)
+		}
+		return strings.Replace(rosqliteSourceFixture, old, new, 1)
+	}
+
+	cases := []struct {
+		name   string
+		src    string
+		needle string
+	}{
+		{"extra exported function", replace("func OpenImmutable(path string) (*sql.DB, error) {", "func OpenWritable(path string) (*sql.DB, error) {\n\treturn nil, nil\n}\n\nfunc OpenImmutable(path string) (*sql.DB, error) {"), "exports function OpenWritable"},
+		{"extra exported const", rosqliteSourceFixture + "\nconst DefaultMode = \"ro\"\n", "exports const DefaultMode"},
+		{"extra exported type", rosqliteSourceFixture + "\ntype Opener struct{}\n", "exports type Opener"},
+		{"extra exported method", rosqliteSourceFixture + "\nfunc (Opener) Open(path string) error { return nil }\n", "exports method Open"},
+		{"wrong OpenImmutable arity", replace("func OpenImmutable(path string) (*sql.DB, error) {", "func OpenImmutable(path string, dsn string) (*sql.DB, error) {"), "has 2 parameters"},
+		{"dsn-named parameter", strings.ReplaceAll(rosqliteSourceFixture, "path", "dsn"), "must take a filesystem path named path"},
+		{"wrong result shape", replace("func OpenImmutable(path string) (*sql.DB, error) {", "func OpenImmutable(path string) *sql.DB {"), "must return (*sql.DB, error)"},
+		{"mutable raw query", replace(`RawQuery: "mode=ro&immutable=1"`, `RawQuery: "mode=ro"`), "RawQuery"},
+		{"read-write raw query", replace(`RawQuery: "mode=ro&immutable=1"`, `RawQuery: "mode=rw&immutable=1"`), "non-immutable mode/immutable"},
+		{"plain path passed as dsn", replace(`sql.Open("sqlite", dsn)`, `sql.Open("sqlite", path)`), "sql.Open DSN must resolve to mode=ro&immutable=1"},
+		{"inline mutable dsn", replace(`sql.Open("sqlite", dsn)`, `sql.Open("sqlite", "file:"+path+"?mode=ro")`), "sql.Open DSN must resolve to mode=ro&immutable=1"},
+		{"wrong driver", replace(`sql.Open("sqlite", dsn)`, `sql.Open("sqlite3", dsn)`), `must use the literal "sqlite" driver`},
+		{"sql.OpenDB", replace(`db, err := sql.Open("sqlite", dsn)`, `db, err := sql.OpenDB(nil), error(nil)`), "OpenDB"},
+		{"two sql.Open calls", rosqliteSourceFixture + "\nfunc openAgain(path string) (*sql.DB, error) { return sql.Open(\"sqlite\", path) }\n", "has 2 sql.Open calls"},
+		{"dot-imported database/sql", replace(`"database/sql"`, `. "database/sql"`), "dot-imports database/sql"},
+		{"max open conns not 1", replace("db.SetMaxOpenConns(1)", "db.SetMaxOpenConns(2)"), "SetMaxOpenConns must be called with the literal 1"},
+		{"missing max open conns", replace("\tdb.SetMaxOpenConns(1)\n", ""), "SetMaxOpenConns(1) calls"},
+		{"missing max idle conns", replace("\tdb.SetMaxIdleConns(1)\n", ""), "SetMaxIdleConns(1) calls"},
+		{"max conns on wrong handle", replace("db.SetMaxOpenConns(1)", "other.SetMaxOpenConns(1)"), "SetMaxOpenConns must be called on the handle returned by sql.Open"},
+		{"extra RawQuery site", rosqliteSourceFixture + "\nvar extraURL = &url.URL{RawQuery: \"mode=ro&immutable=1\"}\n", "RawQuery sites"},
+	}
+	for _, c := range cases {
+		files := []parsedFile{syntheticGoFile(t, "internal/rosqlite/rosqlite.go", c.src)}
+		requireViolation(t, c.name, checkRosqliteBoundary(files), c.needle)
+	}
+
+	// Mixed-return DSN helpers fail because every return path is audited.
+	mixedHelper := replace(`	dsn := (&url.URL{
+		Scheme: "file", Path: filepath.ToSlash(abs), RawQuery: "mode=ro&immutable=1",
+	}).String()
+	db, err := sql.Open("sqlite", dsn)`, `	dsn := observedDSN(abs, true)
+	db, err := sql.Open("sqlite", dsn)`) + `
+func observedDSN(abs string, safe bool) string {
+	if safe {
+		return (&url.URL{Scheme: "file", Path: filepath.ToSlash(abs), RawQuery: "mode=ro&immutable=1"}).String()
+	}
+	return "file:" + abs + "?mode=ro"
+}
+`
+	requireViolation(t, "mixed-return dsn helper", checkRosqliteBoundary([]parsedFile{syntheticGoFile(t, "internal/rosqlite/rosqlite.go", mixedHelper)}), "sql.Open DSN must resolve to mode=ro&immutable=1")
+
+	// Leaf imports: only database/sql, net/url, path/filepath and the driver.
+	for _, p := range []string{"fmt", "net/http", "os", "os/exec", "pigeon/internal/protocol", "pigeon/internal/core"} {
+		fixture := syntheticGoFile(t, "internal/rosqlite/rosqlite.go", strings.Replace(rosqliteSourceFixture, `"database/sql"`, `"database/sql"`+"\n\t_ "+strconv.Quote(p), 1))
+		requireViolation(t, "rosqlite import "+p, checkRosqliteBoundary([]parsedFile{fixture}), p)
+	}
+
+	// SQL write keywords are rejected in every spelling the contract lists.
+	for _, kw := range []string{
+		"INSERT INTO t VALUES (1)", "UPDATE t SET x = 1", "DELETE FROM t", "CREATE TABLE t (x)",
+		"DROP TABLE t", "ALTER TABLE t ADD x", "REPLACE INTO t VALUES (1)", "ATTACH DATABASE 'x' AS x",
+		"DETACH DATABASE x", "VACUUM",
+	} {
+		fixture := syntheticGoFile(t, "internal/rosqlite/rosqlite.go", rosqliteSourceFixture+"\nconst sqlProbe = "+strconv.Quote(kw)+"\n")
+		requireViolation(t, "rosqlite write keyword "+kw, checkRosqliteBoundary([]parsedFile{fixture}), "SQL write keyword")
+	}
+
+	// Non-vacuity: no production files fails closed.
+	testOnly := syntheticGoFile(t, "internal/rosqlite/rosqlite_test.go", `package rosqlite
+`)
+	requireViolation(t, "rosqlite no production", checkRosqliteBoundary([]parsedFile{testOnly}), "no Go files")
+}
+
+// TestPollcacheBoundaryIsStdlibOnly guards the shared cache engine as a
+// stdlib-only leaf that only quota and telemetry may import. Engine-neutral
+// and transport-adjacent packages must never pull it in.
+func TestPollcacheBoundaryIsStdlibOnly(t *testing.T) {
+	root := rootDir(t)
+	files := loadGoFiles(t, root, "internal/pollcache", false, true)
+	if len(files) < 2 {
+		t.Fatalf("expected pollcache production and test files, found %d", len(files))
+	}
+	for _, v := range checkPollcacheBoundary(files) {
+		t.Error(v)
+	}
+	for _, relDir := range []string{"internal/core", "internal/store", "internal/protocol", "internal/mcp", "internal/apns"} {
+		guarded := loadGoFiles(t, root, relDir, false, true)
+		if len(guarded) == 0 {
+			t.Fatalf("no Go files found under %s", relDir)
+		}
+		for _, v := range checkPollcacheImporters(guarded) {
+			t.Error(v)
+		}
+	}
+	// Mechanical transitive proof: importing pollcache pulls stdlib only.
+	cmd := exec.Command("go", "list", "-deps", "./internal/pollcache")
+	cmd.Dir = root
+	cmd.Env = append(os.Environ(), "GOTOOLCHAIN=local")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go list -deps ./internal/pollcache: %v\n%s", err, out)
+	}
+	for _, dep := range strings.Fields(string(out)) {
+		if dep == "pigeon/internal/pollcache" {
+			continue
+		}
+		if !isStdlib(dep) {
+			t.Errorf("internal/pollcache transitively depends on non-stdlib package %q", dep)
+		}
+	}
+	// quota and telemetry are the two intended importers of the shared engine.
+	for _, relDir := range []string{"internal/quota", "internal/telemetry"} {
+		saw := false
+		for _, f := range loadGoFiles(t, root, relDir, false, false) {
+			for _, imp := range f.f.Imports {
+				if importPath(imp) == "pigeon/internal/pollcache" {
+					saw = true
+				}
+			}
+		}
+		if !saw {
+			t.Errorf("%s production does not import pigeon/internal/pollcache; the shared engine is not wired", relDir)
+		}
+	}
+}
+
+func TestPollcacheBoundaryCheckerRejectsViolations(t *testing.T) {
+	positive := syntheticGoFile(t, "internal/pollcache/pollcache.go", `package pollcache
+
+import (
+	"context"
+	"sync"
+	"time"
+)
+
+var _ = context.Background
+var _ = sync.Mutex{}
+var _ = time.Second
+`)
+	requireNoViolations(t, "pollcache stdlib leaf", checkPollcacheBoundary([]parsedFile{positive}))
+
+	for _, c := range []struct {
+		name       string
+		importPath string
+		needle     string
+	}{
+		{"pigeon dependency", "pigeon/internal/protocol", "pigeon/internal/protocol"},
+		{"core dependency", "pigeon/internal/core", "pigeon/internal/core"},
+		{"external dependency", "modernc.org/sqlite", "modernc.org/sqlite"},
+		{"stdlib outside surface", "fmt", "fmt"},
+		{"network stdlib", "net/http", "net/http"},
+	} {
+		fixture := syntheticGoFile(t, "internal/pollcache/pollcache.go", "package pollcache\n\nimport _ \""+c.importPath+"\"\n")
+		requireViolation(t, "pollcache "+c.name, checkPollcacheBoundary([]parsedFile{fixture}), c.needle)
+	}
+
+	// Non-vacuity: no production files or a stripped import set fails closed.
+	testOnly := syntheticGoFile(t, "internal/pollcache/pollcache_test.go", "package pollcache\n")
+	requireViolation(t, "pollcache no production", checkPollcacheBoundary([]parsedFile{testOnly}), "no Go files")
+	emptyProduction := syntheticGoFile(t, "internal/pollcache/pollcache.go", "package pollcache\n")
+	requireViolation(t, "pollcache missing imports", checkPollcacheBoundary([]parsedFile{emptyProduction}), "does not import")
+
+	// Forbidden importers; quota/telemetry-style importers are outside this check.
+	for _, relDir := range []string{"internal/core", "internal/store", "internal/protocol", "internal/mcp", "internal/apns"} {
+		fixture := importFixture(t, relDir+"/fixture.go", "fixture", "pigeon/internal/pollcache")
+		requireViolation(t, relDir+" pollcache import", checkPollcacheImporters([]parsedFile{fixture}), "pigeon/internal/pollcache")
+	}
+}
+
+// TestTelemetryIsolationCheckerRejectsViolations proves the telemetry
+// allowlist admits the shared pollcache engine while still rejecting quota,
+// rosqlite, storage, transport and external dependencies.
+func TestTelemetryIsolationCheckerRejectsViolations(t *testing.T) {
+	allowed := syntheticGoFile(t, "internal/telemetry/fixture.go", `package telemetry
+
+import (
+	_ "context"
+	_ "pigeon/internal/engine"
+	_ "pigeon/internal/pollcache"
+	_ "pigeon/internal/protocol"
+)
+`)
+	requireNoViolations(t, "telemetry allowed imports", checkTelemetryIsolation([]parsedFile{allowed}))
+	for _, p := range []string{
+		"pigeon/internal/quota", "pigeon/internal/rosqlite", "pigeon/internal/core",
+		"pigeon/internal/store", "modernc.org/sqlite", "net/http", "database/sql",
+	} {
+		fixture := importFixture(t, "internal/telemetry/fixture.go", "telemetry", p)
+		requireViolation(t, "telemetry imports "+p, checkTelemetryIsolation([]parsedFile{fixture}), p)
+	}
 }
 
 func TestQuotaBoundaryCheckerRejectsViolations(t *testing.T) {
@@ -2254,6 +3016,18 @@ func fetch(ctx context.Context, endpoint, bearer string) error {
 `)
 	requireNoViolations(t, "bounded quota HTTP client", checkQuotaBoundary([]parsedFile{allowedClient}))
 
+	// Quota is now a thin wrapper over the shared pollcache engine, so
+	// protocol + pollcache are the only allowed pigeon dependencies.
+	allowedLeaf := syntheticGoFile(t, "internal/quota/aggregator.go", `package quota
+
+import (
+	_ "context"
+	_ "pigeon/internal/pollcache"
+	_ "pigeon/internal/protocol"
+)
+`)
+	requireNoViolations(t, "quota pollcache leaf", checkQuotaBoundary([]parsedFile{allowedLeaf}))
+
 	for _, c := range []struct {
 		name   string
 		path   string
@@ -2272,6 +3046,18 @@ const leak = "pigeon_token"
 
 import _ "pigeon/internal/engine"
 `, "pigeon/internal/engine"},
+		{"rosqlite dependency", "internal/quota/aggregator.go", `package quota
+
+import _ "pigeon/internal/rosqlite"
+`, "pigeon/internal/rosqlite"},
+		{"adapter dependency", "internal/quota/aggregator.go", `package quota
+
+import _ "pigeon/internal/adapter"
+`, "pigeon/internal/adapter"},
+		{"mcp dependency", "internal/quota/aggregator.go", `package quota
+
+import _ "pigeon/internal/mcp"
+`, "pigeon/internal/mcp"},
 		{"net/http outside client", "internal/quota/deepseek.go", `package quota
 
 import _ "net/http"

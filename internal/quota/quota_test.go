@@ -300,12 +300,14 @@ func TestAggregatorDefaultRefreshTimeoutCoversSlowProvider(t *testing.T) {
 		t.Fatalf("refresh cadence = %v, entry TTL = %v; want 30s and 60s", defaultRefreshEvery, defaultEntryTTL)
 	}
 	agg := NewAggregator([]Entry{{Slot: "fixture", ProviderName: "fixture", Provider: &scriptedProvider{}}}, AggregatorOptions{})
-	if agg.timeout != 15*time.Second || len(agg.entries) != 1 || agg.entries[0].timeout != 15*time.Second {
-		t.Fatalf("aggregator timeout = %v, entry timeouts = %+v; want 15s", agg.timeout, agg.entries)
+	engineConfig := agg.engine.Config()
+	engineEntries := agg.engine.Entries()
+	if engineConfig.Timeout != 15*time.Second || len(engineEntries) != 1 || engineEntries[0].ProviderName != "fixture" {
+		t.Fatalf("aggregator timeout = %v, entries = %+v; want 15s and one fixture entry", engineConfig.Timeout, engineEntries)
 	}
 	capped := NewAggregator([]Entry{{Slot: "fixture", ProviderName: "fixture", Provider: &scriptedProvider{}}}, AggregatorOptions{Timeout: time.Minute})
-	if capped.timeout != 15*time.Second {
-		t.Fatalf("aggregator timeout above the cap = %v, want 15s", capped.timeout)
+	if got := capped.engine.Config().Timeout; got != 15*time.Second {
+		t.Fatalf("aggregator timeout above the cap = %v, want 15s", got)
 	}
 }
 
