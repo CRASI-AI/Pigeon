@@ -212,6 +212,36 @@ func TestRoleRefreshCoalescerCloseWaitsAndRefusesNewTriggers(t *testing.T) {
 	}
 }
 
+func TestRoleRefreshCoalescerRecoversRebuildPanic(t *testing.T) {
+	var calls atomic.Int32
+	panicStarted := make(chan struct{})
+	secondRan := make(chan struct{})
+	coalescer := newRoleRefreshCoalescer(func() {
+		switch calls.Add(1) {
+		case 1:
+			close(panicStarted)
+			panic("role rebuild exploded")
+		case 2:
+			close(secondRan)
+		}
+	})
+	defer coalescer.Close()
+
+	if !coalescer.Trigger() {
+		t.Fatal("first Trigger refused")
+	}
+	waitClosed(t, panicStarted, "panicking rebuild to start")
+	if !coalescer.Trigger() {
+		t.Fatal("Trigger after panic refused")
+	}
+	// The worker must survive the panic and still run the follow-up trigger;
+	// an unrecovered panic in the worker goroutine would crash the test binary.
+	waitClosed(t, secondRan, "worker to survive the panic and run the follow-up")
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("rebuild calls = %d, want 2", got)
+	}
+}
+
 type drainCall struct {
 	active  int
 	already bool

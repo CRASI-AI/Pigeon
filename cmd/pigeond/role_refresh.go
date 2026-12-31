@@ -55,8 +55,17 @@ func (c *roleRefreshCoalescer) run() {
 		}
 		c.pending = false
 		c.mu.Unlock()
-		c.rebuild()
+		c.rebuildSafely()
 	}
+}
+
+// rebuildSafely preserves the panic isolation the Hub's roles-changed hook
+// provided before rebuilds moved onto this worker. A panicking ListRoles or
+// Reconfigure must not take down the daemon or stop later role changes from
+// being applied.
+func (c *roleRefreshCoalescer) rebuildSafely() {
+	defer func() { _ = recover() }()
+	c.rebuild()
 }
 
 // Trigger asks for one rebuild. It never waits for a rebuild to run. A trigger
