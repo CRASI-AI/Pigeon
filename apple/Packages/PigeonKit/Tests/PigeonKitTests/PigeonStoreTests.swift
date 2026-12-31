@@ -855,7 +855,10 @@ final class PigeonStoreTests: XCTestCase {
         http.quotasHandler = { Fixtures.emptyQuotaList() }
     }
 
-    private func liveAPNsStream() -> (AsyncThrowingStream<PigeonWSFrame, Error>, AsyncThrowingStream<PigeonWSFrame, Error>.Continuation) {
+    private func liveAPNsStream() -> (
+        stream: AsyncThrowingStream<PigeonWSFrame, Error>,
+        continuation: AsyncThrowingStream<PigeonWSFrame, Error>.Continuation
+    ) {
         let (stream, continuation) = AsyncThrowingStream<PigeonWSFrame, Error>.makeStream()
         continuation.yield(helloFrame())
         return (stream, continuation)
@@ -1995,15 +1998,20 @@ final class PigeonStoreTests: XCTestCase {
             "refresh demand must coalesce behind the in-flight direct load"
         )
 
-        // The older suspended direct load completes; it applies once, then the
-        // coordinator forces a follow-up refresh for the newer demand.
+        // The older suspended direct load completes. It is a same-generation
+        // stale snapshot (highWater 42 < applied cursor 43), so P1-07 rejects
+        // it and the coordinator forces a follow-up refresh for the newer
+        // demand.
         suspended.resumeNext(with: oldSnapshot)
         let followUp = await waitFor {
             http.snapshotCalls == 3 && suspended.pendingCount == 1
         }
         XCTAssertTrue(followUp, "pending snapshot demand was mis-cleared")
-        XCTAssertEqual(store.roles.first?.displayName, "旧名")
-        XCTAssertEqual(store.roles.first?.rev, 1)
+        XCTAssertTrue(
+            store.roles.isEmpty,
+            "a same-generation snapshot older than the applied cursor must not apply"
+        )
+        XCTAssertEqual(store.state.cursor, 43)
 
         suspended.resumeNext(with: newerSnapshot)
         let latest = await waitFor {
@@ -2110,6 +2118,927 @@ final class PigeonStoreTests: XCTestCase {
 
         continuation.finish()
         store.unpairLocal()
+    }
+
+    // MARK: P1-07 same-generation stale snapshots (store wiring)
+
+    private func snapshotWith(
+        highWater: Int64, title: String, missionRev: Int64,
+        roleName: String?, roleRev: Int64, gateState: String = "pending_human",
+        gateRev: Int64 = 2
+    ) -> PigeonSnapshot {
+        let json = Fixtures.snapshotJSON
+            .replacingOccurrences(of: "\"high_water\": 42", with: "\"high_water\": \(highWater)")
+            .replacingOccurrences(of: "\"Alpha mission\"", with: "\"\(title)\"")
+            .replacingOccurrences(of: "\"rev\": 5", with: "\"rev\": \(missionRev)")
+            .replacingOccurrences(
+                of: "\"state\": \"pending_human\", \"rev\": 2",
+                with: "\"state\": \"\(gateState)\", \"rev\": \(gateRev)"
+            )
+        var snapshot = Fixtures.decode(PigeonSnapshot.self, json)
+        if let roleName {
+            snapshot.roles = [makeRole(displayName: roleName, rev: roleRev)]
+        } else {
+            snapshot.roles = []
+        }
+        return snapshot
+    }
+
+    private func wsEventFrame(
+        seq: Int64, highWater: Int64, gateRev: Int64, gateState: String, missionRev: Int64
+    ) -> PigeonWSFrame {
+        let json = """
+        {"type":"events","v":"0.1","stream_id":"stream-alpha","after":\(highWater - 1),
+         "high_water":\(highWater),"events":[
+           {"seq":\(seq),"mission_id":"mis_alpha","kind":"gate.changed",
+            "entity_ref":"gate_1","entity_rev":\(gateRev),
+            "projection":{"gate_id":"gate_1","mission_id":"mis_alpha","run_id":"run_1",
+             "kind":"plan","state":"\(gateState)","rev":\(gateRev),"blocked":false,
+             "subject":"subject-alpha","mission_rev":\(missionRev)},
+            "at":"2026-12-25T08:30:00Z"}
+         ]}
+        """
+        return Fixtures.wsFrame(json)
+    }
+
+    /// A same-generation snapshot carrying highWater 100 arrives after WS seq
+    /// 101 has been applied: it must not overwrite WS state or clear pending;
+    /// the loop refetches and only the highWater 101 snapshot applies.
+    func testSameGenerationStaleSnapshotNeverOverwritesWSStateAndRefetches() async throws {
+        let base = snapshotWith(
+            highWater: 100, title: "Base", missionRev: 5, roleName: nil, roleRev: 1
+        )
+        let stale = snapshotWith(
+            highWater: 100, title: "Stale Title", missionRev: 5,
+            roleName: "Stale Role", roleRev: 1
+        )
+        let fresh = snapshotWith(
+            highWater: 101, title: "Fresh Title", missionRev: 12,
+            roleName: "Fresh Role", roleRev: 2, gateState: "invalidated", gateRev: 3
+        )
+        let suspended = SuspendedFetch<PigeonSnapshot>()
+        var snapshotAttempt = 0
+        let http = FakeHTTPTransport()
+        http.snapshotHandler = {
+            snapshotAttempt += 1
+            if snapshotAttempt == 1 { return base }
+            return try await suspended.fetch()
+        }
+        http.messagesHandler = { _, _ in Fixtures.emptyMessageList(highWater: 100) }
+        http.eventsHandler = { after, _ in Fixtures.emptyEvents(after: after, highWater: 100) }
+        http.quotasHandler = { Fixtures.emptyQuotaList() }
+        let ws = FakeWSStreaming()
+        let (stream, continuation) = AsyncThrowingStream<PigeonWSFrame, Error>.makeStream()
+        continuation.yield(.hello(WSHelloFrame(
+            type: "hello", v: "0.1", streamID: "stream-alpha", after: 100, highWater: 100
+        )))
+        continuation.yield(wsEventFrame(
+            seq: 101, highWater: 101, gateRev: 3, gateState: "invalidated", missionRev: 12
+        ))
+        ws.queued = [stream]
+        let store = PigeonStore(
+            http: http, ws: ws,
+            tokenStore: InMemoryTokenStore(initial: "token-stale-snapshot"),
+            profileStore: InMemoryProfileStore(baseURL: baseURL, device: device())
+        )
+
+        await store.restore()
+        let refreshSuspended = await waitFor {
+            suspended.pendingCount == 1 && snapshotAttempt == 2
+        }
+        XCTAssertTrue(
+            refreshSuspended,
+            "event seq 101 should request a snapshot refresh: calls=\(snapshotAttempt) " +
+                "cursor=\(store.state.cursor) error=\(store.lastErrorMessage ?? "nil")"
+        )
+        XCTAssertEqual(store.state.cursor, 101)
+        XCTAssertEqual(store.state.highWater, 101)
+        XCTAssertEqual(store.state.missions.first?.rev, 12)
+        XCTAssertEqual(store.state.gates["gate_1"]?.state, "invalidated")
+        XCTAssertTrue(store.roles.isEmpty)
+
+        // The delayed snapshot only contains state up to highWater 100.
+        suspended.resumeNext(with: stale)
+        let retried = await waitFor {
+            snapshotAttempt == 3 && suspended.pendingCount == 1
+        }
+        XCTAssertTrue(
+            retried,
+            "stale snapshot must keep the refresh demand and refetch: calls=\(snapshotAttempt) " +
+                "pending=\(suspended.pendingCount)"
+        )
+        // Stale snapshot was never applied.
+        XCTAssertTrue(store.roles.isEmpty, "stale snapshot must not apply")
+        XCTAssertEqual(store.state.missions.first?.rev, 12)
+        XCTAssertEqual(store.state.missions.first?.title, "Base")
+        XCTAssertEqual(store.state.gates["gate_1"]?.state, "invalidated")
+        XCTAssertEqual(store.state.cursor, 101)
+        XCTAssertEqual(store.state.highWater, 101)
+
+        suspended.resumeNext(with: fresh)
+        let applied = await waitFor {
+            store.roles.first?.displayName == "Fresh Role" &&
+                store.state.missions.first?.title == "Fresh Title"
+        }
+        XCTAssertTrue(
+            applied,
+            "fresh snapshot should apply: calls=\(snapshotAttempt) " +
+                "roles=\(store.roles.map(\.displayName))"
+        )
+        XCTAssertEqual(store.roles.first?.rev, 2)
+        XCTAssertEqual(store.state.missions.first?.rev, 12)
+        XCTAssertEqual(store.state.cursor, 101)
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertEqual(snapshotAttempt, 3, "pending demand must be cleared by the fresh snapshot")
+        XCTAssertEqual(suspended.pendingCount, 0)
+        XCTAssertEqual(store.connectionState, .online)
+
+        continuation.finish()
+        store.unpairLocal()
+    }
+
+    /// A server that keeps returning an older snapshot than the applied WS
+    /// state must not spin forever; the pending demand survives the bounded
+    /// refetches and is satisfied by the next fresh snapshot.
+    func testStaleSnapshotRefetchIsBoundedAndKeepsPendingDemand() async throws {
+        let base = snapshotWith(
+            highWater: 100, title: "Base", missionRev: 5, roleName: nil, roleRev: 1
+        )
+        let stale = snapshotWith(
+            highWater: 100, title: "Stale Title", missionRev: 5,
+            roleName: "Stale Role", roleRev: 1
+        )
+        let fresh = snapshotWith(
+            highWater: 102, title: "Fresh After Bound", missionRev: 13,
+            roleName: "Fresh After Bound", roleRev: 2, gateState: "invalidated", gateRev: 4
+        )
+        var snapshotAttempt = 0
+        let http = FakeHTTPTransport()
+        http.snapshotHandler = {
+            snapshotAttempt += 1
+            if snapshotAttempt == 1 { return base }
+            if snapshotAttempt <= 5 { return stale }
+            return fresh
+        }
+        http.messagesHandler = { _, _ in Fixtures.emptyMessageList(highWater: 100) }
+        http.eventsHandler = { after, _ in Fixtures.emptyEvents(after: after, highWater: 100) }
+        http.quotasHandler = { Fixtures.emptyQuotaList() }
+        let ws = FakeWSStreaming()
+        let (stream, continuation) = AsyncThrowingStream<PigeonWSFrame, Error>.makeStream()
+        continuation.yield(.hello(WSHelloFrame(
+            type: "hello", v: "0.1", streamID: "stream-alpha", after: 100, highWater: 100
+        )))
+        continuation.yield(wsEventFrame(
+            seq: 101, highWater: 101, gateRev: 3, gateState: "invalidated", missionRev: 12
+        ))
+        ws.queued = [stream]
+        let store = PigeonStore(
+            http: http, ws: ws,
+            tokenStore: InMemoryTokenStore(initial: "token-stale-bound"),
+            profileStore: InMemoryProfileStore(baseURL: baseURL, device: device())
+        )
+
+        await store.restore()
+        let bounded = await waitFor { snapshotAttempt == 5 }
+        XCTAssertTrue(
+            bounded,
+            "first stale refresh should be bounded to 1 + 3 retries: calls=\(snapshotAttempt)"
+        )
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertEqual(snapshotAttempt, 5, "stale snapshot retries must be bounded")
+        XCTAssertTrue(store.roles.isEmpty)
+        XCTAssertEqual(store.state.missions.first?.rev, 12)
+        XCTAssertEqual(store.state.cursor, 101)
+
+        // Pending demand survived: the next event drains it and a fresh
+        // snapshot applies.
+        continuation.yield(wsEventFrame(
+            seq: 102, highWater: 102, gateRev: 4, gateState: "approved", missionRev: 13
+        ))
+        let applied = await waitFor {
+            store.roles.first?.displayName == "Fresh After Bound" &&
+                store.state.missions.first?.rev == 13
+        }
+        XCTAssertTrue(
+            applied,
+            "pending demand should survive bounded stale refetches: calls=\(snapshotAttempt) " +
+                "roles=\(store.roles.map(\.displayName))"
+        )
+        XCTAssertEqual(store.state.missions.first?.title, "Fresh After Bound")
+        XCTAssertEqual(store.state.cursor, 102)
+        XCTAssertEqual(store.state.highWater, 102)
+        try await Task.sleep(nanoseconds: 120_000_000)
+        XCTAssertEqual(snapshotAttempt, 6)
+
+        continuation.finish()
+        store.unpairLocal()
+    }
+
+    // MARK: P1-08 generation-scoped message load counts and sync loop
+
+    /// G1's suspended message load leaves its count behind; after the sync
+    /// generation advances, G2 must not be blocked by the old generation's
+    /// count and must load the missing mission history.
+    func testNewGenerationLoadsMissingMessagesDespiteStaleGenerationInFlightCount() async throws {
+        let loadedHistory = Fixtures.decode(MessageList.self, """
+        {"v":"0.1","stream_id":"stream-alpha","mission_id":"mis_alpha","limit":100,
+         "high_water":43,"has_more":false,
+         "messages":[
+           {"id":"msg_generation_two","mission_id":"mis_alpha","author_id":"actor-executor",
+            "kind":"report.progress","body":{"kind":"progress","phase":"build","text":"fresh generation"},
+            "created_at":"2026-12-25T08:00:20Z"}
+         ]}
+        """)
+        let suspended = SuspendedFetch<MessageList>()
+        var messageAttempt = 0
+        let http = FakeHTTPTransport()
+        http.snapshotHandler = { Fixtures.snapshot() }
+        http.messagesHandler = { _, _ in
+            messageAttempt += 1
+            if messageAttempt == 1 { return try await suspended.fetch() }
+            return loadedHistory
+        }
+        http.eventsHandler = { after, _ in Fixtures.emptyEvents(after: after) }
+        http.quotasHandler = { Fixtures.emptyQuotaList() }
+        let ws = FakeWSStreaming()
+        let (stream, continuation) = AsyncThrowingStream<PigeonWSFrame, Error>.makeStream()
+        continuation.yield(helloFrame())
+        ws.queued = [stream]
+        let store = PigeonStore(
+            http: http, ws: ws,
+            tokenStore: InMemoryTokenStore(initial: "token-generation-count"),
+            profileStore: InMemoryProfileStore(baseURL: baseURL, device: device())
+        )
+
+        await store.restore()
+        let firstSuspended = await waitFor {
+            suspended.pendingCount == 1 && http.messageCalls == 1 &&
+                store.state.control != nil
+        }
+        XCTAssertTrue(firstSuspended)
+        XCTAssertTrue(
+            store.isLoadingMessages(for: "mis_alpha"),
+            "G1's in-flight load is visible as loading in the current generation"
+        )
+        XCTAssertFalse(store.hasLoadedMessages(for: "mis_alpha"))
+
+        await store.reconnectNow(resetTransport: true)
+        let secondGenerationLoaded = await waitFor {
+            http.messageCalls == 2 && store.hasLoadedMessages(for: "mis_alpha") &&
+                store.messages(for: "mis_alpha").contains { message in
+                    message.id == "msg_generation_two"
+                } && store.connectionState == .online
+        }
+        XCTAssertTrue(
+            secondGenerationLoaded,
+            "G2 must not be blocked by G1's stale count: messageCalls=\(http.messageCalls) " +
+                "loaded=\(store.hasLoadedMessages(for: "mis_alpha")) " +
+                "state=\(store.connectionState)"
+        )
+        XCTAssertFalse(store.isLoadingMessages(for: "mis_alpha"))
+
+        // G1's late response must not apply, must not double-decrement the
+        // new generation's count and must not reload history.
+        suspended.resumeNext(with: Fixtures.emptyMessageList())
+        try await Task.sleep(nanoseconds: 120_000_000)
+        XCTAssertEqual(http.messageCalls, 2)
+        XCTAssertTrue(store.messages(for: "mis_alpha").contains { message in
+            message.id == "msg_generation_two"
+        })
+        XCTAssertFalse(store.isLoadingMessages(for: "mis_alpha"))
+        XCTAssertTrue(store.hasLoadedMessages(for: "mis_alpha"))
+
+        continuation.finish()
+        store.unpairLocal()
+    }
+
+    /// A transport-level `CancellationError` (the task itself is still alive
+    /// and the generation is unchanged) is recoverable: the sync loop marks
+    /// offline, backs off and retries instead of exiting.
+    func testSyncLoopRecoversFromTransportCancellationAndReconnectsOnline() async throws {
+        var eventAttempt = 0
+        let http = FakeHTTPTransport()
+        http.snapshotHandler = { Fixtures.snapshot() }
+        http.messagesHandler = { _, _ in Fixtures.emptyMessageList() }
+        http.eventsHandler = { after, _ in
+            eventAttempt += 1
+            if eventAttempt == 1 { throw CancellationError() }
+            return Fixtures.emptyEvents(after: after)
+        }
+        http.quotasHandler = { Fixtures.emptyQuotaList() }
+        let ws = FakeWSStreaming()
+        // The first WS pass ends normally so the loop enters its catch-up
+        // path (where events #1 throws CancellationError); the second WS
+        // stream stays open and drives the recovered loop back online.
+        let firstStream = FakeWSStreaming.stream(frames: [helloFrame()])
+        let (stream, continuation) = AsyncThrowingStream<PigeonWSFrame, Error>.makeStream()
+        continuation.yield(helloFrame())
+        ws.queued = [firstStream, stream]
+        let store = PigeonStore(
+            http: http, ws: ws,
+            tokenStore: InMemoryTokenStore(initial: "token-transport-cancel"),
+            profileStore: InMemoryProfileStore(baseURL: baseURL, device: device())
+        )
+
+        await store.restore()
+        let recovered = await waitFor(6) {
+            http.eventsCalls >= 2 && store.connectionState == .online &&
+                store.state.control != nil
+        }
+        XCTAssertTrue(
+            recovered,
+            "transport cancellation must retry and restore online: events=\(http.eventsCalls) " +
+                "state=\(store.connectionState) error=\(store.lastErrorMessage ?? "nil")"
+        )
+        XCTAssertGreaterThanOrEqual(http.eventsCalls, 2)
+        XCTAssertEqual(store.state.cursor, 42)
+
+        continuation.finish()
+        store.unpairLocal()
+    }
+
+    /// `.pairingEpochChanged` belongs to an old pairing; the sync loop must
+    /// exit silently instead of reporting an offline error and retrying.
+    func testSyncLoopExitsSilentlyOnPairingEpochChanged() async throws {
+        let http = FakeHTTPTransport()
+        http.snapshotHandler = { Fixtures.snapshot() }
+        http.messagesHandler = { _, _ in Fixtures.emptyMessageList() }
+        http.eventsHandler = { _, _ in throw PigeonClientError.pairingEpochChanged }
+        http.quotasHandler = { Fixtures.emptyQuotaList() }
+        let ws = FakeWSStreaming()
+        ws.queued = [FakeWSStreaming.failingStream(PigeonClientError.pairingEpochChanged)]
+        let store = PigeonStore(
+            http: http, ws: ws,
+            tokenStore: InMemoryTokenStore(initial: "token-epoch-changed"),
+            profileStore: InMemoryProfileStore(baseURL: baseURL, device: device())
+        )
+
+        await store.restore()
+        let attempted = await waitFor { store.state.control != nil }
+        XCTAssertTrue(attempted)
+        try await Task.sleep(nanoseconds: 250_000_000)
+        XCTAssertEqual(http.eventsCalls, 0, "pairingEpochChanged must abort before event catch-up")
+        XCTAssertNil(store.lastErrorMessage)
+        XCTAssertNotEqual(store.connectionState, .offline)
+
+        store.unpairLocal()
+    }
+
+    // MARK: P0-05 pairing epoch isolation (store)
+
+    private func pairResponseB() -> PairCompleteResponse {
+        Fixtures.decode(PairCompleteResponse.self, """
+        {"v":"0.1","device":{"id":"dev_b","name":"B mac","platform":"macos","active":true},
+         "token":"pair-token-b"}
+        """)
+    }
+
+    private func uploadedAttachmentFixture() -> UploadedAttachment {
+        Fixtures.decode(UploadedAttachment.self, """
+        {"id":"att_epoch","media_type":"image/png","bytes":3,"digest":"\(Fixtures.digestA)"}
+        """)
+    }
+
+    private func quotaListFixture(slot: String, remaining: Double) -> QuotaList {
+        Fixtures.decode(QuotaList.self, """
+        {"v":"0.1","generated_at":"2026-12-25T08:00:00Z","quotas":[
+          {"slot":"\(slot)","provider":"codex","status":"ok","windows":[
+            {"name":"weekly","remaining_percent":\(remaining)}
+          ],"source":"rollout"}
+        ]}
+        """)
+    }
+
+    /// A read issued for pairing A that resolves after unpair + pairing B
+    /// must be dropped silently: it cannot write A's data into B's state or
+    /// clear B's credentials.
+    func testOldPairingReadAfterRepairIsDiscardedAndNewCredentialsSurvive() async throws {
+        let suspendedQuota = SuspendedFetch<QuotaList>()
+        var quotaAttempt = 0
+        let http = FakeHTTPTransport()
+        http.pairHandler = { _, _, _ in self.pairResponseB() }
+        http.snapshotHandler = { Fixtures.snapshot() }
+        http.messagesHandler = { _, _ in Fixtures.emptyMessageList() }
+        http.eventsHandler = { after, _ in Fixtures.emptyEvents(after: after) }
+        http.quotasHandler = {
+            quotaAttempt += 1
+            if quotaAttempt == 1 { return try await suspendedQuota.fetch() }
+            return Fixtures.emptyQuotaList()
+        }
+        let ws = FakeWSStreaming()
+        let first = liveAPNsStream()
+        let second = liveAPNsStream()
+        ws.queued = [first.stream, second.stream]
+        let tokens = InMemoryTokenStore(initial: "token-a")
+        let profiles = InMemoryProfileStore(baseURL: baseURL, device: device())
+        let store = PigeonStore(http: http, ws: ws, tokenStore: tokens, profileStore: profiles)
+
+        await store.restore()
+        let aSuspended = await waitFor {
+            suspendedQuota.pendingCount == 1 && store.connectionState == .online
+        }
+        XCTAssertTrue(aSuspended)
+        let epochA = store.pairingEpoch
+        XCTAssertEqual(epochA, 1)
+        XCTAssertEqual(http.pairingEpochs, [1])
+
+        store.unpairLocal()
+        XCTAssertEqual(store.pairingEpoch, 2)
+        let paired = await store.pair(serverURL: "http://127.0.0.1:8788", code: "code-b", deviceName: "B mac", platform: "macos")
+        XCTAssertTrue(paired)
+        let bOnline = await waitFor {
+            store.connectionState == .online && tokens.load() == "pair-token-b"
+        }
+        XCTAssertTrue(bOnline)
+        XCTAssertEqual(store.pairingEpoch, 3)
+        XCTAssertEqual(http.pairingEpochs, [1, 2, 3])
+        XCTAssertEqual(store.serverURL?.absoluteString, "http://127.0.0.1:8788")
+        XCTAssertEqual(http.bearerToken, "pair-token-b")
+
+        suspendedQuota.resumeNext(with: quotaListFixture(slot: "pairing-a", remaining: 1))
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertTrue(store.quotas.isEmpty, "late quota read from pairing A must be dropped")
+        XCTAssertNil(store.quotaError)
+        XCTAssertEqual(tokens.load(), "pair-token-b")
+        XCTAssertEqual(http.bearerToken, "pair-token-b")
+        XCTAssertEqual(store.serverURL?.absoluteString, "http://127.0.0.1:8788")
+        XCTAssertEqual(store.connectionState, .online)
+        XCTAssertNil(store.lastErrorMessage)
+        XCTAssertNotNil(store.state.control)
+
+        first.continuation.finish()
+        second.continuation.finish()
+        store.unpairLocal()
+    }
+
+    /// A late 401 from pairing A's in-flight read must not clear pairing B's
+    /// token/state or flip the connection to revoked.
+    func testStaleUnauthorizedFromOldPairingDoesNotClearNewCredentials() async throws {
+        let suspendedQuota = SuspendedFetch<QuotaList>()
+        var quotaAttempt = 0
+        let http = FakeHTTPTransport()
+        http.pairHandler = { _, _, _ in self.pairResponseB() }
+        http.snapshotHandler = { Fixtures.snapshot() }
+        http.messagesHandler = { _, _ in Fixtures.emptyMessageList() }
+        http.eventsHandler = { after, _ in Fixtures.emptyEvents(after: after) }
+        http.quotasHandler = {
+            quotaAttempt += 1
+            if quotaAttempt == 1 { return try await suspendedQuota.fetch() }
+            return Fixtures.emptyQuotaList()
+        }
+        let ws = FakeWSStreaming()
+        let first = liveAPNsStream()
+        let second = liveAPNsStream()
+        ws.queued = [first.stream, second.stream]
+        let tokens = InMemoryTokenStore(initial: "token-a")
+        let store = PigeonStore(
+            http: http, ws: ws, tokenStore: tokens,
+            profileStore: InMemoryProfileStore(baseURL: baseURL, device: device())
+        )
+
+        await store.restore()
+        let aSuspended = await waitFor {
+            suspendedQuota.pendingCount == 1 && store.connectionState == .online
+        }
+        XCTAssertTrue(aSuspended)
+        let epochA = store.pairingEpoch
+        store.unpairLocal()
+        let paired = await store.pair(serverURL: "http://127.0.0.1:8788", code: "code-b", deviceName: "B mac", platform: "macos")
+        XCTAssertTrue(paired)
+        let bOnline = await waitFor {
+            store.connectionState == .online && tokens.load() == "pair-token-b"
+        }
+        XCTAssertTrue(bOnline)
+        let epochB = store.pairingEpoch
+        XCTAssertGreaterThan(epochB, epochA)
+
+        suspendedQuota.failNext(with: PigeonClientError.unauthorized(
+            code: "UNAUTHENTICATED", message: "old token revoked"
+        ))
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertEqual(store.pairingEpoch, epochB, "stale 401 must not advance the new epoch")
+        XCTAssertEqual(tokens.load(), "pair-token-b")
+        XCTAssertEqual(http.bearerToken, "pair-token-b")
+        XCTAssertNotNil(store.state.control)
+        XCTAssertEqual(store.connectionState, .online)
+        XCTAssertNil(store.lastErrorMessage)
+
+        first.continuation.finish()
+        second.continuation.finish()
+        store.unpairLocal()
+    }
+
+    /// The composer entry points must reject a stale expected epoch before any
+    /// network call and without writing an error message.
+    func testComposerEntryPointsRejectStaleExpectedPairingEpochWithoutNetwork() async throws {
+        let http = FakeHTTPTransport()
+        http.pairHandler = { _, _, _ in self.pairResponseB() }
+        http.snapshotHandler = { Fixtures.snapshot() }
+        http.messagesHandler = { _, _ in Fixtures.emptyMessageList() }
+        http.eventsHandler = { after, _ in Fixtures.emptyEvents(after: after) }
+        http.quotasHandler = { Fixtures.emptyQuotaList() }
+        var uploadCalls = 0
+        http.uploadHandler = { _, _, _ in
+            uploadCalls += 1
+            return self.uploadedAttachmentFixture()
+        }
+        http.commandHandler = { command in
+            switch command.action {
+            case CommandAction.post:
+                return Fixtures.decode(CommandResponse.self, """
+                {"v":"0.1","status":"ok",
+                 "result":{"message":{"id":"msg_b_post","mission_id":"mis_alpha",
+                  "author_id":"device:b","kind":"chat.human","body":{"text":"from B"},
+                  "created_at":"2026-12-25T08:01:00Z"},"rev":6,"event_seq":44},
+                 "event_seq":44}
+                """)
+            case CommandAction.upsertWorkspace:
+                return CommandResponse(
+                    v: "0.1", msgID: command.msgID, status: "ok",
+                    result: Fixtures.jsonValue(WorkspaceBinding(
+                        workspaceKey: "repo:alpha", primaryPath: "/tmp/repo-alpha", rev: 1
+                    )),
+                    error: nil, eventSeq: 45, replay: false
+                )
+            case CommandAction.dispatch:
+                return CommandResponse(
+                    v: "0.1", msgID: command.msgID, status: "ok",
+                    result: nil, error: nil, eventSeq: 46, replay: false
+                )
+            default:
+                throw PigeonClientError.commandFailed(
+                    code: "UNEXPECTED", message: command.action, retryable: false
+                )
+            }
+        }
+        let ws = FakeWSStreaming()
+        let first = liveAPNsStream()
+        let second = liveAPNsStream()
+        ws.queued = [first.stream, second.stream]
+        let tokens = InMemoryTokenStore(initial: "token-a")
+        let store = PigeonStore(
+            http: http, ws: ws, tokenStore: tokens,
+            profileStore: InMemoryProfileStore(baseURL: baseURL, device: device())
+        )
+
+        await store.restore()
+        let aOnline = await waitFor { store.connectionState == .online }
+        XCTAssertTrue(aOnline)
+        let epochA = store.pairingEpoch
+        store.unpairLocal()
+        let paired = await store.pair(serverURL: "http://127.0.0.1:8788", code: "code-b", deviceName: "B mac", platform: "macos")
+        XCTAssertTrue(paired)
+        let bOnline = await waitFor {
+            store.connectionState == .online && tokens.load() == "pair-token-b"
+        }
+        XCTAssertTrue(bOnline)
+        let currentEpoch = store.pairingEpoch
+
+        // Leave a visible command error so the stale calls must not clear it.
+        _ = await store.postMessage(missionID: "mis_alpha", text: "   ")
+        XCTAssertEqual(store.lastCommandErrorMessage, "消息不能为空")
+        let commandsBefore = http.commandCalls.count
+
+        let stalePost = await store.postMessage(
+            missionID: "mis_alpha", text: "stale", expectedPairingEpoch: epochA
+        )
+        XCTAssertFalse(stalePost)
+        let staleUpload = await store.uploadAttachment(
+            missionID: "mis_alpha", mediaType: "image/png", data: Data([1, 2, 3]),
+            expectedPairingEpoch: epochA
+        )
+        XCTAssertNil(staleUpload)
+        let staleDispatch = await store.dispatchTask(
+            missionID: "mis_alpha", slot: "executor", providerKind: "codex",
+            permission: .readonly, prompt: "stale dispatch",
+            expectedPairingEpoch: epochA
+        )
+        XCTAssertFalse(staleDispatch)
+        XCTAssertEqual(http.commandCalls.count, commandsBefore, "stale epoch must not send commands")
+        XCTAssertEqual(uploadCalls, 0, "stale epoch must not upload bytes")
+        XCTAssertEqual(store.lastCommandErrorMessage, "消息不能为空", "stale epoch must not write errors")
+        XCTAssertEqual(store.pairingEpoch, currentEpoch)
+
+        // Matching expectations still work and are captured as the request epoch.
+        let upload = await store.uploadAttachment(
+            missionID: "mis_alpha", mediaType: "image/png", data: Data([1, 2, 3]),
+            expectedPairingEpoch: currentEpoch
+        )
+        XCTAssertNotNil(upload)
+        XCTAssertEqual(uploadCalls, 1)
+        let posted = await store.postMessage(
+            missionID: "mis_alpha", text: "fresh", expectedPairingEpoch: currentEpoch
+        )
+        XCTAssertTrue(posted)
+        XCTAssertNil(store.lastCommandErrorMessage)
+        XCTAssertEqual(store.state.missions.first?.rev, 6)
+        XCTAssertTrue(store.messages(for: "mis_alpha").contains { message in
+            message.id == "msg_b_post"
+        })
+
+        let bound = await store.upsertWorkspace(
+            workspaceKey: "repo:alpha", primaryPath: "/tmp/repo-alpha"
+        )
+        XCTAssertTrue(bound)
+        let dispatched = await store.dispatchTask(
+            missionID: "mis_alpha", slot: "executor", providerKind: "codex",
+            permission: .readonly, prompt: "fresh dispatch",
+            attachmentIDs: ["att_epoch"],
+            expectedPairingEpoch: currentEpoch
+        )
+        XCTAssertTrue(
+            dispatched,
+            "dispatch failed: \(store.lastCommandErrorMessage ?? "nil")"
+        )
+        XCTAssertTrue(http.commandCalls.contains { command in
+            command.action == CommandAction.dispatch && command.attachmentIDs == ["att_epoch"]
+        })
+        XCTAssertEqual(tokens.load(), "pair-token-b")
+        XCTAssertEqual(store.pairingEpoch, currentEpoch)
+        XCTAssertEqual(store.connectionState, .online)
+
+        first.continuation.finish()
+        second.continuation.finish()
+        store.unpairLocal()
+    }
+
+    /// A post receipt for pairing A that arrives after pairing B must be
+    /// discarded: no mission revision, message or error leaks into B.
+    func testOldPairingCommandReceiptAfterRepairIsDiscarded() async throws {
+        let suspendedCommand = SuspendedFetch<CommandResponse>()
+        var commandAttempt = 0
+        let http = FakeHTTPTransport()
+        http.pairHandler = { _, _, _ in self.pairResponseB() }
+        http.snapshotHandler = { Fixtures.snapshot() }
+        http.messagesHandler = { _, _ in Fixtures.emptyMessageList() }
+        http.eventsHandler = { after, _ in Fixtures.emptyEvents(after: after) }
+        http.quotasHandler = { Fixtures.emptyQuotaList() }
+        http.commandHandler = { _ in
+            commandAttempt += 1
+            if commandAttempt == 1 { return try await suspendedCommand.fetch() }
+            throw PigeonClientError.commandFailed(
+                code: "UNEXPECTED", message: "unexpected command", retryable: false
+            )
+        }
+        let ws = FakeWSStreaming()
+        let first = liveAPNsStream()
+        let second = liveAPNsStream()
+        ws.queued = [first.stream, second.stream]
+        let tokens = InMemoryTokenStore(initial: "token-a")
+        let store = PigeonStore(
+            http: http, ws: ws, tokenStore: tokens,
+            profileStore: InMemoryProfileStore(baseURL: baseURL, device: device())
+        )
+
+        await store.restore()
+        let aOnline = await waitFor { store.connectionState == .online }
+        XCTAssertTrue(aOnline)
+        let epochA = store.pairingEpoch
+        let postTask = Task { await store.postMessage(missionID: "mis_alpha", text: "from A") }
+        let commandInFlight = await waitFor { suspendedCommand.pendingCount == 1 }
+        XCTAssertTrue(commandInFlight)
+
+        store.unpairLocal()
+        let paired = await store.pair(serverURL: "http://127.0.0.1:8788", code: "code-b", deviceName: "B mac", platform: "macos")
+        XCTAssertTrue(paired)
+        let bOnline = await waitFor {
+            store.connectionState == .online && tokens.load() == "pair-token-b"
+        }
+        XCTAssertTrue(bOnline)
+        let epochB = store.pairingEpoch
+        XCTAssertGreaterThan(epochB, epochA)
+        XCTAssertEqual(store.state.missions.first?.rev, 5)
+
+        let lateReceipt = Fixtures.decode(CommandResponse.self, """
+        {"v":"0.1","status":"ok",
+         "result":{"message":{"id":"msg_old_a","mission_id":"mis_alpha",
+          "author_id":"device:a","kind":"chat.human","body":{"text":"from A"},
+          "created_at":"2026-12-25T08:01:00Z"},"rev":99,"event_seq":44},
+         "event_seq":44}
+        """)
+        suspendedCommand.resumeNext(with: lateReceipt)
+        let posted = await postTask.value
+        XCTAssertFalse(posted, "old pairing receipt must report failure")
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertEqual(store.state.missions.first?.rev, 5)
+        XCTAssertFalse(store.messages(for: "mis_alpha").contains { message in
+            message.id == "msg_old_a"
+        })
+        XCTAssertNil(store.lastCommandErrorMessage)
+        XCTAssertEqual(store.pairingEpoch, epochB)
+        XCTAssertEqual(tokens.load(), "pair-token-b")
+        XCTAssertEqual(store.connectionState, .online)
+
+        first.continuation.finish()
+        second.continuation.finish()
+        store.unpairLocal()
+    }
+
+    /// A late 401 command receipt from pairing A must not clear pairing B's
+    /// credentials or enter the revoked state.
+    func testOldPairingCommandUnauthorizedAfterRepairDoesNotClearNewCredentials() async throws {
+        let suspendedCommand = SuspendedFetch<CommandResponse>()
+        var commandAttempt = 0
+        let http = FakeHTTPTransport()
+        http.pairHandler = { _, _, _ in self.pairResponseB() }
+        http.snapshotHandler = { Fixtures.snapshot() }
+        http.messagesHandler = { _, _ in Fixtures.emptyMessageList() }
+        http.eventsHandler = { after, _ in Fixtures.emptyEvents(after: after) }
+        http.quotasHandler = { Fixtures.emptyQuotaList() }
+        http.commandHandler = { _ in
+            commandAttempt += 1
+            if commandAttempt == 1 { return try await suspendedCommand.fetch() }
+            throw PigeonClientError.commandFailed(
+                code: "UNEXPECTED", message: "unexpected command", retryable: false
+            )
+        }
+        let ws = FakeWSStreaming()
+        let first = liveAPNsStream()
+        let second = liveAPNsStream()
+        ws.queued = [first.stream, second.stream]
+        let tokens = InMemoryTokenStore(initial: "token-a")
+        let store = PigeonStore(
+            http: http, ws: ws, tokenStore: tokens,
+            profileStore: InMemoryProfileStore(baseURL: baseURL, device: device())
+        )
+
+        await store.restore()
+        let aOnline = await waitFor { store.connectionState == .online }
+        XCTAssertTrue(aOnline)
+        let postTask = Task { await store.postMessage(missionID: "mis_alpha", text: "from A") }
+        let commandInFlight = await waitFor { suspendedCommand.pendingCount == 1 }
+        XCTAssertTrue(commandInFlight)
+
+        store.unpairLocal()
+        let paired = await store.pair(serverURL: "http://127.0.0.1:8788", code: "code-b", deviceName: "B mac", platform: "macos")
+        XCTAssertTrue(paired)
+        let bOnline = await waitFor {
+            store.connectionState == .online && tokens.load() == "pair-token-b"
+        }
+        XCTAssertTrue(bOnline)
+        let epochB = store.pairingEpoch
+
+        suspendedCommand.failNext(with: PigeonClientError.unauthorized(
+            code: "UNAUTHENTICATED", message: "old token revoked"
+        ))
+        let posted = await postTask.value
+        XCTAssertFalse(posted)
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertEqual(tokens.load(), "pair-token-b")
+        XCTAssertEqual(http.bearerToken, "pair-token-b")
+        XCTAssertNotNil(store.state.control)
+        XCTAssertEqual(store.connectionState, .online)
+        XCTAssertEqual(store.pairingEpoch, epochB)
+        XCTAssertNil(store.lastErrorMessage)
+        XCTAssertNil(store.lastCommandErrorMessage)
+
+        first.continuation.finish()
+        second.continuation.finish()
+        store.unpairLocal()
+    }
+
+    /// An upload in flight for pairing A must not report success into pairing
+    /// B or write an error after the repair.
+    func testOldPairingUploadAfterRepairIsDiscarded() async throws {
+        let suspendedUpload = SuspendedFetch<UploadedAttachment>()
+        let http = FakeHTTPTransport()
+        http.pairHandler = { _, _, _ in self.pairResponseB() }
+        http.snapshotHandler = { Fixtures.snapshot() }
+        http.messagesHandler = { _, _ in Fixtures.emptyMessageList() }
+        http.eventsHandler = { after, _ in Fixtures.emptyEvents(after: after) }
+        http.quotasHandler = { Fixtures.emptyQuotaList() }
+        http.uploadHandler = { _, _, _ in try await suspendedUpload.fetch() }
+        let ws = FakeWSStreaming()
+        let first = liveAPNsStream()
+        let second = liveAPNsStream()
+        ws.queued = [first.stream, second.stream]
+        let tokens = InMemoryTokenStore(initial: "token-a")
+        let store = PigeonStore(
+            http: http, ws: ws, tokenStore: tokens,
+            profileStore: InMemoryProfileStore(baseURL: baseURL, device: device())
+        )
+
+        await store.restore()
+        let aOnline = await waitFor { store.connectionState == .online }
+        XCTAssertTrue(aOnline)
+        let epochA = store.pairingEpoch
+        let uploadTask = Task {
+            await store.uploadAttachment(
+                missionID: "mis_alpha", mediaType: "image/png", data: Data([1, 2, 3])
+            )
+        }
+        let uploadInFlight = await waitFor { suspendedUpload.pendingCount == 1 }
+        XCTAssertTrue(uploadInFlight)
+
+        store.unpairLocal()
+        let paired = await store.pair(serverURL: "http://127.0.0.1:8788", code: "code-b", deviceName: "B mac", platform: "macos")
+        XCTAssertTrue(paired)
+        let bOnline = await waitFor {
+            store.connectionState == .online && tokens.load() == "pair-token-b"
+        }
+        XCTAssertTrue(bOnline)
+        XCTAssertGreaterThan(store.pairingEpoch, epochA)
+
+        suspendedUpload.resumeNext(with: uploadedAttachmentFixture())
+        let uploaded = await uploadTask.value
+        XCTAssertNil(uploaded, "upload from pairing A must not report success")
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertNil(store.lastCommandErrorMessage)
+        XCTAssertEqual(tokens.load(), "pair-token-b")
+        XCTAssertEqual(http.bearerToken, "pair-token-b")
+        XCTAssertEqual(store.connectionState, .online)
+
+        first.continuation.finish()
+        second.continuation.finish()
+        store.unpairLocal()
+    }
+
+    /// The APNs upload in flight for pairing A must not hold the "uploading"
+    /// flag for pairing B: B uploads the device token promptly, and the late A
+    /// completion is discarded.
+    func testOldPairingAPNsUploadCannotBlockOrMarkNewPairingUpload() async throws {
+        let suspendedAPNs = SuspendedFetch<String>()
+        var apnsAttempt = 0
+        let http = FakeHTTPTransport()
+        http.pairHandler = { _, _, _ in self.pairResponseB() }
+        http.snapshotHandler = { Fixtures.snapshot() }
+        http.messagesHandler = { _, _ in Fixtures.emptyMessageList() }
+        http.eventsHandler = { after, _ in Fixtures.emptyEvents(after: after) }
+        http.quotasHandler = { Fixtures.emptyQuotaList() }
+        http.apnsHandler = { _ in
+            apnsAttempt += 1
+            if apnsAttempt == 1 { _ = try await suspendedAPNs.fetch() }
+        }
+        let ws = FakeWSStreaming()
+        let first = liveAPNsStream()
+        let second = liveAPNsStream()
+        ws.queued = [first.stream, second.stream]
+        let tokens = InMemoryTokenStore(initial: "token-a")
+        let store = PigeonStore(
+            http: http, ws: ws, tokenStore: tokens,
+            profileStore: InMemoryProfileStore(baseURL: baseURL, device: device())
+        )
+
+        await store.restore()
+        let aOnline = await waitFor { store.connectionState == .online }
+        XCTAssertTrue(aOnline)
+        let registerTask = Task { await store.registerAPNSToken(self.apnsHexA) }
+        let aUploadSuspended = await waitFor {
+            suspendedAPNs.pendingCount == 1 && http.apnsUpdates == [self.apnsHexA]
+        }
+        XCTAssertTrue(aUploadSuspended)
+
+        store.unpairLocal()
+        let paired = await store.pair(serverURL: "http://127.0.0.1:8788", code: "code-b", deviceName: "B mac", platform: "macos")
+        XCTAssertTrue(paired)
+        let bUploaded = await waitFor {
+            store.connectionState == .online &&
+                http.apnsUpdates == [self.apnsHexA, self.apnsHexA]
+        }
+        XCTAssertTrue(
+            bUploaded,
+            "pairing B must upload the pending APNs token: updates=\(http.apnsUpdates)"
+        )
+
+        suspendedAPNs.resumeNext(with: "old-upload-completed")
+        _ = await registerTask.value
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertEqual(http.apnsUpdates, [apnsHexA, apnsHexA])
+        XCTAssertEqual(tokens.load(), "pair-token-b")
+        XCTAssertEqual(store.connectionState, .online)
+        XCTAssertNil(store.lastErrorMessage)
+
+        first.continuation.finish()
+        second.continuation.finish()
+        store.unpairLocal()
+    }
+
+    /// The accepted unauthorized path advances the pairing epoch (and notifies
+    /// the transport); unlike a stale 401 it does clear the credentials.
+    func testAcceptedUnauthorizedAdvancesPairingEpochAndClearsCredentials() async {
+        let http = FakeHTTPTransport()
+        http.snapshotHandler = {
+            throw PigeonClientError.unauthorized(code: "UNAUTHENTICATED", message: "revoked")
+        }
+        let ws = FakeWSStreaming()
+        let tokens = InMemoryTokenStore(initial: "token-revoked")
+        let store = PigeonStore(
+            http: http, ws: ws, tokenStore: tokens,
+            profileStore: InMemoryProfileStore(baseURL: baseURL, device: device())
+        )
+
+        await store.restore()
+        let revoked = await waitFor { store.connectionState == .revoked }
+        XCTAssertTrue(revoked)
+        XCTAssertEqual(store.pairingEpoch, 2)
+        XCTAssertEqual(http.pairingEpochs, [1, 2])
+        XCTAssertNil(tokens.load())
+        XCTAssertNil(http.bearerToken)
+        XCTAssertNil(store.state.control)
+
+        store.unpairLocal()
+        XCTAssertEqual(store.pairingEpoch, 3)
+        XCTAssertEqual(http.pairingEpochs, [1, 2, 3])
     }
 }
 

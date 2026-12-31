@@ -43,6 +43,11 @@ public enum PigeonConnectionState: Equatable, Sendable {
 public final class PigeonStore: ObservableObject {
     @Published public private(set) var state = PigeonState()
     @Published public private(set) var connectionState: PigeonConnectionState = .unpaired
+    /// Monotonic identity of the current pairing. It advances on every
+    /// unpair, revocation and (re)pairing, so asynchronous work captured for
+    /// an older server can be recognized and dropped before it touches the
+    /// new server's credentials or state.
+    @Published public private(set) var pairingEpoch: UInt64 = 0
     @Published public private(set) var lastSyncedAt: Date?
     @Published public private(set) var pairedDevice: DeviceView?
     @Published public private(set) var serverURL: URL?
@@ -108,7 +113,11 @@ public final class PigeonStore: ObservableObject {
     private var lastNetworkSnapshot: NetworkPathSnapshot?
     private var lastCommandErrorIsTransport = false
     private var generation: UInt64 = 0
-    private var messageLoadCounts: [String: Int] = [:]
+    /// In-flight message load counts keyed by sync generation. A stale
+    /// generation can never keep the current generation's history load from
+    /// starting; entries for old generations are dropped on every generation
+    /// switch.
+    private var messageLoadCounts: [UInt64: [String: Int]] = [:]
     /// Hot-path arbiter for `connectionState` / `lastSyncedAt` writes. Every
     /// heartbeat/event frame goes through it so an unchanged frame is a no-op.
     private var connectionCoordinator = ConnectionCoordinator()
@@ -181,7 +190,11 @@ public final class PigeonStore: ObservableObject {
     }
 
     public func isLoadingMessages(for missionID: String) -> Bool {
-        (messageLoadCounts[missionID] ?? 0) > 0
+        isLoadingMessages(for: missionID, generation: generation)
+    }
+
+    func isLoadingMessages(for missionID: String, generation loadGeneration: UInt64) -> Bool {
+        (messageLoadCounts[loadGeneration]?[missionID] ?? 0) > 0
     }
 
     public func sessions(for missionID: String) -> [SessionSnapshot] {
@@ -403,6 +416,7 @@ public final class PigeonStore: ObservableObject {
             setConnectionState(.unpaired)
             return
         }
+        advancePairingEpoch()
         serverURL = url
         http.baseURL = url
         http.bearerToken = token
@@ -432,12 +446,15 @@ public final class PigeonStore: ObservableObject {
             lastErrorMessage = "配对码与设备名不能为空"
             return false
         }
+        advancePairingEpoch()
+        let epoch = pairingEpoch
         cancelSyncLoop()
         http.baseURL = url
         http.bearerToken = nil
         setConnectionState(.connecting)
         do {
             let response = try await http.pairComplete(code: trimmedCode, name: trimmedName, platform: platform)
+            guard epoch == pairingEpoch else { return false }
             guard tokenStore.save(response.token) else {
                 lastErrorMessage = "无法把设备凭据写入 Keychain"
                 setConnectionState(.unpaired)
@@ -481,6 +498,10 @@ public final class PigeonStore: ObservableObject {
             Task { [weak self] in await self?.uploadAPNSTokenIfPossible() }
             return true
         } catch {
+            guard epoch == pairingEpoch else { return false }
+            if let clientError = error as? PigeonClientError, clientError.isPairingEpochChanged {
+                return false
+            }
             stopNetworkMonitoring()
             lastErrorMessage = Self.message(for: error)
             setConnectionState(.unpaired)
@@ -492,7 +513,10 @@ public final class PigeonStore: ObservableObject {
     /// to the pairing guide. It does not revoke the device server-side (use
     /// `pigeond admin revoke-device` for that; the next request will 401).
     public func unpairLocal() {
-        bestEffortClearServerAPNSToken()
+        let clearURL = serverURL
+        let clearBearer = http.bearerToken
+        advancePairingEpoch()
+        bestEffortClearServerAPNSToken(url: clearURL, bearerToken: clearBearer)
         cancelSyncLoop()
         stopNetworkMonitoring()
         tokenStore.clear()
@@ -632,10 +656,12 @@ public final class PigeonStore: ObservableObject {
     /// uploads it immediately; otherwise the next pair/restore uploads it.
     @discardableResult
     public func registerAPNSToken(_ token: String) async -> Bool {
+        let epoch = pairingEpoch
         guard let normalized = Self.normalizeAPNSToken(token) else { return false }
         apnsDeviceToken = normalized
         uploadedAPNSToken = nil
         await uploadAPNSTokenIfPossible()
+        guard epoch == pairingEpoch else { return false }
         return uploadedAPNSToken == normalized
     }
 
@@ -655,17 +681,22 @@ public final class PigeonStore: ObservableObject {
     /// Success is remembered for the current connection; failures leave the
     /// marker unset so the next bootstrap/foreground catch-up retries.
     private func uploadAPNSTokenIfPossible() async {
+        let epoch = pairingEpoch
         guard let token = apnsDeviceToken, !token.isEmpty else { return }
         guard connectionState != .unpaired, connectionState != .revoked else { return }
         guard serverURL != nil, (http.bearerToken ?? "").isEmpty == false else { return }
         guard uploadedAPNSToken != token, !isUploadingAPNSToken else { return }
         isUploadingAPNSToken = true
-        defer { isUploadingAPNSToken = false }
+        defer {
+            if epoch == pairingEpoch { isUploadingAPNSToken = false }
+        }
         do {
             try await http.updateAPNSToken(token)
+            guard epoch == pairingEpoch else { return }
             uploadedAPNSToken = token
         } catch let error as PigeonClientError where error.isUnauthorized {
-            handleUnauthorized()
+            guard epoch == pairingEpoch else { return }
+            handleUnauthorized(epoch: epoch)
         } catch {
             // Deliberately silent: never surface an APNs token in an error
             // message. The next bootstrap or foreground resume retries.
@@ -675,10 +706,10 @@ public final class PigeonStore: ObservableObject {
     /// Capture the current credentials before local teardown and make one
     /// best-effort authenticated clear call on a fresh transport. A clear is
     /// only attempted when this session actually received an APNs token.
-    private func bestEffortClearServerAPNSToken() {
+    private func bestEffortClearServerAPNSToken(url: URL?, bearerToken: String?) {
         guard apnsDeviceToken != nil,
-              let url = serverURL,
-              let bearer = http.bearerToken, !bearer.isEmpty,
+              let url,
+              let bearer = bearerToken, !bearer.isEmpty,
               connectionState != .unpaired, connectionState != .revoked else { return }
         let transport = apnsTokenTransportFactory(url, bearer)
         Task { try? await transport.updateAPNSToken("") }
@@ -773,6 +804,7 @@ public final class PigeonStore: ObservableObject {
 
     private func cancelSyncLoop() {
         generation &+= 1
+        messageLoadCounts.removeAll()
         syncTask?.cancel()
         syncTask = nil
         ws.cancel()
@@ -787,8 +819,9 @@ public final class PigeonStore: ObservableObject {
     }
 
     private func runSyncLoop(generation myGeneration: UInt64) async {
+        let epoch = pairingEpoch
         var attempt = 0
-        while !Task.isCancelled, myGeneration == generation {
+        while !Task.isCancelled, myGeneration == generation, epoch == pairingEpoch {
             do {
                 if state.control == nil {
                     try await bootstrapOnce()
@@ -798,9 +831,9 @@ public final class PigeonStore: ObservableObject {
                     try await flushPendingRefreshes()
                     try await catchUpEventsOnce()
                 }
-                if Task.isCancelled || myGeneration != generation { return }
+                if Task.isCancelled || myGeneration != generation || epoch != pairingEpoch { return }
                 let reset = try await consumeWebSocket()
-                if Task.isCancelled || myGeneration != generation { return }
+                if Task.isCancelled || myGeneration != generation || epoch != pairingEpoch { return }
                 if reset {
                     handleStreamReset()
                     attempt = 0
@@ -815,18 +848,34 @@ public final class PigeonStore: ObservableObject {
                 attempt = 0
                 continue
             } catch is CancellationError {
+                // A real task cancellation or pairing/generation change ends
+                // this loop. A transport-level `CancellationError` (for
+                // example a URLSession reset triggered by an unrelated read)
+                // leaves the task alive and the generation unchanged: treat it
+                // as a recoverable outage and let the backoff loop retry.
+                if Task.isCancelled || myGeneration != generation || epoch != pairingEpoch {
+                    return
+                }
+                if connectionState != .revoked && connectionState != .unpaired {
+                    setConnectionState(.offline)
+                }
+            } catch let error as PigeonClientError where error.isPairingEpochChanged {
+                // Stale pairing request: silently abandon the old loop.
                 return
             } catch let error as PigeonClientError where error.isUnauthorized {
-                handleUnauthorized()
+                handleUnauthorized(epoch: epoch)
                 return
             } catch {
-                if Task.isCancelled { return }
+                if Task.isCancelled || myGeneration != generation || epoch != pairingEpoch { return }
+                if let clientError = error as? PigeonClientError, clientError.isPairingEpochChanged {
+                    return
+                }
                 lastErrorMessage = Self.message(for: error)
                 if connectionState != .revoked && connectionState != .unpaired {
                     setConnectionState(.offline)
                 }
             }
-            if Task.isCancelled || myGeneration != generation { return }
+            if Task.isCancelled || myGeneration != generation || epoch != pairingEpoch { return }
             if connectionState == .revoked || connectionState == .unpaired { return }
             attempt += 1
             let delay = min(pow(2.0, Double(attempt - 1)) * 0.5, 8.0)
@@ -841,6 +890,7 @@ public final class PigeonStore: ObservableObject {
     /// Initial hydration order is strict: GET /v0/snapshot, then every
     /// GET /v0/missions/{id}/messages, then consumeWebSocket(after: cursor).
     private func bootstrapOnce() async throws {
+        let epoch = pairingEpoch
         if connectionState == .revoked || connectionState == .unpaired || serverURL == nil {
             throw CancellationError()
         }
@@ -863,6 +913,10 @@ public final class PigeonStore: ObservableObject {
         do {
             snapshot = try await http.snapshot()
             try Task.checkCancellation()
+            guard epoch == pairingEpoch else {
+                refreshCoordinator.failSnapshot(snapshotRequest)
+                throw CancellationError()
+            }
         } catch {
             refreshCoordinator.failSnapshot(snapshotRequest)
             throw error
@@ -871,7 +925,10 @@ public final class PigeonStore: ObservableObject {
             snapshotRequest,
             responseStreamID: snapshot.streamID,
             generation: generation,
-            streamID: state.streamID
+            streamID: state.streamID,
+            snapshotHighWater: snapshot.highWater,
+            appliedCursor: state.cursor,
+            appliedHighWater: state.highWater
         ) {
         case .stale:
             return
@@ -887,7 +944,7 @@ public final class PigeonStore: ObservableObject {
             }
             if !hadSnapshot {
                 state.highWater = max(state.highWater, priorHighWater)
-                state.cursor = snapshot.highWater
+                state.cursor = max(state.cursor, snapshot.highWater)
             }
         }
         let missionIDs = prioritizedMissionIDs(snapshot.missions.map(\.id))
@@ -896,6 +953,7 @@ public final class PigeonStore: ObservableObject {
             if loadedMessageMissionIDs.contains(missionID) { continue }
             try await loadMessages(missionID: missionID)
         }
+        guard epoch == pairingEpoch else { throw CancellationError() }
         markSynced(force: true)
         if lastErrorMessage != nil { lastErrorMessage = nil }
         clearTransportCommandErrorIfNeeded()
@@ -908,11 +966,13 @@ public final class PigeonStore: ObservableObject {
     }
 
     private func catchUpEventsOnce() async throws {
+        let epoch = pairingEpoch
         var after = state.cursor
         var pages = 0
         while true {
             let batch = try await http.events(after: after, limit: 200)
             try Task.checkCancellation()
+            guard epoch == pairingEpoch else { throw CancellationError() }
             if batch.streamID != state.streamID {
                 handleStreamReset()
                 throw StreamResetSignal()
@@ -927,10 +987,12 @@ public final class PigeonStore: ObservableObject {
             }
             try await handle(effects)
             try Task.checkCancellation()
+            guard epoch == pairingEpoch else { throw CancellationError() }
             after = state.cursor
             pages += 1
             if !batch.hasMore || pages > 10_000 { break }
         }
+        guard epoch == pairingEpoch else { throw CancellationError() }
         markSynced(force: true)
         if lastErrorMessage != nil { lastErrorMessage = nil }
         clearTransportCommandErrorIfNeeded()
@@ -986,8 +1048,11 @@ public final class PigeonStore: ObservableObject {
     /// Refetch snapshot without moving the applied event cursor. Snapshot has
     /// no message bodies, so advancing cursor from it would skip chat events.
     private func fetchSnapshotKeepingCursor(mode: SnapshotFetchMode) async throws {
+        let epoch = pairingEpoch
         var currentMode = mode
+        var staleRetries = 0
         while true {
+            guard epoch == pairingEpoch else { throw CancellationError() }
             let request: MissionRefreshCoordinator.Request?
             switch currentMode {
             case .refresh:
@@ -1006,6 +1071,10 @@ public final class PigeonStore: ObservableObject {
             do {
                 snapshot = try await http.snapshot()
                 try Task.checkCancellation()
+                guard epoch == pairingEpoch else {
+                    refreshCoordinator.failSnapshot(request)
+                    throw CancellationError()
+                }
             } catch {
                 refreshCoordinator.failSnapshot(request)
                 throw error
@@ -1014,15 +1083,28 @@ public final class PigeonStore: ObservableObject {
                 request,
                 responseStreamID: snapshot.streamID,
                 generation: generation,
-                streamID: state.streamID
+                streamID: state.streamID,
+                snapshotHighWater: snapshot.highWater,
+                appliedCursor: state.cursor,
+                appliedHighWater: state.highWater
             )
             switch verdict {
             case .stale:
+                // Same-generation but older than the applied WS state: keep
+                // the refresh demand and refetch, bounded so a server that
+                // keeps returning an old snapshot cannot spin forever.
+                if refreshCoordinator.pendingSnapshot,
+                   staleRetries < Self.maxStaleSnapshotRetries {
+                    staleRetries += 1
+                    currentMode = .refresh
+                    continue
+                }
                 return
             case .streamReset:
                 handleStreamReset()
                 throw StreamResetSignal()
             case .apply(let clearPending):
+                staleRetries = 0
                 _ = PigeonReducer.apply(snapshot: snapshot, to: &state)
                 guard !clearPending, refreshCoordinator.pendingSnapshot else { return }
                 currentMode = .refresh
@@ -1042,8 +1124,10 @@ public final class PigeonStore: ObservableObject {
     }
 
     private func loadMissingMissionMessages() async throws {
+        let loadGeneration = generation
         let missing = state.missions.map(\.id).filter { missionID in
-            !loadedMessageMissionIDs.contains(missionID) && !isLoadingMessages(for: missionID)
+            !loadedMessageMissionIDs.contains(missionID) &&
+                !isLoadingMessages(for: missionID, generation: loadGeneration)
         }
         for missionID in prioritizedMissionIDs(missing) {
             try Task.checkCancellation()
@@ -1051,16 +1135,22 @@ public final class PigeonStore: ObservableObject {
         }
     }
 
-    private func beginMessageLoad(_ missionID: String) {
-        messageLoadCounts[missionID, default: 0] += 1
+    private func beginMessageLoad(_ missionID: String, generation loadGeneration: UInt64) {
+        messageLoadCounts[loadGeneration, default: [:]][missionID, default: 0] += 1
     }
 
-    private func endMessageLoad(_ missionID: String) {
-        let next = (messageLoadCounts[missionID] ?? 1) - 1
+    private func endMessageLoad(_ missionID: String, generation loadGeneration: UInt64) {
+        guard var counts = messageLoadCounts[loadGeneration] else { return }
+        let next = (counts[missionID] ?? 1) - 1
         if next > 0 {
-            messageLoadCounts[missionID] = next
+            counts[missionID] = next
         } else {
-            messageLoadCounts.removeValue(forKey: missionID)
+            counts.removeValue(forKey: missionID)
+        }
+        if counts.isEmpty {
+            messageLoadCounts.removeValue(forKey: loadGeneration)
+        } else {
+            messageLoadCounts[loadGeneration] = counts
         }
     }
 
@@ -1073,8 +1163,11 @@ public final class PigeonStore: ObservableObject {
     /// completing request did not satisfy the latest demand (a refresh arrived
     /// while the fetch was suspended) the loop fetches once more.
     private func fetchMessages(missionID: String, mode: MessageFetchMode) async throws {
+        let epoch = pairingEpoch
         var currentMode = mode
         while true {
+            guard epoch == pairingEpoch else { throw CancellationError() }
+            let loadGeneration = generation
             let request: MissionRefreshCoordinator.MessageRequest?
             switch currentMode {
             case .refresh:
@@ -1089,13 +1182,18 @@ public final class PigeonStore: ObservableObject {
             // Another task already owns this mission's in-flight slot; its
             // completion loop drains the pending demand.
             guard let request else { return }
-            beginMessageLoad(missionID)
+            beginMessageLoad(missionID, generation: loadGeneration)
             let list: MessageList
             do {
                 list = try await http.messages(missionID: missionID, limit: 100)
                 try Task.checkCancellation()
+                guard epoch == pairingEpoch else {
+                    endMessageLoad(missionID, generation: loadGeneration)
+                    refreshCoordinator.failMessageRefresh(request)
+                    throw CancellationError()
+                }
             } catch {
-                endMessageLoad(missionID)
+                endMessageLoad(missionID, generation: loadGeneration)
                 refreshCoordinator.failMessageRefresh(request)
                 throw error
             }
@@ -1107,14 +1205,14 @@ public final class PigeonStore: ObservableObject {
             )
             switch verdict {
             case .stale:
-                endMessageLoad(missionID)
+                endMessageLoad(missionID, generation: loadGeneration)
                 return
             case .streamReset:
-                endMessageLoad(missionID)
+                endMessageLoad(missionID, generation: loadGeneration)
                 handleStreamReset()
                 throw StreamResetSignal()
             case .apply(let clearPending):
-                endMessageLoad(missionID)
+                endMessageLoad(missionID, generation: loadGeneration)
                 if state.control != nil,
                    !state.missions.contains(where: { mission in mission.id == missionID }) {
                     return
@@ -1129,6 +1227,7 @@ public final class PigeonStore: ObservableObject {
     }
 
     public func ensureMessagesLoaded(missionID: String) async {
+        let epoch = pairingEpoch
         let trimmed = missionID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         guard connectionState != .unpaired, connectionState != .revoked,
@@ -1138,11 +1237,15 @@ public final class PigeonStore: ObservableObject {
             try await loadMessages(missionID: trimmed)
         } catch is CancellationError {
             return
+        } catch let error as PigeonClientError where error.isPairingEpochChanged {
+            return
         } catch let error as PigeonClientError where error.isUnauthorized {
-            handleUnauthorized()
+            guard epoch == pairingEpoch else { return }
+            handleUnauthorized(epoch: epoch)
         } catch is StreamResetSignal {
             return
         } catch {
+            guard !isStalePairing(epoch, error: error) else { return }
             lastErrorMessage = Self.message(for: error)
         }
     }
@@ -1152,6 +1255,7 @@ public final class PigeonStore: ObservableObject {
     /// the app returns to the foreground. A failed read keeps the currently
     /// visible history intact and stays pending so the next reconnect retries.
     public func refreshMissionMessages(missionID: String) async {
+        let epoch = pairingEpoch
         let trimmed = missionID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         guard connectionState != .unpaired, connectionState != .revoked,
@@ -1161,11 +1265,15 @@ public final class PigeonStore: ObservableObject {
             try await fetchMessages(missionID: trimmed, mode: .refresh)
         } catch is CancellationError {
             return
+        } catch let error as PigeonClientError where error.isPairingEpochChanged {
+            return
         } catch let error as PigeonClientError where error.isUnauthorized {
-            handleUnauthorized()
+            guard epoch == pairingEpoch else { return }
+            handleUnauthorized(epoch: epoch)
         } catch is StreamResetSignal {
             return
         } catch {
+            guard !isStalePairing(epoch, error: error) else { return }
             lastErrorMessage = Self.message(for: error)
         }
     }
@@ -1180,12 +1288,13 @@ public final class PigeonStore: ObservableObject {
 
     /// Returns true when a stream_id change requires a fresh snapshot.
     private func consumeWebSocket() async throws -> Bool {
+        let epoch = pairingEpoch
         guard let url = serverURL, let token = http.bearerToken, !token.isEmpty else {
             throw CancellationError()
         }
         let stream = ws.frames(baseURL: url, token: token, after: state.cursor)
         for try await frame in stream {
-            if Task.isCancelled { throw CancellationError() }
+            if Task.isCancelled || epoch != pairingEpoch { throw CancellationError() }
             // Reduce into a local copy first: an unchanged heartbeat must be a
             // pure no-op (no `@Published state` write), and the frame's effects
             // tell us whether anything actually advanced.
@@ -1216,11 +1325,15 @@ public final class PigeonStore: ObservableObject {
                 break
             }
             try await handle(effects)
+            if epoch != pairingEpoch { throw CancellationError() }
         }
+        if epoch != pairingEpoch { throw CancellationError() }
         return false
     }
 
-    private func handleUnauthorized() {
+    private func handleUnauthorized(epoch: UInt64) {
+        guard epoch == pairingEpoch else { return }
+        advancePairingEpoch()
         cancelSyncLoop()
         stopNetworkMonitoring()
         http.bearerToken = nil
@@ -1264,6 +1377,7 @@ public final class PigeonStore: ObservableObject {
 
     @discardableResult
     public func createMission(title: String, workspaceKey: String, templateRef: String = "core/0.1") async -> Bool {
+        let epoch = pairingEpoch
         lastCommandErrorMessage = nil
         let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedWorkspace = workspaceKey.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1282,6 +1396,7 @@ public final class PigeonStore: ObservableObject {
         )
         do {
             let response = try await http.command(command)
+            guard epoch == pairingEpoch else { return false }
             guard let mission = response.result?.decoded(MissionSnapshot.self) else {
                 lastCommandErrorMessage = "create_mission 回执无法解析"
                 return false
@@ -1290,12 +1405,18 @@ public final class PigeonStore: ObservableObject {
             markSynced(force: true)
             return true
         } catch {
-            return handleCommandError(error)
+            return handleCommandError(error, epoch: epoch)
         }
     }
 
     @discardableResult
-    public func postMessage(missionID: String, text: String) async -> Bool {
+    public func postMessage(
+        missionID: String,
+        text: String,
+        expectedPairingEpoch: UInt64? = nil
+    ) async -> Bool {
+        if let expectedPairingEpoch, expectedPairingEpoch != pairingEpoch { return false }
+        let epoch = expectedPairingEpoch ?? pairingEpoch
         lastCommandErrorMessage = nil
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -1316,6 +1437,7 @@ public final class PigeonStore: ObservableObject {
         )
         do {
             let response = try await http.command(command)
+            guard epoch == pairingEpoch else { return false }
             guard let result = response.result?.decoded(PostMessageResult.self) else {
                 lastCommandErrorMessage = "post 回执无法解析"
                 return false
@@ -1324,7 +1446,7 @@ public final class PigeonStore: ObservableObject {
             markSynced(force: true)
             return true
         } catch {
-            return handleCommandError(error, missionID: missionID)
+            return handleCommandError(error, missionID: missionID, epoch: epoch)
         }
     }
 
@@ -1335,6 +1457,7 @@ public final class PigeonStore: ObservableObject {
     /// the receipt carries the authoritative archived MissionSnapshot.
     @discardableResult
     public func archiveMission(missionID: String) async -> Bool {
+        let epoch = pairingEpoch
         lastCommandErrorMessage = nil
         do { try requireWritable() } catch { lastCommandErrorMessage = Self.message(for: error); return false }
         guard let mission = state.missions.first(where: { candidate in candidate.id == missionID }) else {
@@ -1350,6 +1473,7 @@ public final class PigeonStore: ObservableObject {
         )
         do {
             let response = try await http.command(command)
+            guard epoch == pairingEpoch else { return false }
             guard let archived = response.result?.decoded(MissionSnapshot.self) else {
                 lastCommandErrorMessage = "archive_mission 回执无法解析"
                 return false
@@ -1358,7 +1482,7 @@ public final class PigeonStore: ObservableObject {
             markSynced(force: true)
             return true
         } catch {
-            return handleCommandError(error, missionID: missionID)
+            return handleCommandError(error, missionID: missionID, epoch: epoch)
         }
     }
 
@@ -1369,6 +1493,7 @@ public final class PigeonStore: ObservableObject {
     public func renameMission(
         missionID: String, title: String, expectedRev: Int64? = nil
     ) async -> Bool {
+        let epoch = pairingEpoch
         lastCommandErrorMessage = nil
         let trimmedMissionID = missionID.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1395,6 +1520,7 @@ public final class PigeonStore: ObservableObject {
         )
         do {
             let response = try await http.command(command)
+            guard epoch == pairingEpoch else { return false }
             guard let renamed = response.result?.decoded(MissionSnapshot.self) else {
                 lastCommandErrorMessage = "rename_mission 回执无法解析"
                 return false
@@ -1403,7 +1529,7 @@ public final class PigeonStore: ObservableObject {
             markSynced(force: true)
             return true
         } catch {
-            return handleCommandError(error, missionID: trimmedMissionID)
+            return handleCommandError(error, missionID: trimmedMissionID, epoch: epoch)
         }
     }
 
@@ -1412,6 +1538,7 @@ public final class PigeonStore: ObservableObject {
     /// mission are dropped immediately and a later WS event is idempotent.
     @discardableResult
     public func deleteMission(missionID: String) async -> Bool {
+        let epoch = pairingEpoch
         lastCommandErrorMessage = nil
         do { try requireWritable() } catch { lastCommandErrorMessage = Self.message(for: error); return false }
         guard let mission = state.missions.first(where: { candidate in candidate.id == missionID }) else {
@@ -1427,6 +1554,7 @@ public final class PigeonStore: ObservableObject {
         )
         do {
             let response = try await http.command(command)
+            guard epoch == pairingEpoch else { return false }
             let deleted = response.result?.decoded(MissionDeletedResult.self)
             let deletedID = deleted.flatMap { result in
                 result.missionID.isEmpty ? nil : result.missionID
@@ -1456,7 +1584,7 @@ public final class PigeonStore: ObservableObject {
             markSynced(force: true)
             return true
         } catch {
-            return handleCommandError(error, missionID: missionID)
+            return handleCommandError(error, missionID: missionID, epoch: epoch)
         }
     }
 
@@ -1465,6 +1593,7 @@ public final class PigeonStore: ObservableObject {
         gateID: String, decision: GateDecision, replyText: String = "",
         selectedOption: String? = nil
     ) async -> Bool {
+        let epoch = pairingEpoch
         lastCommandErrorMessage = nil
         do { try requireWritable() } catch { lastCommandErrorMessage = Self.message(for: error); return false }
         guard !pendingDecisionGateIDs.contains(gateID) else { return false }
@@ -1482,18 +1611,20 @@ public final class PigeonStore: ObservableObject {
         )
         do {
             let response = try await http.command(command)
+            guard epoch == pairingEpoch else { return false }
             if let updated = response.result?.decoded(GateSnapshot.self) {
                 PigeonReducer.apply(gate: updated, to: &state)
             }
             markSynced(force: true)
             return true
         } catch {
-            return handleCommandError(error, missionID: gate.missionID)
+            return handleCommandError(error, missionID: gate.missionID, epoch: epoch)
         }
     }
 
     @discardableResult
     public func stop(reason: String = "client kill switch") async -> Bool {
+        let epoch = pairingEpoch
         lastCommandErrorMessage = nil
         guard connectionState == .online else {
             lastCommandErrorMessage = "离线时不能急停（不会缓存补发）"
@@ -1504,16 +1635,18 @@ public final class PigeonStore: ObservableObject {
         defer { isStopping = false }
         do {
             let response = try await http.stop(reason: reason, msgID: newMessageID("stop"))
+            guard epoch == pairingEpoch else { return false }
             PigeonReducer.apply(stop: response, to: &state)
             markSynced(force: true)
             return true
         } catch {
-            return handleCommandError(error)
+            return handleCommandError(error, epoch: epoch)
         }
     }
 
     @discardableResult
     public func rearm() async -> Bool {
+        let epoch = pairingEpoch
         lastCommandErrorMessage = nil
         // rearm is the one device command that is valid while the global
         // stopped flag is set. requireWritable() would reject it with STOPPED;
@@ -1533,13 +1666,14 @@ public final class PigeonStore: ObservableObject {
         )
         do {
             let response = try await http.command(command)
+            guard epoch == pairingEpoch else { return false }
             if let updated = response.result?.decoded(ControlView.self) {
                 PigeonReducer.apply(control: updated, to: &state)
             }
             markSynced(force: true)
             return true
         } catch {
-            return handleCommandError(error)
+            return handleCommandError(error, epoch: epoch)
         }
     }
 
@@ -1560,6 +1694,7 @@ public final class PigeonStore: ObservableObject {
         defaultPermission: String = "",
         defaultSessionMode: String = ""
     ) async -> Bool {
+        let epoch = pairingEpoch
         lastCommandErrorMessage = nil
         do {
             try requireWritable()
@@ -1591,6 +1726,7 @@ public final class PigeonStore: ObservableObject {
         )
         do {
             let response = try await http.command(command)
+            guard epoch == pairingEpoch else { return false }
             guard let role = response.result?.decoded(RoleProfile.self) else {
                 lastCommandErrorMessage = "角色保存回执无法解析"
                 return false
@@ -1601,12 +1737,13 @@ public final class PigeonStore: ObservableObject {
             Task { [weak self] in await self?.refreshTelemetry() }
             return true
         } catch {
-            return handleCommandError(error)
+            return handleCommandError(error, epoch: epoch)
         }
     }
 
     @discardableResult
     public func deleteRole(slot: String, expectedRev: Int64? = nil) async -> Bool {
+        let epoch = pairingEpoch
         lastCommandErrorMessage = nil
         do {
             try requireWritable()
@@ -1632,13 +1769,14 @@ public final class PigeonStore: ObservableObject {
         )
         do {
             _ = try await http.command(command)
+            guard epoch == pairingEpoch else { return false }
             PigeonReducer.apply(deletedRoleSlot: slot, to: &state)
             markSynced(force: true)
             Task { [weak self] in await self?.refreshQuotas() }
             Task { [weak self] in await self?.refreshTelemetry() }
             return true
         } catch {
-            return handleCommandError(error)
+            return handleCommandError(error, epoch: epoch)
         }
     }
 
@@ -1652,6 +1790,7 @@ public final class PigeonStore: ObservableObject {
         providerHints: [String: String] = [:],
         defaultPermission: WorkspacePermissionTier = .readonly
     ) async -> Bool {
+        let epoch = pairingEpoch
         lastCommandErrorMessage = nil
         let key = workspaceKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let primary = primaryPath.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1681,6 +1820,7 @@ public final class PigeonStore: ObservableObject {
         )
         do {
             let response = try await http.command(command)
+            guard epoch == pairingEpoch else { return false }
             guard let binding = response.result?.decoded(WorkspaceBinding.self) else {
                 lastCommandErrorMessage = "工作区绑定回执无法解析"
                 return false
@@ -1689,12 +1829,13 @@ public final class PigeonStore: ObservableObject {
             markSynced(force: true)
             return true
         } catch {
-            return handleCommandError(error)
+            return handleCommandError(error, epoch: epoch)
         }
     }
 
     @discardableResult
     public func deleteWorkspace(workspaceKey: String, expectedRev: Int64? = nil) async -> Bool {
+        let epoch = pairingEpoch
         lastCommandErrorMessage = nil
         do { try requireWritable() } catch { lastCommandErrorMessage = Self.message(for: error); return false }
         guard !isMutatingWorkspace else { return false }
@@ -1715,13 +1856,14 @@ public final class PigeonStore: ObservableObject {
         )
         do {
             _ = try await http.command(command)
+            guard epoch == pairingEpoch else { return false }
             PigeonReducer.apply(deletedWorkspaceKey: workspaceKey, to: &state)
             workspaceSessionsByKey.removeValue(forKey: workspaceKey)
             workspaceTelemetryByKey.removeValue(forKey: workspaceKey)
             markSynced(force: true)
             return true
         } catch {
-            return handleCommandError(error)
+            return handleCommandError(error, epoch: epoch)
         }
     }
 
@@ -1735,8 +1877,11 @@ public final class PigeonStore: ObservableObject {
         nativeSessionID: String? = nil,
         model: String? = nil,
         reasoningEffort: String? = nil,
-        attachmentIDs: [String] = []
+        attachmentIDs: [String] = [],
+        expectedPairingEpoch: UInt64? = nil
     ) async -> Bool {
+        if let expectedPairingEpoch, expectedPairingEpoch != pairingEpoch { return false }
+        let epoch = expectedPairingEpoch ?? pairingEpoch
         lastCommandErrorMessage = nil
         let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedAttachments = attachmentIDs
@@ -1787,10 +1932,11 @@ public final class PigeonStore: ObservableObject {
         )
         do {
             _ = try await http.command(command)
+            guard epoch == pairingEpoch else { return false }
             markSynced(force: true)
             return true
         } catch {
-            return handleCommandError(error, missionID: missionID)
+            return handleCommandError(error, missionID: missionID, epoch: epoch)
         }
     }
 
@@ -1800,6 +1946,7 @@ public final class PigeonStore: ObservableObject {
     /// the seat capsule can show context usage and compaction count.
     @discardableResult
     public func bindSession(missionID: String, slot: String, nativeRef: String) async -> Bool {
+        let epoch = pairingEpoch
         lastCommandErrorMessage = nil
         let trimmedRef = nativeRef.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedSlot = slot.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1826,6 +1973,7 @@ public final class PigeonStore: ObservableObject {
         )
         do {
             let response = try await http.command(command)
+            guard epoch == pairingEpoch else { return false }
             guard let session = response.result?.decoded(SessionSnapshot.self) else {
                 lastCommandErrorMessage = "bind_session 回执无法解析"
                 return false
@@ -1833,9 +1981,10 @@ public final class PigeonStore: ObservableObject {
             PigeonReducer.apply(attachedSession: session, to: &state)
             markSynced(force: true)
             await refreshMissionTelemetry(missionID: missionID)
+            guard epoch == pairingEpoch else { return false }
             return true
         } catch {
-            return handleCommandError(error, missionID: missionID)
+            return handleCommandError(error, missionID: missionID, epoch: epoch)
         }
     }
 
@@ -1845,6 +1994,7 @@ public final class PigeonStore: ObservableObject {
     /// published replies, or nil when offline/stopped/archived or on failure.
     @discardableResult
     public func syncExternalSessions(missionID: String) async -> Int? {
+        let epoch = pairingEpoch
         lastCommandErrorMessage = nil
         let id = missionID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !id.isEmpty else {
@@ -1865,12 +2015,15 @@ public final class PigeonStore: ObservableObject {
         defer { isSyncingExternalSessions = false }
         do {
             let synced = try await http.syncMissionExternal(missionID: id)
+            guard epoch == pairingEpoch else { return nil }
             markSynced(force: true)
             try await refreshMessages(missionID: id)
+            guard epoch == pairingEpoch else { return nil }
             await refreshMissionTelemetry(missionID: id)
+            guard epoch == pairingEpoch else { return nil }
             return synced
         } catch {
-            _ = handleCommandError(error, missionID: id)
+            _ = handleCommandError(error, missionID: id, epoch: epoch)
             return nil
         }
     }
@@ -1880,6 +2033,7 @@ public final class PigeonStore: ObservableObject {
     /// session with the composer's selected permission tier.
     @discardableResult
     public func unbindSession(missionID: String, slot: String) async -> Bool {
+        let epoch = pairingEpoch
         lastCommandErrorMessage = nil
         let trimmedMissionID = missionID.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedSlot = slot.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1905,6 +2059,7 @@ public final class PigeonStore: ObservableObject {
         )
         do {
             let response = try await http.command(command)
+            guard epoch == pairingEpoch else { return false }
             guard let result = response.result?.decoded(SessionDetachedResult.self) else {
                 lastCommandErrorMessage = "unbind_session 回执无法解析"
                 return false
@@ -1912,29 +2067,36 @@ public final class PigeonStore: ObservableObject {
             PigeonReducer.apply(detachedSession: result, to: &state)
             markSynced(force: true)
             await refreshMissionTelemetry(missionID: missionID)
+            guard epoch == pairingEpoch else { return false }
             return true
         } catch {
-            return handleCommandError(error, missionID: missionID)
+            return handleCommandError(error, missionID: missionID, epoch: epoch)
         }
     }
 
     /// Fetch the discovered local sessions for a bound workspace. Results are
     /// cached per key and never contain transcript bodies or host paths.
     public func loadWorkspaceSessions(for workspaceKey: String, force: Bool = false) async {
+        let epoch = pairingEpoch
         let key = workspaceKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty, connectionState != .unpaired, connectionState != .revoked else { return }
         if !force, workspaceSessionsByKey[key] != nil { return }
         workspaceSessionsLoadingKey = key
         workspaceSessionsError = nil
         defer {
-            if workspaceSessionsLoadingKey == key { workspaceSessionsLoadingKey = nil }
+            if epoch == pairingEpoch, workspaceSessionsLoadingKey == key {
+                workspaceSessionsLoadingKey = nil
+            }
         }
         do {
             let list = try await http.workspaceSessions(workspaceKey: key)
+            guard epoch == pairingEpoch else { return }
             workspaceSessionsByKey[key] = list.sessions
         } catch let error as PigeonClientError where error.isUnauthorized {
-            handleUnauthorized()
+            guard epoch == pairingEpoch else { return }
+            handleUnauthorized(epoch: epoch)
         } catch {
+            guard !isStalePairing(epoch, error: error) else { return }
             workspaceSessionsError = Self.message(for: error)
         }
     }
@@ -1943,10 +2105,12 @@ public final class PigeonStore: ObservableObject {
     /// bypass its five-minute cache; ordinary calls reuse the warm server
     /// catalog and avoid redundant CLI/config scans.
     public func loadEngineCatalog(force: Bool = false) async {
+        let epoch = pairingEpoch
         guard connectionState != .unpaired, connectionState != .revoked else { return }
         if !force, !engineCatalog.isEmpty { return }
         do {
             let catalog = try await http.fetchEngineCatalog(refresh: force)
+            guard epoch == pairingEpoch else { return }
             engineCatalog = Dictionary(
                 catalog.engines.map { entry in
                     (entry.provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), entry)
@@ -1955,8 +2119,10 @@ public final class PigeonStore: ObservableObject {
             )
             engineCatalogError = nil
         } catch let error as PigeonClientError where error.isUnauthorized {
-            handleUnauthorized()
+            guard epoch == pairingEpoch else { return }
+            handleUnauthorized(epoch: epoch)
         } catch {
+            guard !isStalePairing(epoch, error: error) else { return }
             engineCatalogError = Self.message(for: error)
         }
     }
@@ -1975,8 +2141,13 @@ public final class PigeonStore: ObservableObject {
     /// receipt. Raw image bytes are never stored in error messages or logs.
     @discardableResult
     public func uploadAttachment(
-        missionID: String, mediaType: String, data: Data
+        missionID: String,
+        mediaType: String,
+        data: Data,
+        expectedPairingEpoch: UInt64? = nil
     ) async -> UploadedAttachment? {
+        if let expectedPairingEpoch, expectedPairingEpoch != pairingEpoch { return nil }
+        let epoch = expectedPairingEpoch ?? pairingEpoch
         lastCommandErrorMessage = nil
         let id = missionID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !id.isEmpty else {
@@ -1998,11 +2169,13 @@ public final class PigeonStore: ObservableObject {
             return nil
         }
         do {
-            return try await http.uploadMissionAttachment(
+            let uploaded = try await http.uploadMissionAttachment(
                 missionID: id, mediaType: mediaType, data: data
             )
+            guard epoch == pairingEpoch else { return nil }
+            return uploaded
         } catch {
-            _ = handleCommandError(error, missionID: id)
+            _ = handleCommandError(error, missionID: id, epoch: epoch)
             return nil
         }
     }
@@ -2011,6 +2184,7 @@ public final class PigeonStore: ObservableObject {
     /// Successful bytes stay in a process-memory cache only.
     @discardableResult
     public func loadImageData(artifactID: String, force: Bool = false) async -> Data? {
+        let epoch = pairingEpoch
         let id = artifactID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !id.isEmpty else {
             lastArtifactError = "图片标识不能为空"
@@ -2024,12 +2198,15 @@ public final class PigeonStore: ObservableObject {
         lastArtifactError = nil
         do {
             let data = try await http.fetchRawArtifactData(artifactID: id)
+            guard epoch == pairingEpoch else { return nil }
             imageDataCache[id] = data
             return data
         } catch let error as PigeonClientError where error.isUnauthorized {
-            handleUnauthorized()
+            guard epoch == pairingEpoch else { return nil }
+            handleUnauthorized(epoch: epoch)
             return nil
         } catch {
+            guard !isStalePairing(epoch, error: error) else { return nil }
             lastArtifactError = Self.message(for: error)
             return nil
         }
@@ -2039,19 +2216,25 @@ public final class PigeonStore: ObservableObject {
     /// Hub machine. Results are cached in memory; callers that are about to
     /// bind a project pass `force: true` so already-bound markers stay fresh.
     public func loadDiscoveredProjects(force: Bool = false) async {
+        let epoch = pairingEpoch
         guard connectionState != .unpaired, connectionState != .revoked else { return }
         guard !discoveredProjectsLoading else { return }
         if !force, discoveredProjectsLoaded { return }
         discoveredProjectsLoading = true
         discoveredProjectsError = nil
-        defer { discoveredProjectsLoading = false }
+        defer {
+            if epoch == pairingEpoch { discoveredProjectsLoading = false }
+        }
         do {
             let list = try await http.fetchDiscoveredProjects()
+            guard epoch == pairingEpoch else { return }
             discoveredProjects = list.projects
             discoveredProjectsLoaded = true
         } catch let error as PigeonClientError where error.isUnauthorized {
-            handleUnauthorized()
+            guard epoch == pairingEpoch else { return }
+            handleUnauthorized(epoch: epoch)
         } catch {
+            guard !isStalePairing(epoch, error: error) else { return }
             discoveredProjectsError = Self.message(for: error)
         }
     }
@@ -2059,15 +2242,19 @@ public final class PigeonStore: ObservableObject {
     /// Ask the server for workspace-scoped telemetry. The response states its
     /// scope explicitly; the UI falls back to the global cache when needed.
     public func refreshWorkspaceTelemetry(for workspaceKey: String) async {
+        let epoch = pairingEpoch
         let key = workspaceKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty, connectionState != .unpaired, connectionState != .revoked else { return }
         do {
             let list = try await http.telemetry(workspaceKey: key)
+            guard epoch == pairingEpoch else { return }
             workspaceTelemetryByKey[key] = list
             workspaceTelemetryError = nil
         } catch let error as PigeonClientError where error.isUnauthorized {
-            handleUnauthorized()
+            guard epoch == pairingEpoch else { return }
+            handleUnauthorized(epoch: epoch)
         } catch {
+            guard !isStalePairing(epoch, error: error) else { return }
             workspaceTelemetryError = Self.message(for: error)
         }
     }
@@ -2075,14 +2262,18 @@ public final class PigeonStore: ObservableObject {
     // MARK: Non-blocking reads
 
     public func refreshQuotas() async {
+        let epoch = pairingEpoch
         guard connectionState != .unpaired, connectionState != .revoked else { return }
         do {
             let list = try await http.quotas()
+            guard epoch == pairingEpoch else { return }
             quotas = list.quotas
             quotaError = nil
         } catch let error as PigeonClientError where error.isUnauthorized {
-            handleUnauthorized()
+            guard epoch == pairingEpoch else { return }
+            handleUnauthorized(epoch: epoch)
         } catch {
+            guard !isStalePairing(epoch, error: error) else { return }
             quotaError = Self.message(for: error)
         }
     }
@@ -2091,14 +2282,18 @@ public final class PigeonStore: ObservableObject {
     /// any other revoked-device response. Failure keeps the last good list
     /// visible and only records a friendly error.
     public func refreshTelemetry() async {
+        let epoch = pairingEpoch
         guard connectionState != .unpaired, connectionState != .revoked else { return }
         do {
             let list = try await http.telemetry()
+            guard epoch == pairingEpoch else { return }
             telemetry = list.telemetry
             telemetryError = nil
         } catch let error as PigeonClientError where error.isUnauthorized {
-            handleUnauthorized()
+            guard epoch == pairingEpoch else { return }
+            handleUnauthorized(epoch: epoch)
         } catch {
+            guard !isStalePairing(epoch, error: error) else { return }
             telemetryError = Self.message(for: error)
         }
     }
@@ -2108,15 +2303,18 @@ public final class PigeonStore: ObservableObject {
     /// revoked-device path as every other read. Failure keeps the last good
     /// sample visible and the next session change or refresh retries.
     public func refreshMissionTelemetry(missionID: String) async {
+        let epoch = pairingEpoch
         let id = missionID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !id.isEmpty, connectionState != .unpaired, connectionState != .revoked else { return }
         do {
             let list = try await http.missionTelemetry(missionID: id)
+            guard epoch == pairingEpoch else { return }
             guard list.missionID.isEmpty || list.missionID == id else { return }
             guard state.missions.contains(where: { mission in mission.id == id }) else { return }
             missionTelemetryByMission[id] = list.telemetry
         } catch let error as PigeonClientError where error.isUnauthorized {
-            handleUnauthorized()
+            guard epoch == pairingEpoch else { return }
+            handleUnauthorized(epoch: epoch)
         } catch {
             // Keep the last good mission sample; the UI stays honest because
             // missing items are rendered as "not collected yet".
@@ -2125,15 +2323,19 @@ public final class PigeonStore: ObservableObject {
 
     @discardableResult
     public func loadArtifactPreview(artifactID: String, maxBytes: Int? = nil) async -> ArtifactPreview? {
+        let epoch = pairingEpoch
         lastArtifactError = nil
         do {
             let preview = try await http.artifactPreview(artifactID: artifactID, maxBytes: maxBytes)
+            guard epoch == pairingEpoch else { return nil }
             artifactPreviews[artifactID] = preview
             return preview
         } catch let error as PigeonClientError where error.isUnauthorized {
-            handleUnauthorized()
+            guard epoch == pairingEpoch else { return nil }
+            handleUnauthorized(epoch: epoch)
             return nil
         } catch {
+            guard !isStalePairing(epoch, error: error) else { return nil }
             lastArtifactError = Self.message(for: error)
             return nil
         }
@@ -2146,6 +2348,7 @@ public final class PigeonStore: ObservableObject {
     public func loadWorkspaceFile(
         missionID: String, path: String, startLine: Int? = nil, endLine: Int? = nil
     ) async -> WorkspaceFilePreview? {
+        let epoch = pairingEpoch
         lastWorkspaceFileError = nil
         let id = missionID.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedPath = path.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2164,16 +2367,19 @@ public final class PigeonStore: ObservableObject {
                 startLine: startLine,
                 endLine: endLine
             )
+            guard epoch == pairingEpoch else { return nil }
             guard preview.missionID.isEmpty || preview.missionID == id else {
                 lastWorkspaceFileError = "返回的文件预览不属于当前议题"
                 return nil
             }
             return preview
         } catch let error as PigeonClientError where error.isUnauthorized {
-            handleUnauthorized()
+            guard epoch == pairingEpoch else { return nil }
+            handleUnauthorized(epoch: epoch)
             lastWorkspaceFileError = "设备已失效，请重新配对"
             return nil
         } catch {
+            guard !isStalePairing(epoch, error: error) else { return nil }
             lastWorkspaceFileError = Self.workspaceFileErrorMessage(for: error)
             return nil
         }
@@ -2185,6 +2391,7 @@ public final class PigeonStore: ObservableObject {
     public func loadSessionHistory(
         missionID: String, slot: String, limit: Int = 40
     ) async -> SessionHistoryList? {
+        let epoch = pairingEpoch
         sessionHistoryError = nil
         let id = missionID.trimmingCharacters(in: .whitespacesAndNewlines)
         let targetSlot = slot.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2201,6 +2408,7 @@ public final class PigeonStore: ObservableObject {
             let list = try await http.fetchSessionHistory(
                 missionID: id, slot: targetSlot, limit: boundedLimit
             )
+            guard epoch == pairingEpoch else { return nil }
             guard list.missionID.isEmpty || list.missionID == id else {
                 sessionHistoryError = "返回的历史记录不属于当前议题"
                 return nil
@@ -2211,9 +2419,11 @@ public final class PigeonStore: ObservableObject {
             }
             return list
         } catch let error as PigeonClientError where error.isUnauthorized {
-            handleUnauthorized()
+            guard epoch == pairingEpoch else { return nil }
+            handleUnauthorized(epoch: epoch)
             return nil
         } catch {
+            guard !isStalePairing(epoch, error: error) else { return nil }
             sessionHistoryError = Self.message(for: error)
             return nil
         }
@@ -2230,10 +2440,18 @@ public final class PigeonStore: ObservableObject {
         }
     }
 
-    private func handleCommandError(_ error: Error, missionID: String? = nil) -> Bool {
+    private func handleCommandError(
+        _ error: Error, missionID: String? = nil, epoch: UInt64
+    ) -> Bool {
+        // A receipt from a previous pairing is silently discarded: it must not
+        // write an error, mark the store offline or clear the new credentials.
+        guard epoch == pairingEpoch else { return false }
+        if let clientError = error as? PigeonClientError, clientError.isPairingEpochChanged {
+            return false
+        }
         if let clientError = error as? PigeonClientError, clientError.isUnauthorized {
             lastCommandErrorIsTransport = false
-            handleUnauthorized()
+            handleUnauthorized(epoch: epoch)
         } else if Self.isStaleRevision(error) {
             lastCommandErrorIsTransport = false
             lastCommandErrorMessage = "状态刚刚已变化，已为你同步最新结果，请核对后再操作。"
@@ -2285,26 +2503,59 @@ public final class PigeonStore: ObservableObject {
     }
 
     private func refreshAuthoritativeState(missionID: String?) async {
+        let epoch = pairingEpoch
         do {
             try await fetchSnapshotKeepingCursor(mode: .load)
+            guard epoch == pairingEpoch else { return }
             if let missionID, !missionID.isEmpty,
                state.missions.contains(where: { mission in mission.id == missionID }) {
                 try await refreshMessages(missionID: missionID)
             }
+            guard epoch == pairingEpoch else { return }
             markSynced(force: true)
         } catch is CancellationError {
+            return
+        } catch let error as PigeonClientError where error.isPairingEpochChanged {
             return
         } catch is StreamResetSignal {
             return
         } catch let error as PigeonClientError where error.isUnauthorized {
-            handleUnauthorized()
+            guard epoch == pairingEpoch else { return }
+            handleUnauthorized(epoch: epoch)
         } catch {
+            guard !isStalePairing(epoch, error: error) else { return }
             lastErrorMessage = Self.message(for: error)
         }
     }
 
     private func newMessageID(_ prefix: String) -> String {
         "\(prefix)_" + UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+    }
+
+    /// Bounded same-generation snapshot refetches when the server keeps
+    /// returning a snapshot older than the already-applied WS state.
+    private static let maxStaleSnapshotRetries = 3
+
+    /// Strictly monotonic pairing identity. Never rewinds; every teardown or
+    /// establishment of a pairing is a new epoch.
+    private func advancePairingEpoch() {
+        if pairingEpoch < UInt64.max {
+            pairingEpoch += 1
+        }
+        http.setPairingEpoch(pairingEpoch)
+        // Any upload still in flight belongs to the old epoch; its deferred
+        // cleanup checks the captured epoch and will not clear this flag.
+        isUploadingAPNSToken = false
+    }
+
+    /// True when a response/error belongs to a pairing that is no longer
+    /// current and must be dropped without touching state or credentials.
+    private func isStalePairing(_ epoch: UInt64, error: Error? = nil) -> Bool {
+        if epoch != pairingEpoch { return true }
+        if let clientError = error as? PigeonClientError, clientError.isPairingEpochChanged {
+            return true
+        }
+        return false
     }
 
     private static func message(for error: Error) -> String {

@@ -721,7 +721,7 @@ final class PigeonReducerTests: XCTestCase {
             seq: 45, kind: "session.detached", missionRev: nil,
             projection: [
                 "mission_id": .string("mis_alpha"), "slot": .string("executor"),
-                "detached": .bool(true), "rev": .number(7),
+                "detached": .bool(true), "rev": .number(8),
             ]
         )
         effects = PigeonReducer.apply(
@@ -856,5 +856,338 @@ final class PigeonReducerTests: XCTestCase {
         )
         XCTAssertEqual(nextCommand.expectedRev, 9)
         XCTAssertNotEqual(nextCommand.expectedRev, 5, "pre-broadcast rev would hit STALE_REV")
+    }
+
+    // MARK: P1-06 monotonic command receipts
+
+    private func missionSnapshot(
+        id: String, title: String, rev: Int64, state: String = "active"
+    ) -> MissionSnapshot {
+        Fixtures.decode(MissionSnapshot.self, """
+        {"id":"\(id)","title":"\(title)","workspace_key":"repo:\(id)",
+         "template_ref":"core/0.1","ledger_rev":2,"state":"\(state)","rev":\(rev),
+         "created_at":"2026-12-25T07:00:00Z","updated_at":"2026-12-25T07:30:00Z"}
+        """)
+    }
+
+    func testPostResultNeverRollsBackMissionRevButStillUpsertsMessage() throws {
+        var state = seededState()
+        XCTAssertEqual(state.missions.first?.rev, 5)
+
+        let newer = try JSONDecoder().decode(PostMessageResult.self, from: Data("""
+        {"message":{"id":"msg_new","mission_id":"mis_alpha","author_id":"device:mac",
+         "kind":"chat.human","body":{"text":"new"},"created_at":"2026-12-25T08:01:00Z"},
+         "rev":12,"event_seq":51}
+        """.utf8))
+        PigeonReducer.apply(postResult: newer, to: &state)
+        XCTAssertEqual(state.missions.first?.rev, 12)
+
+        // A delayed receipt from before another device's write carries a lower
+        // revision; it may still supply its message body but must not rewind
+        // the mission revision.
+        let late = try JSONDecoder().decode(PostMessageResult.self, from: Data("""
+        {"message":{"id":"msg_late","mission_id":"mis_alpha","author_id":"device:mac",
+         "kind":"chat.human","body":{"text":"late"},"created_at":"2026-12-25T08:01:01Z"},
+         "rev":11,"event_seq":52}
+        """.utf8))
+        PigeonReducer.apply(postResult: late, to: &state)
+        XCTAssertEqual(state.missions.first?.rev, 12, "late post receipt must not roll rev back")
+        let ids = state.messagesByMission["mis_alpha"]?.map(\.id) ?? []
+        XCTAssertTrue(ids.contains("msg_new"))
+        XCTAssertTrue(ids.contains("msg_late"), "stale receipt still upserts its message")
+    }
+
+    func testCreatedMissionReceiptNeverOverwritesHigherRevision() {
+        var state = seededState()
+        let stale = missionSnapshot(id: "mis_alpha", title: "Stale", rev: 4)
+        PigeonReducer.apply(createdMission: stale, to: &state)
+        XCTAssertEqual(state.missions.first?.rev, 5)
+        XCTAssertEqual(state.missions.first?.title, "Alpha mission")
+
+        let newer = missionSnapshot(id: "mis_alpha", title: "Newer", rev: 6)
+        PigeonReducer.apply(createdMission: newer, to: &state)
+        XCTAssertEqual(state.missions.first?.rev, 6)
+        XCTAssertEqual(state.missions.first?.title, "Newer")
+
+        let beta = missionSnapshot(id: "mis_beta", title: "Beta", rev: 1)
+        PigeonReducer.apply(createdMission: beta, to: &state)
+        XCTAssertEqual(state.missions.map(\.id).sorted(), ["mis_alpha", "mis_beta"])
+    }
+
+    func testDetachedSessionReceiptChecksRevisionBeforeRemovingSessions() {
+        var state = seededState()
+        XCTAssertEqual(state.missions.first?.rev, 5)
+        XCTAssertEqual(state.sessions.count, 1)
+
+        let stale = SessionDetachedResult(
+            missionID: "mis_alpha", slot: "executor", detached: true, rev: 4
+        )
+        PigeonReducer.apply(detachedSession: stale, to: &state)
+        XCTAssertEqual(state.missions.first?.rev, 5)
+        XCTAssertEqual(
+            state.sessions.count, 1,
+            "a stale detach receipt must not remove the newer active session"
+        )
+
+        let sameRev = SessionDetachedResult(
+            missionID: "mis_alpha", slot: "executor", detached: true, rev: 5
+        )
+        PigeonReducer.apply(detachedSession: sameRev, to: &state)
+        XCTAssertTrue(state.sessions.isEmpty, "same-revision receipt may retire the session")
+        XCTAssertEqual(state.missions.first?.rev, 5)
+
+        var rebound = seededState()
+        let attached = SessionSnapshot(
+            id: "ses_new", missionID: "mis_alpha", slot: "executor", generation: 3,
+            active: true, actorID: "actor-executor", state: "active", runID: "run_2",
+            activeTurnID: "trn_2", rev: 2, updatedAt: "2026-12-25T08:10:00Z"
+        )
+        PigeonReducer.apply(attachedSession: attached, to: &rebound)
+        let newer = SessionDetachedResult(
+            missionID: "mis_alpha", slot: "executor", detached: true, rev: 6
+        )
+        PigeonReducer.apply(detachedSession: newer, to: &rebound)
+        XCTAssertEqual(rebound.missions.first?.rev, 6)
+        XCTAssertTrue(rebound.sessions.isEmpty)
+    }
+
+    func testControlReceiptsMergeMonotonicallyByEpochAndRevision() {
+        var state = seededState()
+        XCTAssertEqual(state.control?.epoch, 3)
+        XCTAssertEqual(state.control?.rev, 7)
+        XCTAssertEqual(state.control?.stopped, false)
+
+        // Same epoch, lower rev: stale stop receipt is ignored.
+        PigeonReducer.apply(
+            control: ControlView(
+                streamID: "stream-alpha", epoch: 3, stopped: true, rev: 6, eventSeq: nil
+            ),
+            to: &state
+        )
+        XCTAssertEqual(state.control?.stopped, false)
+        XCTAssertEqual(state.control?.rev, 7)
+
+        // Older epoch with a huge rev still loses to the newer epoch.
+        PigeonReducer.apply(
+            control: ControlView(
+                streamID: "stream-alpha", epoch: 2, stopped: true, rev: 99, eventSeq: nil
+            ),
+            to: &state
+        )
+        XCTAssertEqual(state.control?.epoch, 3)
+        XCTAssertEqual(state.control?.stopped, false)
+
+        // A newer epoch is accepted even with a lower rev.
+        PigeonReducer.apply(
+            control: ControlView(
+                streamID: "stream-alpha", epoch: 4, stopped: true, rev: 1, eventSeq: nil
+            ),
+            to: &state
+        )
+        XCTAssertEqual(state.control?.epoch, 4)
+        XCTAssertEqual(state.control?.rev, 1)
+        XCTAssertEqual(state.control?.stopped, true)
+
+        PigeonReducer.apply(
+            control: ControlView(
+                streamID: "stream-alpha", epoch: 4, stopped: false, rev: 2, eventSeq: nil
+            ),
+            to: &state
+        )
+        XCTAssertEqual(state.control?.stopped, false)
+        XCTAssertEqual(state.control?.rev, 2)
+
+        // Stale stop receipt from the same epoch is ignored.
+        PigeonReducer.apply(
+            stop: StopResponse(
+                v: "0.1", status: "ok", streamID: "stream-alpha", epoch: 4,
+                stopped: true, rev: 1, eventSeq: nil
+            ),
+            to: &state
+        )
+        XCTAssertEqual(state.control?.stopped, false)
+        XCTAssertEqual(state.control?.rev, 2)
+
+        // Same epoch, newer rev: accepted.
+        PigeonReducer.apply(
+            stop: StopResponse(
+                v: "0.1", status: "ok", streamID: "stream-alpha", epoch: 4,
+                stopped: true, rev: 3, eventSeq: nil
+            ),
+            to: &state
+        )
+        XCTAssertEqual(state.control?.stopped, true)
+        XCTAssertEqual(state.control?.rev, 3)
+
+        // Older epoch with a higher rev still loses.
+        PigeonReducer.apply(
+            stop: StopResponse(
+                v: "0.1", status: "ok", streamID: "stream-alpha", epoch: 3,
+                stopped: false, rev: 100, eventSeq: nil
+            ),
+            to: &state
+        )
+        XCTAssertEqual(state.control?.epoch, 4)
+        XCTAssertEqual(state.control?.stopped, true)
+    }
+
+    func testArchivedEventWithoutProjectionNeverFabricatesHigherRev() {
+        func archivedEvent(seq: Int64, entityRev: Int64) -> EventView {
+            Fixtures.decode(EventView.self, """
+            {"seq":\(seq),"mission_id":"mis_alpha","kind":"mission.archived",
+             "entity_ref":"mis_alpha","entity_rev":\(entityRev),
+             "at":"2026-12-25T08:20:00Z"}
+            """)
+        }
+
+        var zeroRev = seededState()
+        _ = PigeonReducer.apply(
+            events: [archivedEvent(seq: 43, entityRev: 0)],
+            streamID: "stream-alpha", highWater: 43, to: &zeroRev
+        )
+        XCTAssertEqual(zeroRev.missions.first?.state, "archived")
+        XCTAssertEqual(
+            zeroRev.missions.first?.rev, 5,
+            "an archive event without a usable entity_rev must not invent current.rev + 1"
+        )
+
+        var lowerRev = seededState()
+        _ = PigeonReducer.apply(
+            events: [archivedEvent(seq: 43, entityRev: 3)],
+            streamID: "stream-alpha", highWater: 43, to: &lowerRev
+        )
+        XCTAssertEqual(lowerRev.missions.first?.state, "archived")
+        XCTAssertEqual(lowerRev.missions.first?.rev, 5)
+
+        var higherRev = seededState()
+        _ = PigeonReducer.apply(
+            events: [archivedEvent(seq: 43, entityRev: 7)],
+            streamID: "stream-alpha", highWater: 43, to: &higherRev
+        )
+        XCTAssertEqual(higherRev.missions.first?.state, "archived")
+        XCTAssertEqual(higherRev.missions.first?.rev, 7)
+    }
+
+    // MARK: P1-07 same-generation snapshot merge
+
+    func testSnapshotMergeKeepsHigherEntityRevisionsAndHighWater() {
+        var state = seededState()
+        PigeonReducer.apply(
+            createdMission: missionSnapshot(id: "mis_alpha", title: "Local High", rev: 9),
+            to: &state
+        )
+        let localRole = RoleProfile(
+            slot: "alpha", displayName: "Local Role", sortOrder: 1, rev: 5
+        )
+        PigeonReducer.apply(upsertedRole: localRole, to: &state)
+        let localBinding = WorkspaceBinding(
+            workspaceKey: "repo:alpha", primaryPath: "/local", rev: 4
+        )
+        PigeonReducer.apply(upsertedWorkspaceBinding: localBinding, to: &state)
+        let localGate = Fixtures.decode(GateSnapshot.self, """
+        {"gate_id":"gate_1","mission_id":"mis_alpha","kind":"plan","state":"approved",
+         "rev":6,"blocked":false,"subject":"subject-alpha"}
+        """)
+        PigeonReducer.apply(gate: localGate, to: &state)
+        PigeonReducer.apply(
+            control: ControlView(
+                streamID: "stream-alpha", epoch: 4, stopped: true, rev: 10, eventSeq: nil
+            ),
+            to: &state
+        )
+        state.cursor = 50
+        state.highWater = 60
+
+        let snapshot = PigeonSnapshot(
+            v: "0.1", streamID: "stream-alpha", highWater: 55,
+            generatedAt: "2026-12-25T08:40:00Z",
+            control: SnapshotControl(
+                streamID: "stream-alpha", epoch: 4, stopped: false, rev: 9
+            ),
+            missions: [
+                missionSnapshot(id: "mis_alpha", title: "Snapshot Lower", rev: 7),
+                missionSnapshot(id: "mis_beta", title: "Snapshot Beta", rev: 1),
+            ],
+            sessions: [],
+            gates: [
+                Fixtures.decode(GateSnapshot.self, """
+                {"gate_id":"gate_1","mission_id":"mis_alpha","kind":"plan",
+                 "state":"invalidated","rev":5,"blocked":false,"subject":"subject-alpha"}
+                """),
+                Fixtures.decode(GateSnapshot.self, """
+                {"gate_id":"gate_2","mission_id":"mis_beta","kind":"plan",
+                 "state":"pending_human","rev":1,"blocked":true,"subject":"beta"}
+                """),
+            ],
+            roles: [
+                RoleProfile(slot: "alpha", displayName: "Snapshot Lower", sortOrder: 1, rev: 4),
+                RoleProfile(slot: "beta", displayName: "Beta Role", sortOrder: 2, rev: 1),
+            ],
+            workspaceBindings: [
+                WorkspaceBinding(workspaceKey: "repo:alpha", primaryPath: "/snapshot", rev: 3),
+                WorkspaceBinding(workspaceKey: "repo:beta", primaryPath: "/beta", rev: 1),
+            ]
+        )
+        let effects = PigeonReducer.apply(snapshot: snapshot, to: &state)
+        XCTAssertFalse(effects.streamReset)
+        XCTAssertEqual(state.highWater, 60, "highWater must never move backwards")
+        XCTAssertEqual(state.cursor, 50, "same-stream snapshot refresh must not move cursor")
+
+        let alpha = state.missions.first { mission in mission.id == "mis_alpha" }
+        XCTAssertEqual(alpha?.rev, 9)
+        XCTAssertEqual(alpha?.title, "Local High")
+        XCTAssertEqual(
+            state.missions.first { mission in mission.id == "mis_beta" }?.rev, 1
+        )
+        XCTAssertEqual(
+            state.roles.first { role in role.slot == "alpha" }?.displayName, "Local Role"
+        )
+        XCTAssertEqual(
+            state.roles.first { role in role.slot == "beta" }?.displayName, "Beta Role"
+        )
+        XCTAssertEqual(
+            state.workspaceBindings.first { binding in binding.workspaceKey == "repo:alpha" }?.primaryPath,
+            "/local"
+        )
+        XCTAssertEqual(
+            state.workspaceBindings.first { binding in binding.workspaceKey == "repo:beta" }?.primaryPath,
+            "/beta"
+        )
+        XCTAssertEqual(state.gates["gate_1"]?.rev, 6)
+        XCTAssertEqual(state.gates["gate_1"]?.state, "approved")
+        XCTAssertEqual(state.gates["gate_2"]?.rev, 1)
+        XCTAssertEqual(state.control?.epoch, 4)
+        XCTAssertEqual(state.control?.rev, 10)
+        XCTAssertEqual(state.control?.stopped, true)
+
+        // A snapshot with higher entity revisions replaces the local copies.
+        let newer = PigeonSnapshot(
+            v: "0.1", streamID: "stream-alpha", highWater: 56,
+            generatedAt: "2026-12-25T08:41:00Z",
+            control: SnapshotControl(
+                streamID: "stream-alpha", epoch: 4, stopped: false, rev: 11
+            ),
+            missions: [missionSnapshot(id: "mis_alpha", title: "Server Higher", rev: 10)],
+            sessions: [],
+            gates: [],
+            roles: [RoleProfile(slot: "alpha", displayName: "Server Role", sortOrder: 1, rev: 6)],
+            workspaceBindings: [
+                WorkspaceBinding(workspaceKey: "repo:alpha", primaryPath: "/server", rev: 5)
+            ]
+        )
+        _ = PigeonReducer.apply(snapshot: newer, to: &state)
+        XCTAssertEqual(
+            state.missions.first { mission in mission.id == "mis_alpha" }?.title, "Server Higher"
+        )
+        XCTAssertEqual(
+            state.roles.first { role in role.slot == "alpha" }?.displayName, "Server Role"
+        )
+        XCTAssertEqual(
+            state.workspaceBindings.first { binding in binding.workspaceKey == "repo:alpha" }?.primaryPath,
+            "/server"
+        )
+        XCTAssertEqual(state.control?.stopped, false)
+        XCTAssertEqual(state.control?.rev, 11)
+        XCTAssertEqual(state.highWater, 60)
     }
 }

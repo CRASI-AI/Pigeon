@@ -173,7 +173,10 @@ struct MissionRefreshCoordinator: Equatable {
         _ request: Request,
         responseStreamID: String,
         generation: UInt64,
-        streamID: String
+        streamID: String,
+        snapshotHighWater: Int64 = .max,
+        appliedCursor: Int64 = 0,
+        appliedHighWater: Int64 = 0
     ) -> Verdict {
         guard inFlightSnapshot == request else { return .stale }
         inFlightSnapshot = nil
@@ -184,6 +187,12 @@ struct MissionRefreshCoordinator: Equatable {
             current: streamID
         ) {
             return .streamReset
+        }
+        // Same-generation but older than what the event stream has already
+        // applied: never apply it and keep the refresh demand pending so the
+        // caller can fetch a newer snapshot. The in-flight slot is cleared.
+        if snapshotHighWater < appliedCursor || snapshotHighWater < appliedHighWater {
+            return .stale
         }
         guard request.sequence >= lastAppliedSnapshotSequence else { return .stale }
         lastAppliedSnapshotSequence = request.sequence

@@ -137,6 +137,24 @@ public enum HumanPresentation {
         sessions: [SessionSnapshot],
         roles: [RoleProfile]
     ) -> (name: String, slot: String?, isHuman: Bool) {
+        var byID: [String: SessionSnapshot] = [:]
+        byID.reserveCapacity(sessions.count)
+        for session in sessions where byID[session.id] == nil {
+            byID[session.id] = session
+        }
+        return authorDisplay(for: message, sessionsByID: byID, roles: roles)
+    }
+
+    /// Dictionary-indexed variant for chat rows that already built the
+    /// mission-scoped session index. Author resolution is a direct O(1) lookup
+    /// instead of scanning every session on each row render. When duplicate
+    /// ids exist, the indexed value wins; callers build the index so that it
+    /// matches the legacy first-match behavior of the array variant.
+    public static func authorDisplay(
+        for message: MessageView,
+        sessionsByID: [String: SessionSnapshot],
+        roles: [RoleProfile]
+    ) -> (name: String, slot: String?, isHuman: Bool) {
         let author = trimmed(message.authorID)
         if message.kind == PigeonMessageKind.chatHuman ||
             (message.kind == PigeonMessageKind.commandDispatch && author.hasPrefix("device:")) {
@@ -144,7 +162,7 @@ public enum HumanPresentation {
         }
 
         if let sessionID = message.sessionID,
-           let session = sessions.first(where: { session in session.id == sessionID }) {
+           let session = sessionsByID[sessionID] {
             let slot = trimmed(session.slot)
             if !slot.isEmpty {
                 return (name: roleDisplayName(slot: slot, roles: roles), slot: slot, isHuman: false)
