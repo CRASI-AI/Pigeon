@@ -7,6 +7,49 @@ final class MarkdownMessageTests: XCTestCase {
         MarkdownDocument.parse(text).blocks
     }
 
+    private func maxBlockquoteDepth(in blocks: [MarkdownBlock]) -> Int {
+        blocks.map { block in
+            switch block {
+            case .quote(let inner):
+                return 1 + maxBlockquoteDepth(in: inner)
+            case .list(let items):
+                return maxBlockquoteDepth(in: items)
+            default:
+                return 0
+            }
+        }.max() ?? 0
+    }
+
+    private func maxBlockquoteDepth(in items: [MarkdownListItem]) -> Int {
+        items.map { item in
+            max(
+                maxBlockquoteDepth(in: item.blocks),
+                maxBlockquoteDepth(in: item.children)
+            )
+        }.max() ?? 0
+    }
+
+    private func paragraphTexts(in blocks: [MarkdownBlock]) -> [String] {
+        blocks.flatMap { block -> [String] in
+            switch block {
+            case .paragraph(let text):
+                return [text]
+            case .quote(let inner):
+                return paragraphTexts(in: inner)
+            case .list(let items):
+                return paragraphTexts(in: items)
+            default:
+                return []
+            }
+        }
+    }
+
+    private func paragraphTexts(in items: [MarkdownListItem]) -> [String] {
+        items.flatMap { item in
+            paragraphTexts(in: item.blocks) + paragraphTexts(in: item.children)
+        }
+    }
+
     private func makeMessage(kind: String, body: JSONValue) -> MessageView {
         MessageView(
             id: "msg_test",
@@ -564,5 +607,260 @@ final class MarkdownMessageTests: XCTestCase {
         let source = "```text\n\(hugeCode)\n```"
         let document = MarkdownDocument.parse(source)
         XCTAssertEqual(document.blocks, [.codeBlock(language: "text", code: hugeCode)])
+    }
+
+    // MARK: Blockquote depth guard
+
+    func testDeepBlockquoteNestingStopsAtMaximumDepthAndTerminates() {
+        let levels = 100
+        let body = "深引用正文仍然可见"
+        let source = String(repeating: "> ", count: levels) + body
+
+        let start = Date()
+        let parsed = MarkdownDocument.parse(source).blocks
+        let elapsed = Date().timeIntervalSince(start)
+
+        XCTAssertLessThan(elapsed, 2.0, "deep blockquote parse must terminate quickly")
+        XCTAssertLessThanOrEqual(maxBlockquoteDepth(in: parsed), maxMarkdownNestingDepth)
+        XCTAssertEqual(maxBlockquoteDepth(in: parsed), maxMarkdownNestingDepth)
+        XCTAssertEqual(parsed.count, 1)
+
+        let visibleTexts = paragraphTexts(in: parsed)
+        XCTAssertEqual(visibleTexts.count, 1)
+        let visible = visibleTexts.joined(separator: "\n")
+        XCTAssertTrue(visible.contains(body), "deep quote content must stay visible")
+        XCTAssertEqual(
+            visible,
+            String(repeating: "> ", count: levels - maxMarkdownNestingDepth) + body,
+            "markers beyond the nesting limit must stay visible instead of nesting further"
+        )
+
+        guard case .quote(let levelOne) = parsed[0], levelOne.count == 1,
+              case .quote(let levelTwo) = levelOne[0], levelTwo.count == 1,
+              case .paragraph = levelTwo[0] else {
+            return XCTFail("expected exactly two nested quote levels, got: \(parsed)")
+        }
+    }
+
+    func testDeepMultiLineBlockquoteKeepsEveryLineAndTerminates() {
+        let levels = 60
+        let lines = ["第一行正文", "第二行正文", "第三行正文"]
+        let source = lines
+            .map { String(repeating: "> ", count: levels) + $0 }
+            .joined(separator: "\n")
+
+        let start = Date()
+        let parsed = MarkdownDocument.parse(source).blocks
+        let elapsed = Date().timeIntervalSince(start)
+
+        XCTAssertLessThan(elapsed, 2.0, "deep multi-line blockquote parse must finish quickly")
+        XCTAssertLessThanOrEqual(maxBlockquoteDepth(in: parsed), maxMarkdownNestingDepth)
+
+        let markers = String(repeating: "> ", count: levels - maxMarkdownNestingDepth)
+        XCTAssertEqual(
+            paragraphTexts(in: parsed),
+            [lines.map { markers + $0 }.joined(separator: "\n")],
+            "every deep quote line must stay visible in one bounded paragraph"
+        )
+    }
+
+    func testOneAndTwoLevelBlockquotesKeepExistingOutput() {
+        let oneLevel = blocks("> 第一层\n>\n> - 子项一\n> - 子项二")
+        guard oneLevel.count == 1,
+              case .quote(let inner) = oneLevel[0],
+              inner.count == 2,
+              case .list(let items) = inner[1] else {
+            return XCTFail("unexpected one-level quote output: \(oneLevel)")
+        }
+        XCTAssertEqual(inner[0], .paragraph("第一层"))
+        XCTAssertEqual(items.map(\.text), ["子项一", "子项二"])
+        XCTAssertEqual(maxBlockquoteDepth(in: oneLevel), 1)
+
+        let twoLevels = blocks("""
+        > 第一层
+        > > 第二层
+        > >
+        > > ```swift
+        > > let value = 1
+        > > ```
+        """)
+        XCTAssertEqual(
+            twoLevels,
+            [
+                .quote([
+                    .paragraph("第一层"),
+                    .quote([
+                        .paragraph("第二层"),
+                        .codeBlock(language: "swift", code: "let value = 1"),
+                    ]),
+                ]),
+            ]
+        )
+        XCTAssertEqual(maxBlockquoteDepth(in: twoLevels), 2)
+    }
+
+    func testThirdLevelBlockquoteKeepsMarkersVisibleWithoutDeepening() {
+        let parsed = blocks("> > > 三层文本")
+        XCTAssertEqual(
+            parsed,
+            [.quote([.quote([.paragraph("> 三层文本")])])],
+            "only the first two levels may become nested quotes"
+        )
+        XCTAssertEqual(maxBlockquoteDepth(in: parsed), maxMarkdownNestingDepth)
+        XCTAssertEqual(paragraphTexts(in: parsed), ["> 三层文本"])
+    }
+
+    func testBlockquoteParagraphBoundaryRespectsDepthLimit() {
+        let parsed = blocks("> > 第一行\n> > > 第二行")
+        XCTAssertEqual(
+            parsed,
+            [.quote([.quote([.paragraph("第一行\n> 第二行")])])],
+            "at the depth limit a `>` line must continue the paragraph, not split or recurse"
+        )
+        XCTAssertEqual(maxBlockquoteDepth(in: parsed), maxMarkdownNestingDepth)
+    }
+
+    // MARK: Inline formatter cache
+
+    func testInlineFormatterRepeatedCallsReturnEquivalentCachedOutput() {
+        let source = "**粗体** 与 *斜体* 与 `let x = 1` 与 [Pigeon](https://example.com)\n第二行"
+        let first = MarkdownInlineFormatter.attributedString(from: source)
+        let second = MarkdownInlineFormatter.attributedString(from: source)
+        let third = MarkdownInlineFormatter.attributedString(from: source)
+        let fresh = MarkdownInlineFormatter.uncachedAttributedString(from: source)
+
+        XCTAssertEqual(first, fresh, "cached output must equal a fresh computation")
+        XCTAssertEqual(second, first)
+        XCTAssertEqual(third, first)
+        XCTAssertEqual(String(first.characters), String(fresh.characters))
+
+        var sawStrong = false
+        var sawEmphasis = false
+        var sawCodeStyle = false
+        var sawLinkStyle = false
+        var links: [String] = []
+        for run in first.runs {
+            if let intent = run.inlinePresentationIntent {
+                if intent.contains(.stronglyEmphasized) { sawStrong = true }
+                if intent.contains(.emphasized) { sawEmphasis = true }
+                if intent.contains(.code) {
+                    XCTAssertEqual(run.font, Font.system(.footnote, design: .monospaced))
+                    sawCodeStyle = true
+                }
+            }
+            if let link = run.link {
+                links.append(link.absoluteString)
+                XCTAssertEqual(run.foregroundColor, Color.accentColor)
+                sawLinkStyle = true
+            }
+        }
+        XCTAssertTrue(sawStrong)
+        XCTAssertTrue(sawEmphasis)
+        XCTAssertTrue(sawCodeStyle)
+        XCTAssertTrue(sawLinkStyle)
+        XCTAssertEqual(links, ["https://example.com"])
+        XCTAssertTrue(String(first.characters).contains("\n"))
+    }
+
+    func testInlineFormatterCachesMalformedInputConsistently() {
+        let malformed = "含特殊符号 <tag> & [未闭合\n第二行保持完整"
+        let first = MarkdownInlineFormatter.attributedString(from: malformed)
+        let second = MarkdownInlineFormatter.attributedString(from: malformed)
+        let fresh = MarkdownInlineFormatter.uncachedAttributedString(from: malformed)
+
+        XCTAssertEqual(first, fresh)
+        XCTAssertEqual(second, first)
+        XCTAssertEqual(String(first.characters), malformed)
+        XCTAssertEqual(
+            String(MarkdownInlineFormatter.plainFallback(malformed).characters),
+            malformed
+        )
+    }
+
+    func testInlineFormatterCacheSeparatesDistinctTexts() {
+        let textA = "**甲** 与 [链接甲](https://example.com/a)"
+        let textB = "**乙** 与 [链接乙](https://example.com/b)"
+        let firstA = MarkdownInlineFormatter.attributedString(from: textA)
+        let firstB = MarkdownInlineFormatter.attributedString(from: textB)
+        let secondA = MarkdownInlineFormatter.attributedString(from: textA)
+        let secondB = MarkdownInlineFormatter.attributedString(from: textB)
+
+        XCTAssertNotEqual(firstA, firstB)
+        XCTAssertEqual(
+            firstA,
+            MarkdownInlineFormatter.uncachedAttributedString(from: textA)
+        )
+        XCTAssertEqual(
+            firstB,
+            MarkdownInlineFormatter.uncachedAttributedString(from: textB)
+        )
+        XCTAssertEqual(secondA, firstA)
+        XCTAssertEqual(secondB, firstB)
+        XCTAssertEqual(String(firstA.characters), "甲 与 链接甲")
+        XCTAssertEqual(String(firstB.characters), "乙 与 链接乙")
+        XCTAssertEqual(
+            firstA.runs.compactMap(\.link).map(\.absoluteString),
+            ["https://example.com/a"]
+        )
+        XCTAssertEqual(
+            firstB.runs.compactMap(\.link).map(\.absoluteString),
+            ["https://example.com/b"]
+        )
+    }
+
+    func testInlineCacheLimitsAreBoundedAndManyEntriesStayCorrect() {
+        XCTAssertGreaterThan(MarkdownInlineFormatter.inlineCacheCountLimit, 0)
+        XCTAssertLessThanOrEqual(MarkdownInlineFormatter.inlineCacheCountLimit, 256)
+        XCTAssertGreaterThan(MarkdownInlineFormatter.inlineCacheTotalCostLimit, 0)
+        XCTAssertLessThanOrEqual(
+            MarkdownInlineFormatter.inlineCacheTotalCostLimit,
+            2 * 1024 * 1024
+        )
+        XCTAssertEqual(
+            MarkdownInlineFormatter.cache.countLimit,
+            MarkdownInlineFormatter.inlineCacheCountLimit
+        )
+        XCTAssertEqual(
+            MarkdownInlineFormatter.cache.totalCostLimit,
+            MarkdownInlineFormatter.inlineCacheTotalCostLimit
+        )
+
+        // Exceed the configured entry count several times over so evicted
+        // entries must recompute instead of returning stale or wrong output.
+        let total = MarkdownInlineFormatter.inlineCacheCountLimit * 2 + 50
+        func source(_ index: Int) -> String {
+            "**条目 \(index)** 与 `code \(index)` 与 [链接](https://example.com/\(index))\n第 \(index) 行"
+        }
+        func expectedPlain(_ index: Int) -> String {
+            "条目 \(index) 与 code \(index) 与 链接\n第 \(index) 行"
+        }
+
+        for index in 0..<total {
+            let cached = MarkdownInlineFormatter.attributedString(from: source(index))
+            XCTAssertEqual(
+                cached,
+                MarkdownInlineFormatter.uncachedAttributedString(from: source(index)),
+                "cache entry \(index) must equal fresh output"
+            )
+            XCTAssertEqual(String(cached.characters), expectedPlain(index))
+            XCTAssertEqual(
+                cached.runs.compactMap(\.link).map(\.absoluteString),
+                ["https://example.com/\(index)"]
+            )
+        }
+
+        // Re-read entries that must have been evicted by now.
+        for index in [0, 1, total - 1] {
+            let reread = MarkdownInlineFormatter.attributedString(from: source(index))
+            XCTAssertEqual(
+                reread,
+                MarkdownInlineFormatter.uncachedAttributedString(from: source(index))
+            )
+            XCTAssertEqual(String(reread.characters), expectedPlain(index))
+            XCTAssertEqual(
+                reread.runs.compactMap(\.link).map(\.absoluteString),
+                ["https://example.com/\(index)"]
+            )
+        }
     }
 }
