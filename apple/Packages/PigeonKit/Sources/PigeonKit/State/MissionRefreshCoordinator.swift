@@ -90,10 +90,19 @@ struct MissionRefreshCoordinator: Equatable {
 
     // MARK: Begin
 
-    /// Begins a demand-driven snapshot refresh. Returns `nil` when a snapshot
-    /// request is already in flight (pending stays set for the loop to retry).
+    /// Begins a demand-driven snapshot refresh. Returns `nil` when a
+    /// same-generation snapshot request is already in flight (pending stays set
+    /// for the loop to retry).
+    ///
+    /// A request from an older sync generation can never apply (completion
+    /// compares generations and returns `.stale`), so it must not block the new
+    /// generation: the new request supersedes the old in-flight slot. The old
+    /// request's `complete*` then fails the identity guard (`.stale`) and its
+    /// `fail*` becomes a no-op, so neither can clobber the new request.
     mutating func beginSnapshotRefresh(generation: UInt64, streamID: String) -> Request? {
-        guard inFlightSnapshot == nil else { return nil }
+        if let inFlight = inFlightSnapshot, inFlight.generation == generation {
+            return nil
+        }
         let request = Request(
             sequence: allocateSequence(), generation: generation, streamID: streamID
         )
@@ -103,9 +112,13 @@ struct MissionRefreshCoordinator: Equatable {
     }
 
     /// Begins a direct snapshot load (bootstrap / authoritative refresh). It is
-    /// not a registered demand but still owns the single in-flight slot.
+    /// not a registered demand but still owns the single in-flight slot. A
+    /// same-generation in-flight request coalesces; an older-generation one is
+    /// superseded (see `beginSnapshotRefresh`).
     mutating func beginSnapshotLoad(generation: UInt64, streamID: String) -> Request? {
-        guard inFlightSnapshot == nil else { return nil }
+        if let inFlight = inFlightSnapshot, inFlight.generation == generation {
+            return nil
+        }
         let request = Request(
             sequence: allocateSequence(), generation: generation, streamID: streamID
         )
@@ -114,12 +127,17 @@ struct MissionRefreshCoordinator: Equatable {
     }
 
     /// Begins a demand-driven message refresh for one mission. Returns `nil`
-    /// when that mission already has a message request in flight.
+    /// when that mission already has a same-generation message request in
+    /// flight; an older-generation in-flight request for the mission is
+    /// superseded the same way as snapshots.
     mutating func beginMessageRefresh(
         missionID: String, generation: UInt64, streamID: String
     ) -> MessageRequest? {
         guard !missionID.isEmpty else { return nil }
-        guard inFlightMessageRequests[missionID] == nil else { return nil }
+        if let inFlight = inFlightMessageRequests[missionID],
+           inFlight.request.generation == generation {
+            return nil
+        }
         let request = Request(
             sequence: allocateSequence(), generation: generation, streamID: streamID
         )
@@ -131,12 +149,16 @@ struct MissionRefreshCoordinator: Equatable {
 
     /// Begins a direct message load (bootstrap / ensure / authoritative
     /// refresh). It does not register a demand but owns the mission's in-flight
-    /// slot so a concurrent refresh coalesces onto it.
+    /// slot so a same-generation concurrent refresh coalesces onto it; an
+    /// older-generation in-flight request is superseded.
     mutating func beginMessageLoad(
         missionID: String, generation: UInt64, streamID: String
     ) -> MessageRequest? {
         guard !missionID.isEmpty else { return nil }
-        guard inFlightMessageRequests[missionID] == nil else { return nil }
+        if let inFlight = inFlightMessageRequests[missionID],
+           inFlight.request.generation == generation {
+            return nil
+        }
         let request = Request(
             sequence: allocateSequence(), generation: generation, streamID: streamID
         )

@@ -2025,6 +2025,92 @@ final class PigeonStoreTests: XCTestCase {
         continuation.finish()
         store.unpairLocal()
     }
+
+    /// Wave 7d B-1: `reconnectNow` bumps the sync generation while the first
+    /// bootstrap's snapshot read is suspended. The new generation must
+    /// supersede the old in-flight slot and hydrate normally; the old response
+    /// arriving later must never overwrite the new state.
+    func testReconnectDuringSuspendedBootstrapSupersedesOldSnapshotAndHydrates() async throws {
+        var oldSnapshot = Fixtures.snapshot()   // high_water 42, no roles
+        oldSnapshot.roles = [makeRole(displayName: "旧名", rev: 1)]
+        var freshSnapshot = Fixtures.decode(
+            PigeonSnapshot.self,
+            Fixtures.snapshotJSON.replacingOccurrences(
+                of: "\"high_water\": 42", with: "\"high_water\": 44"
+            )
+        )
+        freshSnapshot.roles = [makeRole(displayName: "新名", rev: 2)]
+
+        let suspended = SuspendedFetch<PigeonSnapshot>()
+        var snapshotAttempt = 0
+        let http = FakeHTTPTransport()
+        http.snapshotHandler = {
+            snapshotAttempt += 1
+            if snapshotAttempt == 1 {
+                return try await suspended.fetch()
+            }
+            return freshSnapshot
+        }
+        http.messagesHandler = { _, _ in Fixtures.emptyMessageList() }
+        http.eventsHandler = { after, _ in Fixtures.emptyEvents(after: after, highWater: 44) }
+        http.quotasHandler = { Fixtures.emptyQuotaList() }
+        let ws = FakeWSStreaming()
+        let (stream, continuation) = AsyncThrowingStream<PigeonWSFrame, Error>.makeStream()
+        continuation.yield(.hello(WSHelloFrame(
+            type: "hello", v: "0.1", streamID: "stream-alpha", after: 44, highWater: 44
+        )))
+        ws.queued = [stream]
+        let store = PigeonStore(
+            http: http, ws: ws,
+            tokenStore: InMemoryTokenStore(initial: "token-bootstrap-reconnect"),
+            profileStore: InMemoryProfileStore(baseURL: baseURL, device: device())
+        )
+
+        await store.restore()
+        let firstBootstrapSuspended = await waitFor {
+            suspended.pendingCount == 1 && http.snapshotCalls == 1
+        }
+        XCTAssertTrue(firstBootstrapSuspended)
+        XCTAssertNil(store.state.control)
+        XCTAssertTrue(store.isBootstrapping)
+
+        // Network recovery / manual retry bumps the sync generation while the
+        // first bootstrap's snapshot read is still suspended.
+        await store.reconnectNow(resetTransport: true)
+        let hydrated = await waitFor {
+            store.state.control != nil && store.state.highWater == 44 &&
+                store.roles.first?.displayName == "新名" &&
+                store.connectionState == .online
+        }
+        XCTAssertTrue(
+            hydrated,
+            "new-generation bootstrap did not hydrate: control=\(String(describing: store.state.control)) " +
+                "online=\(store.connectionState) calls=\(http.snapshotCalls) " +
+                "error=\(store.lastErrorMessage ?? "nil")"
+        )
+        XCTAssertEqual(http.snapshotCalls, 2)
+        XCTAssertFalse(store.isBootstrapping)
+        XCTAssertTrue(store.hasLoadedMessages(for: "mis_alpha"))
+        XCTAssertEqual(store.state.cursor, 44)
+        XCTAssertEqual(ws.requestedAfter, [44], "WS must open at the new snapshot's cursor")
+
+        // The old suspended bootstrap response finally arrives with different
+        // data; it must be rejected and never overwrite the new state.
+        suspended.resumeNext(with: oldSnapshot)
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertEqual(store.state.control?.streamID, "stream-alpha")
+        XCTAssertEqual(store.state.highWater, 44)
+        XCTAssertEqual(store.state.cursor, 44)
+        XCTAssertEqual(store.roles.first?.displayName, "新名")
+        XCTAssertEqual(store.roles.first?.rev, 2)
+        XCTAssertEqual(store.connectionState, .online)
+        XCTAssertEqual(http.snapshotCalls, 2, "old generation must not trigger a refetch")
+        XCTAssertEqual(http.messageCalls, 1)
+        XCTAssertTrue(suspended.pendingCount == 0)
+
+        continuation.finish()
+        store.unpairLocal()
+    }
 }
 
 

@@ -721,6 +721,258 @@ final class MissionRefreshCoordinatorTests: XCTestCase {
         )
     }
 
+    // MARK: New sync generation supersedes stale in-flight requests (B-1)
+
+    func testNewGenerationSupersedesInFlightSnapshotRefresh() {
+        var coordinator = MissionRefreshCoordinator()
+        coordinator.requestSnapshotRefresh()
+        let old = coordinator.beginSnapshotRefresh(
+            generation: 1, streamID: stream
+        )!
+        XCTAssertEqual(coordinator.inFlightSnapshot, old)
+
+        // `cancelSyncLoop` / `reconnectNow` bumped the generation. The old
+        // generation's request still occupies the slot, but it can never apply,
+        // so the new generation must supersede it instead of getting `nil`.
+        let fresh = coordinator.beginSnapshotRefresh(generation: 2, streamID: stream)
+        XCTAssertNotNil(fresh, "new generation must supersede the old in-flight request")
+        XCTAssertGreaterThan(fresh!.sequence, old.sequence)
+        XCTAssertEqual(coordinator.inFlightSnapshot, fresh)
+        XCTAssertTrue(coordinator.pendingSnapshot)
+
+        // The superseded request's fail is a no-op and must not clear the slot.
+        coordinator.failSnapshot(old)
+        XCTAssertEqual(coordinator.inFlightSnapshot, fresh)
+
+        // Its late completion is stale under either generation and must not
+        // touch the new in-flight slot, applied state or pending flag.
+        XCTAssertEqual(
+            coordinator.completeSnapshot(
+                old, responseStreamID: stream, generation: 2, streamID: stream
+            ),
+            .stale
+        )
+        XCTAssertEqual(coordinator.inFlightSnapshot, fresh)
+        XCTAssertEqual(coordinator.lastAppliedSnapshotSequence, 0)
+        XCTAssertTrue(coordinator.pendingSnapshot)
+        XCTAssertEqual(
+            coordinator.completeSnapshot(
+                old, responseStreamID: stream, generation: 1, streamID: stream
+            ),
+            .stale
+        )
+        XCTAssertEqual(coordinator.inFlightSnapshot, fresh)
+
+        // The new request applies and clears pending normally.
+        XCTAssertEqual(
+            coordinator.completeSnapshot(
+                fresh!, responseStreamID: stream, generation: 2, streamID: stream
+            ),
+            .apply(clearPending: true)
+        )
+        XCTAssertNil(coordinator.inFlightSnapshot)
+        XCTAssertFalse(coordinator.pendingSnapshot)
+        XCTAssertEqual(coordinator.lastAppliedSnapshotSequence, fresh!.sequence)
+    }
+
+    func testNewGenerationSupersedesInFlightSnapshotLoad() {
+        var coordinator = MissionRefreshCoordinator()
+        let old = coordinator.beginSnapshotLoad(
+            generation: 1, streamID: stream
+        )!
+        let fresh = coordinator.beginSnapshotLoad(
+            generation: 2, streamID: stream
+        )
+        XCTAssertNotNil(fresh, "new generation must supersede the old in-flight load")
+        XCTAssertGreaterThan(fresh!.sequence, old.sequence)
+        XCTAssertEqual(coordinator.inFlightSnapshot, fresh)
+
+        coordinator.failSnapshot(old)
+        XCTAssertEqual(coordinator.inFlightSnapshot, fresh)
+        XCTAssertEqual(
+            coordinator.completeSnapshot(
+                old, responseStreamID: stream, generation: 2, streamID: stream
+            ),
+            .stale
+        )
+        XCTAssertEqual(coordinator.inFlightSnapshot, fresh)
+        XCTAssertEqual(coordinator.lastAppliedSnapshotSequence, 0)
+
+        XCTAssertEqual(
+            coordinator.completeSnapshot(
+                fresh!, responseStreamID: stream, generation: 2, streamID: stream
+            ),
+            .apply(clearPending: false)
+        )
+        XCTAssertEqual(coordinator.lastAppliedSnapshotSequence, fresh!.sequence)
+        XCTAssertFalse(coordinator.pendingSnapshot)
+    }
+
+    func testSameGenerationInFlightSnapshotStillCoalescesAcrossLoadAndRefresh() {
+        var coordinator = MissionRefreshCoordinator()
+        let load = coordinator.beginSnapshotLoad(
+            generation: 2, streamID: stream
+        )!
+        XCTAssertNil(coordinator.beginSnapshotLoad(generation: 2, streamID: stream))
+        XCTAssertNil(coordinator.beginSnapshotRefresh(generation: 2, streamID: stream))
+        XCTAssertEqual(coordinator.inFlightSnapshot, load)
+        XCTAssertEqual(
+            coordinator.completeSnapshot(
+                load, responseStreamID: stream, generation: 2, streamID: stream
+            ),
+            .apply(clearPending: false)
+        )
+    }
+
+    func testNewGenerationSupersedesInFlightMessageRefreshPerMission() {
+        var coordinator = MissionRefreshCoordinator()
+        coordinator.requestMessageRefresh(missionID: "mis_a")
+        coordinator.requestMessageRefresh(missionID: "mis_b")
+        let oldA = coordinator.beginMessageRefresh(
+            missionID: "mis_a", generation: 1, streamID: stream
+        )!
+        let oldB = coordinator.beginMessageRefresh(
+            missionID: "mis_b", generation: 1, streamID: stream
+        )!
+
+        let freshAOptional = coordinator.beginMessageRefresh(
+            missionID: "mis_a", generation: 2, streamID: stream
+        )
+        XCTAssertNotNil(freshAOptional, "new generation must supersede the old in-flight refresh")
+        let freshA = freshAOptional!
+        XCTAssertGreaterThan(freshA.request.sequence, oldA.request.sequence)
+        XCTAssertEqual(coordinator.inFlightMessageRequests["mis_a"], freshA)
+        // Superseding one mission's slot leaves the other mission untouched.
+        XCTAssertEqual(coordinator.inFlightMessageRequests["mis_b"], oldB)
+        XCTAssertTrue(coordinator.pendingMessageMissionIDs.contains("mis_a"))
+
+        // Old fail is a no-op; old late completion is stale; neither can clear
+        // or overwrite the new generation's request.
+        coordinator.failMessageRefresh(oldA)
+        XCTAssertEqual(coordinator.inFlightMessageRequests["mis_a"], freshA)
+        XCTAssertEqual(
+            coordinator.completeMessageRefresh(
+                oldA, responseStreamID: stream, generation: 2, streamID: stream
+            ),
+            .stale
+        )
+        XCTAssertEqual(coordinator.inFlightMessageRequests["mis_a"], freshA)
+        XCTAssertNil(coordinator.lastAppliedMessageSequence["mis_a"])
+        XCTAssertTrue(coordinator.pendingMessageMissionIDs.contains("mis_a"))
+
+        let freshB = coordinator.beginMessageRefresh(
+            missionID: "mis_b", generation: 2, streamID: stream
+        )!
+        XCTAssertGreaterThan(freshB.request.sequence, oldB.request.sequence)
+        XCTAssertEqual(coordinator.inFlightMessageRequests["mis_b"], freshB)
+        XCTAssertEqual(
+            coordinator.completeMessageRefresh(
+                oldB, responseStreamID: stream, generation: 2, streamID: stream
+            ),
+            .stale
+        )
+        XCTAssertEqual(coordinator.inFlightMessageRequests["mis_b"], freshB)
+        XCTAssertNil(coordinator.lastAppliedMessageSequence["mis_b"])
+
+        XCTAssertEqual(
+            coordinator.completeMessageRefresh(
+                freshA, responseStreamID: stream, generation: 2, streamID: stream
+            ),
+            .apply(clearPending: true)
+        )
+        XCTAssertFalse(coordinator.pendingMessageMissionIDs.contains("mis_a"))
+        XCTAssertTrue(coordinator.pendingMessageMissionIDs.contains("mis_b"))
+        XCTAssertEqual(
+            coordinator.lastAppliedMessageSequence["mis_a"], freshA.request.sequence
+        )
+        XCTAssertEqual(
+            coordinator.completeMessageRefresh(
+                freshB, responseStreamID: stream, generation: 2, streamID: stream
+            ),
+            .apply(clearPending: true)
+        )
+        XCTAssertTrue(coordinator.pendingMessageMissionIDs.isEmpty)
+        XCTAssertEqual(
+            coordinator.lastAppliedMessageSequence["mis_b"], freshB.request.sequence
+        )
+    }
+
+    func testNewGenerationSupersedesInFlightMessageLoadAndKeepsRefreshDemand() {
+        var coordinator = MissionRefreshCoordinator()
+        // Old-generation direct load is in flight, then a refresh is demanded.
+        let oldLoad = coordinator.beginMessageLoad(
+            missionID: "mis_a", generation: 1, streamID: stream
+        )!
+        coordinator.requestMessageRefresh(missionID: "mis_a")
+
+        // The reconnect's new generation begins a refresh: it supersedes the
+        // old load and becomes the latest demand.
+        let fresh = coordinator.beginMessageRefresh(
+            missionID: "mis_a", generation: 2, streamID: stream
+        )
+        XCTAssertNotNil(fresh)
+        XCTAssertGreaterThan(fresh!.request.sequence, oldLoad.request.sequence)
+        XCTAssertEqual(coordinator.inFlightMessageRequests["mis_a"], fresh)
+        XCTAssertTrue(coordinator.pendingMessageMissionIDs.contains("mis_a"))
+
+        coordinator.failMessageRefresh(oldLoad)
+        XCTAssertEqual(coordinator.inFlightMessageRequests["mis_a"], fresh)
+        XCTAssertEqual(
+            coordinator.completeMessageRefresh(
+                oldLoad, responseStreamID: stream, generation: 2, streamID: stream
+            ),
+            .stale
+        )
+        XCTAssertEqual(coordinator.inFlightMessageRequests["mis_a"], fresh)
+        XCTAssertNil(coordinator.lastAppliedMessageSequence["mis_a"])
+        XCTAssertTrue(coordinator.pendingMessageMissionIDs.contains("mis_a"))
+
+        XCTAssertEqual(
+            coordinator.completeMessageRefresh(
+                fresh!, responseStreamID: stream, generation: 2, streamID: stream
+            ),
+            .apply(clearPending: true)
+        )
+        XCTAssertFalse(coordinator.pendingMessageMissionIDs.contains("mis_a"))
+        XCTAssertEqual(
+            coordinator.lastAppliedMessageSequence["mis_a"], fresh!.request.sequence
+        )
+    }
+
+    func testNewGenerationSupersedesInFlightMessageLoad() {
+        var coordinator = MissionRefreshCoordinator()
+        let old = coordinator.beginMessageLoad(
+            missionID: "mis_a", generation: 1, streamID: stream
+        )!
+        let fresh = coordinator.beginMessageLoad(
+            missionID: "mis_a", generation: 2, streamID: stream
+        )
+        XCTAssertNotNil(fresh, "new generation must supersede the old in-flight load")
+        XCTAssertGreaterThan(fresh!.request.sequence, old.request.sequence)
+        XCTAssertEqual(coordinator.inFlightMessageRequests["mis_a"], fresh)
+
+        coordinator.failMessageRefresh(old)
+        XCTAssertEqual(coordinator.inFlightMessageRequests["mis_a"], fresh)
+        XCTAssertEqual(
+            coordinator.completeMessageRefresh(
+                old, responseStreamID: stream, generation: 2, streamID: stream
+            ),
+            .stale
+        )
+        XCTAssertEqual(coordinator.inFlightMessageRequests["mis_a"], fresh)
+        XCTAssertNil(coordinator.lastAppliedMessageSequence["mis_a"])
+
+        XCTAssertEqual(
+            coordinator.completeMessageRefresh(
+                fresh!, responseStreamID: stream, generation: 2, streamID: stream
+            ),
+            .apply(clearPending: false)
+        )
+        XCTAssertEqual(
+            coordinator.lastAppliedMessageSequence["mis_a"], fresh!.request.sequence
+        )
+    }
+
     // MARK: Reset
 
     func testResetClearsStateButKeepsSequenceCounterAdvancing() {
