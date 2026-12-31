@@ -128,6 +128,7 @@ func (h *Hub) reconcileRestart(ctx context.Context, now int64) (int, int, error)
 				}
 				body := protocol.ReportDone{
 					Kind: "done", Outcome: recoveryInterruptedOutcome, ArtifactIDs: []string{},
+					OutcomeStatus: "interrupted", Origin: "recovery",
 				}
 				if err := q.InsertMessage(ctx, store.Message{
 					ID: msgID, MissionID: mission.ID, RunID: progress.RunID,

@@ -324,6 +324,7 @@ type RunDoneReport struct {
 	AuthorID    string   `json:"author_id"`
 	Summary     string   `json:"summary"`
 	ArtifactIDs []string `json:"artifact_ids,omitempty"`
+	Truncated   bool     `json:"truncated,omitempty"`
 }
 
 // RunFailedReport commits a clear failure notice into the group chat.

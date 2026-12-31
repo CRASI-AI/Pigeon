@@ -370,14 +370,28 @@ func classifyPushOutcome(body map[string]json.RawMessage) string {
 	bodyKind := pushRawString(body["kind"])
 	status := strings.ToLower(strings.TrimSpace(pushRawString(body["status"])))
 	outcome := pushRawString(body["outcome"])
-	externalMarker := pushRawBool(body["external_sync"]) ||
+	origin := strings.ToLower(strings.TrimSpace(pushRawString(body["origin"])))
+	outcomeStatus := strings.ToLower(strings.TrimSpace(pushRawString(body["outcome_status"])))
+	legacyExternalMarker := pushRawBool(body["external_sync"]) ||
 		strings.EqualFold(strings.TrimSpace(pushRawString(body["external_sync"])), "external_sync") ||
 		status == "external_sync" ||
 		strings.EqualFold(strings.TrimSpace(bodyKind), "external_sync") ||
 		strings.Contains(outcome, "【外部会话同步】") ||
 		strings.Contains(strings.ToLower(outcome), "external_sync")
-	if externalMarker {
+	// Structured origin wins over every legacy marker and over outcome_status.
+	if origin == "external_sync" {
 		return "external_sync"
+	}
+	// Legacy external markers only apply when no structured origin was stored.
+	if origin == "" && legacyExternalMarker {
+		return "external_sync"
+	}
+	// Structured outcome_status wins over conflicting legacy text/booleans.
+	if outcomeStatus == "failed" || outcomeStatus == "interrupted" {
+		return "failed"
+	}
+	if outcomeStatus == "done" {
+		return "done"
 	}
 	if pushRawBool(body["failed"]) || status == "failed" || status == "error" ||
 		strings.HasPrefix(strings.TrimSpace(outcome), "执行失败") {

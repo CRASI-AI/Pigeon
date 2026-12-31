@@ -224,14 +224,52 @@ public struct ReportReadyBody: Codable, Equatable, Sendable {
     }
 }
 
+/// Structured `report.done` body. Wave 7e adds optional `outcome_status`,
+/// `origin` and `truncated`; legacy rows and clients omit them and decode as
+/// `nil`, so the textual prefix fallbacks below keep working.
 public struct ReportDoneBody: Codable, Equatable, Sendable {
     public let kind: String
     public let outcome: String
     public let artifactIDs: [String]
+    public let outcomeStatus: String?
+    public let origin: String?
+    public let truncated: Bool?
 
     enum CodingKeys: String, CodingKey {
         case kind, outcome
         case artifactIDs = "artifact_ids"
+        case outcomeStatus = "outcome_status"
+        case origin, truncated
+    }
+
+    /// Whether this report presents as an execution failure. A recognized
+    /// structured status wins over legacy outcome text (`interrupted` counts
+    /// as failure); an absent, empty or unknown status falls back to the
+    /// legacy `执行失败` prefix.
+    public var isFailure: Bool {
+        let status = normalized(outcomeStatus)
+        if !status.isEmpty {
+            if status == "failed" || status == "interrupted" { return true }
+            if status == "done" { return false }
+        }
+        return outcome.hasPrefix("执行失败")
+    }
+
+    /// Whether this report came from external session sync. A non-empty
+    /// structured origin always decides; only an absent or blank origin falls
+    /// back to the legacy `【外部会话同步】` prefix.
+    public var isExternalSync: Bool {
+        let normalizedOrigin = normalized(origin)
+        if !normalizedOrigin.isEmpty { return normalizedOrigin == "external_sync" }
+        return outcome.hasPrefix(MessagePresentation.externalSyncPrefix)
+    }
+
+    /// Only the explicit structured flag marks a report truncated. Legacy rows
+    /// never infer truncation from their outcome text.
+    public var isTruncated: Bool { truncated ?? false }
+
+    private func normalized(_ value: String?) -> String {
+        (value ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 }
 
@@ -331,11 +369,27 @@ public enum MessagePresentation {
         }
     }
 
-    /// Whether a `report.done` outcome already states execution failure.
+    /// Whether a `report.done` outcome already states execution failure. The
+    /// structured `outcome_status` wins over the legacy `执行失败` prefix.
     public static func isFailedReportDone(_ message: MessageView) -> Bool {
         guard message.kind == PigeonMessageKind.reportDone,
-              let outcome = message.reportDoneBody?.outcome else { return false }
-        return outcome.hasPrefix("执行失败")
+              let body = message.reportDoneBody else { return false }
+        return body.isFailure
+    }
+
+    /// Whether a `report.done` was produced by external session sync. The
+    /// structured `origin` wins over the legacy `【外部会话同步】` prefix.
+    public static func isExternalSyncReportDone(_ message: MessageView) -> Bool {
+        guard message.kind == PigeonMessageKind.reportDone,
+              let body = message.reportDoneBody else { return false }
+        return body.isExternalSync
+    }
+
+    /// Whether a `report.done` was explicitly marked truncated by the sender.
+    public static func isTruncatedReportDone(_ message: MessageView) -> Bool {
+        guard message.kind == PigeonMessageKind.reportDone,
+              let body = message.reportDoneBody else { return false }
+        return body.isTruncated
     }
 
     /// Header badge text: failed `report.done` messages read "失败", never "完成".
@@ -438,9 +492,21 @@ public enum MessagePresentation {
     }
 
     /// Body handed to the Markdown renderer plus whether the header should
-    /// show the compact external-sync badge.
+    /// show the compact external-sync badge. For `report.done`, structured
+    /// fields decide external sync: a sync row strips the legacy prefix when
+    /// present and stays flagged when it is absent, while a non-sync row keeps
+    /// its raw text even if it looks prefixed. Other kinds keep the legacy
+    /// prefix-splitting behavior.
     public static func renderedBody(for message: MessageView) -> PigeonRenderedMessageBody {
-        let split = splitExternalSyncPrefix(rawBodyText(for: message))
+        let raw = rawBodyText(for: message)
+        if message.kind == PigeonMessageKind.reportDone {
+            guard isExternalSyncReportDone(message) else {
+                return PigeonRenderedMessageBody(text: raw, isExternalSync: false)
+            }
+            let split = splitExternalSyncPrefix(raw)
+            return PigeonRenderedMessageBody(text: split.body, isExternalSync: true)
+        }
+        let split = splitExternalSyncPrefix(raw)
         return PigeonRenderedMessageBody(text: split.body, isExternalSync: split.isExternal)
     }
 

@@ -371,7 +371,7 @@ func (h *Hub) ReportExecutionProgress(ctx context.Context, report protocol.RunPr
 
 func (h *Hub) storeExecutionMessageDoneTx(
 	ctx context.Context, q *store.Queries, m store.Mission, runID, sessionID, operationID,
-	author, outcome string, artifactIDs []string, now int64,
+	author, outcome string, artifactIDs []string, outcomeStatus, origin string, truncated bool, now int64,
 ) (*store.Event, error) {
 	msgID, err := idOrError("msg")
 	if err != nil {
@@ -381,7 +381,10 @@ func (h *Hub) storeExecutionMessageDoneTx(
 	if err != nil {
 		return nil, err
 	}
-	body := map[string]any{"kind": "done", "outcome": outcome, "artifact_ids": artifactIDs}
+	body := protocol.ReportDone{
+		Kind: "done", Outcome: outcome, ArtifactIDs: artifactIDs,
+		OutcomeStatus: outcomeStatus, Origin: origin, Truncated: truncated,
+	}
 	if err := q.InsertMessage(ctx, store.Message{
 		ID: msgID, MissionID: m.ID, RunID: runID, SessionID: sessionID, AuthorID: author,
 		Kind: "report.done", BodyJSON: string(marshalRaw(body)), OpID: opID, CreatedAt: now,
@@ -413,7 +416,9 @@ func (h *Hub) ReportExecutionDone(ctx context.Context, report protocol.RunDoneRe
 		strings.TrimSpace(report.Summary) == "" {
 		return protocol.E(protocol.CodeInvalidArgument, "done report identity and summary are required")
 	}
-	summary := truncatedUTF8(strings.TrimSpace(report.Summary), maxExecutionReplyBytes)
+	trimmedSummary := strings.TrimSpace(report.Summary)
+	truncated := report.Truncated || len([]byte(trimmedSummary)) > maxExecutionReplyBytes
+	summary := truncatedUTF8(trimmedSummary, maxExecutionReplyBytes)
 	author := report.AuthorID
 	if author == "" {
 		author = "external-runner"
@@ -435,7 +440,8 @@ func (h *Hub) ReportExecutionDone(ctx context.Context, report protocol.RunDoneRe
 		}
 		now := h.nowMS()
 		e, err := h.storeExecutionMessageDoneTx(ctx, q, m, report.RunID, report.SessionID,
-			report.OperationID, author, summary, report.ArtifactIDs, now)
+			report.OperationID, author, summary, report.ArtifactIDs,
+			"done", "local_dispatch", truncated, now)
 		if err != nil {
 			return err
 		}
@@ -477,7 +483,8 @@ func (h *Hub) ReportExecutionFailed(ctx context.Context, report protocol.RunFail
 		}
 		now := h.nowMS()
 		e, err := h.storeExecutionMessageDoneTx(ctx, q, m, report.RunID, report.SessionID,
-			report.OperationID, author, outcome, []string{}, now)
+			report.OperationID, author, outcome, []string{},
+			"failed", "local_dispatch", false, now)
 		if err != nil {
 			return err
 		}
