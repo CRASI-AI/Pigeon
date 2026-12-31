@@ -33,6 +33,10 @@ type ObservedSessionBinding struct {
 	State                string
 	ProviderKind         string
 	WorkspacePrimaryPath string
+	// SessionRev is the session revision the read model was built from. An
+	// observed publication pins this revision so a stale snapshot cannot
+	// overwrite a newer session state.
+	SessionRev int64
 }
 
 // ObservedTurnReportInput is one completed external turn to publish into a
@@ -48,6 +52,13 @@ type ObservedTurnReportInput struct {
 	// SilentPush suppresses the lock-screen push hook while still persisting
 	// the chat message and broadcasting the realtime event.
 	SilentPush bool
+	// FinalState is the session state committed in the same transaction as the
+	// reply. Empty defaults to "idle"; only "idle" and "running" are accepted.
+	FinalState string
+	// ExpectedSessionRev, when positive, requires the session revision read
+	// inside the write transaction to equal it. A mismatch returns false
+	// without writing the message, events, operation row or session state.
+	ExpectedSessionRev int64
 }
 
 func (h *Hub) ListObservedSessionBindings(ctx context.Context) ([]ObservedSessionBinding, error) {
@@ -95,7 +106,8 @@ func (h *Hub) ListObservedSessionBindings(ctx context.Context) ([]ObservedSessio
 				out = append(out, ObservedSessionBinding{
 					MissionID: mission.ID, WorkspaceKey: mission.WorkspaceKey,
 					Slot: sess.Slot, SessionID: sess.ID, NativeRef: sess.NativeRef,
-					State: sess.State, ProviderKind: kind, WorkspacePrimaryPath: primaryPath,
+					State: sess.State, SessionRev: sess.Rev,
+					ProviderKind: kind, WorkspacePrimaryPath: primaryPath,
 				})
 			}
 		}
@@ -227,6 +239,14 @@ func (h *Hub) PublishObservedTurnReport(ctx context.Context, in ObservedTurnRepo
 		!protocol.IsSafeRef(in.Watermark, 512) {
 		return false, protocol.E(protocol.CodeInvalidArgument, "observed report identity is invalid")
 	}
+	finalState := "idle"
+	switch in.FinalState {
+	case "", "idle":
+	case "running":
+		finalState = "running"
+	default:
+		return false, protocol.E(protocol.CodeInvalidArgument, "observed report final state is invalid")
+	}
 	summary := strings.TrimSpace(in.Summary)
 	if summary == "" {
 		return false, protocol.E(protocol.CodeInvalidArgument, "observed report summary is required")
@@ -304,6 +324,13 @@ func (h *Hub) PublishObservedTurnReport(ctx context.Context, in ObservedTurnRepo
 		if sess.ActiveTurnID != "" {
 			return nil
 		}
+		// The binding revision observed before the write pins the session
+		// state the caller reasoned about. A newer revision means another
+		// committed transition raced this snapshot; reject without consuming
+		// the watermark so a later pass can retry with fresh state.
+		if in.ExpectedSessionRev > 0 && sess.Rev != in.ExpectedSessionRev {
+			return nil
+		}
 		now := h.nowMS()
 		artifactIDs := make([]string, 0, 1)
 		resolvedArtifactID := ""
@@ -367,7 +394,10 @@ func (h *Hub) PublishObservedTurnReport(ctx context.Context, in ObservedTurnRepo
 		if err := q.AppendEvent(ctx, evt); err != nil {
 			return err
 		}
-		sess.State = "idle"
+		// The final state is committed in the same transaction as the reply,
+		// message, events and operation row: one session.updated event carries
+		// the final state and no transient idle state is ever exposed.
+		sess.State = finalState
 		sess.ActiveTurnID = ""
 		sess.Rev++
 		sess.UpdatedAt = now
@@ -456,6 +486,9 @@ func (h *Hub) observedPublishPrecheck(ctx context.Context, in ObservedTurnReport
 		}
 		if !sess.Active || sess.MissionID != in.MissionID || sess.Slot != in.Slot ||
 			sess.NativeRef != in.NativeRef || sess.ActiveTurnID != "" {
+			return nil
+		}
+		if in.ExpectedSessionRev > 0 && sess.Rev != in.ExpectedSessionRev {
 			return nil
 		}
 		allowed = true

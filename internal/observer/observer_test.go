@@ -251,7 +251,7 @@ func runProviderLifecycle(t *testing.T, kind string, fixture providerFixture) {
 		t.Fatalf("initial session state = %q", got)
 	}
 	obs.mu.Lock()
-	baseline := obs.baselines[bindingKey{missionID: env.missionID, slot: testSlot, nativeRef: fixture.nativeRef}]
+	baseline := obs.baselines[bindingKey{missionID: env.missionID, slot: testSlot, nativeRef: fixture.nativeRef}].watermark
 	obs.mu.Unlock()
 	if baseline == "" {
 		t.Fatal("first poll did not record a baseline watermark")
@@ -787,7 +787,7 @@ func TestObserverSyncMissionNowSilentFirstSyncIdempotentAndLaterLivePush(t *test
 		t.Fatalf("session state after sync = %q", got)
 	}
 	obs.mu.Lock()
-	baseline := obs.baselines[bindingKey{missionID: env.missionID, slot: testSlot, nativeRef: nativeRef}]
+	baseline := obs.baselines[bindingKey{missionID: env.missionID, slot: testSlot, nativeRef: nativeRef}].watermark
 	obs.mu.Unlock()
 	if baseline != "mcode:msg_old" {
 		t.Fatalf("sync baseline = %q, want mcode:msg_old", baseline)
@@ -949,11 +949,17 @@ func TestAgyPublishesFinalizedReplyWhileSummaryStillRunning(t *testing.T) {
 		t.Fatalf("finalized running push = %+v", push)
 	}
 	obs.mu.Lock()
-	baseline := obs.baselines[bindingKey{missionID: env.missionID, slot: testSlot, nativeRef: nativeRef}]
+	baseline := obs.baselines[bindingKey{missionID: env.missionID, slot: testSlot, nativeRef: nativeRef}].watermark
 	obs.mu.Unlock()
 	if baseline != "agy:2" {
 		t.Fatalf("baseline after finalized running reply = %q, want agy:2", baseline)
 	}
+	for _, state := range wave7f1SessionUpdatedStates(t, env.events(), 0) {
+		if state == "idle" {
+			t.Fatal("publishing a finalized reply while the summary is running exposed a transient idle session.updated")
+		}
+	}
+	eventsAfterPublish := len(env.events())
 
 	obs.PollOnce(ctx)
 	obs.PollOnce(ctx)
@@ -962,6 +968,9 @@ func TestAgyPublishesFinalizedReplyWhileSummaryStillRunning(t *testing.T) {
 	}
 	if got := env.session().State; got != "running" {
 		t.Fatalf("session state still mirrors running summary after repeat polls: %q", got)
+	}
+	if got := len(env.events()); got != eventsAfterPublish {
+		t.Fatalf("repeat polls after finalized running reply appended %d events, want 0", got-eventsAfterPublish)
 	}
 	env.requireNoPush()
 }
@@ -1031,7 +1040,7 @@ func TestObserverSyncMissionNowPublishesFinalizedReplyWhileRunningWithoutConsumi
 	baseline := func() string {
 		obs.mu.Lock()
 		defer obs.mu.Unlock()
-		return obs.baselines[key]
+		return obs.baselines[key].watermark
 	}
 	if got := baseline(); got != "agy:1" {
 		t.Fatalf("baseline before sync = %q, want agy:1", got)
@@ -1096,7 +1105,8 @@ func TestObserverSyncMissionNowFirstSyncMarksEmptyWatermarkBaseline(t *testing.T
 	}
 	key := bindingKey{missionID: env.missionID, slot: testSlot, nativeRef: nativeRef}
 	obs.mu.Lock()
-	baseline, hasBaseline := obs.baselines[key]
+	entry, hasBaseline := obs.baselines[key]
+	baseline := entry.watermark
 	obs.mu.Unlock()
 	if !hasBaseline || baseline != "" {
 		t.Fatalf("first sync baseline = %q, present=%v; want a present empty baseline", baseline, hasBaseline)
@@ -1160,7 +1170,9 @@ func TestDecideObservation(t *testing.T) {
 				source: observationSourcePoll, hasBaseline: false,
 				snapshot: ObservedSnapshot{Found: true, Running: true, Watermark: "w1"},
 			},
-			want: observationDecision{DesiredState: "running", AdvanceBaseline: true, Baseline: "w1"},
+			want: observationDecision{
+				DesiredState: "running", AdvanceBaseline: true, Baseline: "w1", BaselinePending: true,
+			},
 		},
 		{
 			name: "first sync publishes finalized reply silently",
@@ -1195,7 +1207,7 @@ func TestDecideObservation(t *testing.T) {
 				},
 			},
 			want: observationDecision{
-				DesiredState: "running", AdvanceBaseline: true, Baseline: "w2",
+				DesiredState: "running", AdvanceBaseline: true, Baseline: "w2", BaselinePending: true,
 			},
 		},
 		{
@@ -1212,7 +1224,9 @@ func TestDecideObservation(t *testing.T) {
 				source: observationSourceSyncNow, hasBaseline: false,
 				snapshot: ObservedSnapshot{Found: true, Watermark: "w1", FinalReply: "  "},
 			},
-			want: observationDecision{DesiredState: "idle", AdvanceBaseline: true, Baseline: "w1"},
+			want: observationDecision{
+				DesiredState: "idle", AdvanceBaseline: true, Baseline: "w1", BaselinePending: true,
+			},
 		},
 		{
 			name: "same watermark does not republish or advance",
@@ -1221,6 +1235,72 @@ func TestDecideObservation(t *testing.T) {
 				snapshot: ObservedSnapshot{Found: true, Watermark: "w1", FinalReply: reply, ReplyCompleted: true},
 			},
 			want: observationDecision{DesiredState: "idle"},
+		},
+		{
+			name: "pending baseline publishes finalized same watermark in poll",
+			in: observationInput{
+				source: observationSourcePoll, hasBaseline: true, lastWatermark: "w1", baselinePending: true,
+				snapshot: ObservedSnapshot{Found: true, Watermark: "w1", FinalReply: reply, ReplyCompleted: true},
+			},
+			want: observationDecision{
+				DesiredState: "idle", Publish: true, AdvanceBaseline: true, Baseline: "w1",
+			},
+		},
+		{
+			name: "pending baseline publishes finalized same watermark while running",
+			in: observationInput{
+				source: observationSourcePoll, hasBaseline: true, lastWatermark: "w1", baselinePending: true,
+				snapshot: ObservedSnapshot{
+					Found: true, Running: true, Watermark: "w1", FinalReply: reply, ReplyCompleted: true,
+				},
+			},
+			want: observationDecision{
+				DesiredState: "running", Publish: true, AdvanceBaseline: true, Baseline: "w1",
+			},
+		},
+		{
+			name: "pending baseline stays pending while same watermark is unfinalized",
+			in: observationInput{
+				source: observationSourcePoll, hasBaseline: true, lastWatermark: "w1", baselinePending: true,
+				snapshot: ObservedSnapshot{
+					Found: true, Running: true, Watermark: "w1", FinalReply: "partial", ReplyCompleted: false,
+				},
+			},
+			want: observationDecision{DesiredState: "running"},
+		},
+		{
+			name: "pending baseline same watermark sync publishes silently",
+			in: observationInput{
+				source: observationSourceSyncNow, hasBaseline: true, lastWatermark: "w1", baselinePending: true,
+				snapshot: ObservedSnapshot{
+					Found: true, Running: true, Watermark: "w1", FinalReply: reply, ReplyCompleted: true,
+				},
+			},
+			want: observationDecision{
+				DesiredState: "running", Publish: true, SilentPush: true,
+				AdvanceBaseline: true, Baseline: "w1",
+			},
+		},
+		{
+			name: "confirmed baseline same watermark sync attempts publish",
+			in: observationInput{
+				source: observationSourceSyncNow, hasBaseline: true, lastWatermark: "w1",
+				snapshot: ObservedSnapshot{Found: true, Watermark: "w1", FinalReply: reply, ReplyCompleted: true},
+			},
+			want: observationDecision{
+				DesiredState: "idle", Publish: true, SilentPush: true,
+				AdvanceBaseline: true, Baseline: "w1",
+			},
+		},
+		{
+			name: "confirmed baseline same watermark sync unfinalized does not publish",
+			in: observationInput{
+				source: observationSourceSyncNow, hasBaseline: true, lastWatermark: "w1",
+				snapshot: ObservedSnapshot{
+					Found: true, Running: true, Watermark: "w1", FinalReply: "partial", ReplyCompleted: false,
+				},
+			},
+			want: observationDecision{DesiredState: "running"},
 		},
 		{
 			name: "new finalized idle reply publishes and advances",
@@ -1397,7 +1477,7 @@ func TestObserverUncommittedDispatchHookLeavesWatermarkForLaterPoll(t *testing.T
 	baseline := func() string {
 		obs.mu.Lock()
 		defer obs.mu.Unlock()
-		return obs.baselines[key]
+		return obs.baselines[key].watermark
 	}
 	if got := baseline(); got != "mcode:msg_old" {
 		t.Fatalf("initial baseline = %q, want mcode:msg_old", got)
@@ -1458,7 +1538,7 @@ func TestObserverOwnershipRejectedPublishDoesNotConsumeWatermark(t *testing.T) {
 	baseline := func() string {
 		obs.mu.Lock()
 		defer obs.mu.Unlock()
-		return obs.baselines[key]
+		return obs.baselines[key].watermark
 	}
 
 	obs.PollOnce(ctx)
@@ -1585,7 +1665,7 @@ func TestObserverGateFlipWindowPreservesActiveLocalTurn(t *testing.T) {
 	}
 	owned := env.session()
 	obs.mu.Lock()
-	baselineBefore := obs.baselines[key]
+	baselineBefore := obs.baselines[key].watermark
 	obs.mu.Unlock()
 
 	gate.calls = 0
@@ -1601,7 +1681,7 @@ func TestObserverGateFlipWindowPreservesActiveLocalTurn(t *testing.T) {
 		t.Fatalf("gate-flip poll published %d reports while local dispatch was active", got)
 	}
 	obs.mu.Lock()
-	baselineAfter := obs.baselines[key]
+	baselineAfter := obs.baselines[key].watermark
 	obs.mu.Unlock()
 	if baselineAfter != baselineBefore {
 		t.Fatalf("gate-flip poll advanced baseline from %q to %q", baselineBefore, baselineAfter)
@@ -1635,7 +1715,7 @@ func TestObserverGateFlipWindowPreservesActiveLocalTurn(t *testing.T) {
 		t.Fatalf("recovered push = %+v", push)
 	}
 	obs.mu.Lock()
-	finalBaseline := obs.baselines[key]
+	finalBaseline := obs.baselines[key].watermark
 	obs.mu.Unlock()
 	if finalBaseline != "mcode:msg_new" {
 		t.Fatalf("final baseline = %q, want mcode:msg_new", finalBaseline)

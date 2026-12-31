@@ -941,9 +941,11 @@ func (r *providerResolver) mcodeSnapshot(ctx context.Context, nativeRef string) 
 	out := ObservedSnapshot{Found: true}
 	trimmedStatus := strings.ToLower(strings.TrimSpace(status.String))
 	out.Running = trimmedStatus != "" && trimmedStatus != "idle"
-	if out.Running {
-		return out
-	}
+	// The session status row can lag behind the message rows: MiniMax keeps
+	// its runtime database in WAL mode, and an immutable read only sees the
+	// main file, where the "idle" status update may still be uncheckpointed.
+	// Always inspect the message rows so a finalized reply is reported even
+	// while the visible status still says started/running.
 	rows, err := db.QueryContext(ctx,
 		`SELECT msg_id, data_json FROM local_runtime_message_rows
 		  WHERE session_id = ? AND role = 'assistant'
@@ -958,6 +960,7 @@ func (r *providerResolver) mcodeSnapshot(ctx context.Context, nativeRef string) 
 	}
 	var fallback *candidate
 	var chosen *candidate
+	chosenCompleted := false
 	for rows.Next() {
 		var msgID sql.NullString
 		var data string
@@ -988,6 +991,7 @@ func (r *providerResolver) mcodeSnapshot(ctx context.Context, nativeRef string) 
 			continue
 		}
 		chosen = &item
+		chosenCompleted = true
 		break
 	}
 	if chosen == nil {
@@ -996,6 +1000,11 @@ func (r *providerResolver) mcodeSnapshot(ctx context.Context, nativeRef string) 
 	if chosen != nil {
 		out.FinalReply = chosen.content
 		out.Watermark = "mcode:" + chosen.id
+		// Only a real final reply row is a completed turn. A tool-call
+		// intermediate fallback is exposed so callers without a better row
+		// still have content, but it must never be treated as publishable
+		// while the session is running.
+		out.ReplyCompleted = chosenCompleted
 	}
 	return out
 }
