@@ -1913,11 +1913,16 @@ type fakeHub struct {
 
 	acquireErr error
 	acquireFn  func() (protocol.WorkspaceLease, error)
+	renewErr   error
+	renewFn    func(ctx context.Context, workspaceKey, sessionID, turnID string, expectedFence int64) (protocol.WorkspaceLease, error)
 	doneErr    error
 	proposeErr error
 
 	acquireCalls    int
+	renewCalls      int
+	renewFences     []int64
 	releaseCalls    int
+	releaseFences   []int64
 	progress        []protocol.RunProgressReport
 	done            []protocol.RunDoneReport
 	failed          []protocol.RunFailedReport
@@ -1976,11 +1981,31 @@ func (h *fakeHub) AcquireWorkspaceLease(_ context.Context, workspaceKey, session
 		TurnID: turnID, State: "active", Rev: 1,
 	}, nil
 }
-func (h *fakeHub) ReleaseWorkspaceLease(context.Context, string, string, string, int64) error {
+func (h *fakeHub) ReleaseWorkspaceLease(_ context.Context, _ string, _ string, _ string, fence int64) error {
 	h.mu.Lock()
 	h.releaseCalls++
+	h.releaseFences = append(h.releaseFences, fence)
 	h.mu.Unlock()
 	return nil
+}
+func (h *fakeHub) RenewWorkspaceLease(ctx context.Context, workspaceKey, sessionID, turnID string, expectedFence int64, _ int64) (protocol.WorkspaceLease, error) {
+	h.mu.Lock()
+	h.renewCalls++
+	h.renewFences = append(h.renewFences, expectedFence)
+	err := h.renewErr
+	fn := h.renewFn
+	calls := h.renewCalls
+	h.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, workspaceKey, sessionID, turnID, expectedFence)
+	}
+	if err != nil {
+		return protocol.WorkspaceLease{}, err
+	}
+	return protocol.WorkspaceLease{
+		WorkspaceKey: workspaceKey, Fence: expectedFence, OwnerSession: sessionID,
+		TurnID: turnID, State: "active", Rev: int64(calls),
+	}, nil
 }
 func (h *fakeHub) ReportExecutionProgress(_ context.Context, report protocol.RunProgressReport) error {
 	h.mu.Lock()
@@ -2131,6 +2156,23 @@ func (h *leaseAwareHub) AcquireWorkspaceLease(_ context.Context, workspaceKey, s
 	return protocol.WorkspaceLease{
 		WorkspaceKey: workspaceKey, Fence: h.leaseFence, OwnerSession: sessionID,
 		TurnID: turnID, State: "active", Rev: int64(h.acquireCalls),
+	}, nil
+}
+
+func (h *leaseAwareHub) RenewWorkspaceLease(_ context.Context, workspaceKey, sessionID, turnID string, expectedFence int64, _ int64) (protocol.WorkspaceLease, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.sessions[sessionID] {
+		h.staleFailures++
+		return protocol.WorkspaceLease{}, protocol.E(protocol.CodeStaleGeneration, "session is not active")
+	}
+	if h.leaseState != "active" || h.leaseOwner != sessionID || h.leaseTurn != turnID || h.leaseFence != expectedFence {
+		return protocol.WorkspaceLease{}, protocol.E(protocol.CodeLeaseStale, "lease fence or owner is stale")
+	}
+	h.renewals++
+	return protocol.WorkspaceLease{
+		WorkspaceKey: workspaceKey, Fence: h.leaseFence, OwnerSession: sessionID,
+		TurnID: turnID, State: "active", Rev: int64(h.renewals),
 	}, nil
 }
 
@@ -2563,8 +2605,11 @@ func TestManagerLeasesRenewsReleasesAndWritesLongOutputArtifact(t *testing.T) {
 	if len(hub.nativeRefs) != 1 || hub.nativeRefs[0] != "native-a" {
 		t.Fatalf("native refs = %v", hub.nativeRefs)
 	}
-	if hub.acquireCalls < 2 {
-		t.Fatalf("lease was not renewed: acquire calls = %d", hub.acquireCalls)
+	if hub.acquireCalls != 1 {
+		t.Fatalf("lease was re-acquired instead of renewed: acquire calls = %d, want 1", hub.acquireCalls)
+	}
+	if hub.renewCalls < 2 {
+		t.Fatalf("lease was not renewed through RenewWorkspaceLease: renew calls = %d, want >= 2", hub.renewCalls)
 	}
 	if hub.releaseCalls != 1 {
 		t.Fatalf("release calls = %d, want 1", hub.releaseCalls)

@@ -160,9 +160,6 @@ func (h *Hub) SetPushEventHook(fn func(protocol.EventView)) {
 // firePushEvent invokes the push hook asynchronously so a slow observer can
 // never block a committed write transaction or its caller.
 func (h *Hub) firePushEvent(evt protocol.EventView) {
-	if evt.Kind == "control.stopped" {
-		h.fireStopHook()
-	}
 	h.pushHookMu.Lock()
 	fn := h.pushEventHook
 	h.pushHookMu.Unlock()

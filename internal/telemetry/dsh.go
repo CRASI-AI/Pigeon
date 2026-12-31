@@ -90,7 +90,7 @@ func (p *DSHProvider) Snapshot(ctx context.Context) protocol.SessionTelemetry {
 }
 
 // SnapshotForSession evaluates only session files whose directory name carries
-// the requested session id (or short reference).
+// the requested session id (or uniquely matching short reference).
 func (p *DSHProvider) SnapshotForSession(ctx context.Context, sessionID string) protocol.SessionTelemetry {
 	base := protocol.SessionTelemetry{
 		Provider: "dsh", Status: protocol.TelemetryStatusUnavailable,
@@ -110,6 +110,9 @@ func (p *DSHProvider) SnapshotForSession(ctx context.Context, sessionID string) 
 			filtered = append(filtered, candidate)
 		}
 	}
+	filtered = filterSessionCandidates(filtered, sessionID, func(candidate candidateFile) string {
+		return filepath.Base(filepath.Dir(candidate.path))
+	})
 	return p.snapshotFromCandidates(ctx, limitCandidates(filtered, p.maxFiles),
 		"no readable dsh session log matched this session")
 }

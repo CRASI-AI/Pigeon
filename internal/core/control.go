@@ -36,7 +36,9 @@ func (h *Hub) ControlState(ctx context.Context) (ControlView, error) {
 // Stop is the atomic global kill switch. It first revokes all in-memory
 // capability tokens, then in one immediate transaction advances epoch,
 // persists stopped=true, invalidates every open gate and active lease, and
-// cancels queued/held handoff proposals. A repeated Stop is a no-op.
+// cancels queued/held handoff proposals. A repeated Stop leaves the persisted
+// state and epoch unchanged, but still notifies the independent stop hook so
+// late-arriving executions are cancelled.
 func (h *Hub) Stop(ctx context.Context, reason string) (ControlView, error) {
 	if len(reason) > 1024 {
 		return ControlView{}, protocol.E(protocol.CodeInvalidArgument, "stop reason is too long")
@@ -121,6 +123,10 @@ func (h *Hub) Stop(ctx context.Context, reason string) (ControlView, error) {
 		h.failClosed.Store(true)
 		return ControlView{}, protocol.E(protocol.CodeInternal, "stop could not be persisted; hub remains fail-closed")
 	}
+	// Cancelling executors is an explicit post-commit action, independent of
+	// push delivery and of whether this Stop advanced the epoch. Repeated Stop
+	// calls still notify executors so a late-arriving dispatch is cancelled.
+	h.fireStopHook()
 	if stoppedSeq > 0 {
 		h.firePushEvent(neutralEventView(stoppedSeq, "", "control.stopped", "control:global", out.Rev, "", stoppedAt))
 	}

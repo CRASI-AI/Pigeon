@@ -157,6 +157,13 @@ func (h *Hub) SyncObservedSessionState(ctx context.Context, missionID, sessionID
 			!protocol.ValidNativeSessionRef(sess.NativeRef) {
 			return nil
 		}
+		// A non-empty ActiveTurnID means a local execution turn currently owns
+		// this session. The check lives inside the write transaction so a local
+		// dispatch that starts after the observer's gate check cannot have its
+		// running state overwritten by an external observation.
+		if sess.ActiveTurnID != "" {
+			return nil
+		}
 		if sess.State == newState {
 			return nil
 		}
@@ -289,6 +296,12 @@ func (h *Hub) PublishObservedTurnReport(ctx context.Context, in ObservedTurnRepo
 		}
 		if !sess.Active || sess.MissionID != in.MissionID || sess.Slot != in.Slot ||
 			sess.NativeRef != in.NativeRef {
+			return nil
+		}
+		// Re-check local turn ownership authoritatively inside the write
+		// transaction: observing an external reply must never publish into, or
+		// clear the active turn of, a session owned by a local dispatch.
+		if sess.ActiveTurnID != "" {
 			return nil
 		}
 		now := h.nowMS()
@@ -441,7 +454,7 @@ func (h *Hub) observedPublishPrecheck(ctx context.Context, in ObservedTurnReport
 			return err
 		}
 		if !sess.Active || sess.MissionID != in.MissionID || sess.Slot != in.Slot ||
-			sess.NativeRef != in.NativeRef {
+			sess.NativeRef != in.NativeRef || sess.ActiveTurnID != "" {
 			return nil
 		}
 		allowed = true

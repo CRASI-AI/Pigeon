@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -33,6 +34,7 @@ type Hub interface {
 	SetExecutionSessionNativeRef(ctx context.Context, sessionID, nativeRef string) error
 	FinishExecution(ctx context.Context, finish protocol.ExecutionFinish) error
 	AcquireWorkspaceLease(ctx context.Context, workspaceKey, sessionID, turnID string, ttlMS int64) (protocol.WorkspaceLease, error)
+	RenewWorkspaceLease(ctx context.Context, workspaceKey, sessionID, turnID string, expectedFence int64, ttlMS int64) (protocol.WorkspaceLease, error)
 	ReleaseWorkspaceLease(ctx context.Context, workspaceKey, sessionID, turnID string, fence int64) error
 	ReportExecutionProgress(ctx context.Context, report protocol.RunProgressReport) error
 	ReportExecutionDone(ctx context.Context, report protocol.RunDoneReport) error
@@ -140,6 +142,8 @@ type runHandle struct {
 	failCode   string
 	failDetail string
 	nativeRef  string
+
+	finalCommitted atomic.Bool
 }
 
 func (h *runHandle) setFailure(code, detail string) {
@@ -169,6 +173,17 @@ func (h *runHandle) nativeRefValue() string {
 	return h.nativeRef
 }
 
+// setReportCommitted records whether the run truly committed its final answer
+// so the dispatch-finished callback (fired from the goroutine defer) can read
+// it without racing the run sink.
+func (h *runHandle) setReportCommitted(committed bool) {
+	h.finalCommitted.Store(committed)
+}
+
+func (h *runHandle) reportCommitted() bool {
+	return h.finalCommitted.Load()
+}
+
 // Manager owns the runner registry and all active background executions.
 type Manager struct {
 	hub     Hub
@@ -182,7 +197,7 @@ type Manager struct {
 	draining  bool
 	onDrained func()
 
-	dispatchFinishedHook func(missionID, slot, nativeRef string)
+	dispatchFinishedHook func(missionID, slot, nativeRef string, committed bool)
 }
 
 func NewManager(hub Hub, opts ManagerOptions) *Manager {
@@ -211,6 +226,8 @@ func normalizeProviderKind(kind string) string {
 		return "dsh"
 	case "m4":
 		return "mcode"
+	case "antigravity":
+		return "agy"
 	default:
 		return value
 	}
@@ -263,11 +280,12 @@ func (m *Manager) activeKey(job protocol.DispatchJob) string {
 }
 
 // SetDispatchFinishedHook installs an optional completion callback. It runs
-// synchronously after the execution's final report has committed but before
-// the run disappears from HasActiveDispatch, so a read-only observer can
-// advance its watermark without racing the completion window. Passing nil
+// synchronously after the execution's final report attempt and before the run
+// disappears from HasActiveDispatch, so a read-only observer can advance its
+// watermark without racing the completion window. committed is true only when
+// the final answer was actually committed to the mission chat. Passing nil
 // removes the hook.
-func (m *Manager) SetDispatchFinishedHook(fn func(missionID, slot, nativeRef string)) {
+func (m *Manager) SetDispatchFinishedHook(fn func(missionID, slot, nativeRef string, committed bool)) {
 	m.mu.Lock()
 	m.dispatchFinishedHook = fn
 	m.mu.Unlock()
@@ -336,7 +354,7 @@ func (m *Manager) isManagedReadOnly(missionID, slot string) bool {
 	return found
 }
 
-func (m *Manager) fireDispatchFinished(missionID, slot, nativeRef string) {
+func (m *Manager) fireDispatchFinished(missionID, slot, nativeRef string, committed bool) {
 	m.mu.Lock()
 	fn := m.dispatchFinishedHook
 	m.mu.Unlock()
@@ -344,7 +362,7 @@ func (m *Manager) fireDispatchFinished(missionID, slot, nativeRef string) {
 		return
 	}
 	defer func() { _ = recover() }()
-	fn(missionID, slot, nativeRef)
+	fn(missionID, slot, nativeRef, committed)
 }
 
 // HandleDispatch starts one background execution. It is safe to install as
@@ -355,10 +373,28 @@ func (m *Manager) HandleDispatch(job protocol.DispatchJob) {
 	if m.draining {
 		m.mu.Unlock()
 		m.reportFailure(job, "", "RELOADING", "服务正在准备热重启，请几秒后重试")
+		m.fireDispatchFinished(job.MissionID, job.Slot, job.NativeSessionID, false)
 		return
 	}
 	if _, exists := m.runs[key]; exists {
 		m.mu.Unlock()
+		return
+	}
+	permission, ok := validPermissionTier(job.Permission)
+	if !ok {
+		m.mu.Unlock()
+		m.reportFailure(job, "", "INVALID_PERMISSION", "权限档位无效，任务未执行")
+		m.fireDispatchFinished(job.MissionID, job.Slot, job.NativeSessionID, false)
+		return
+	}
+	// Draining, operation dedupe, conflict detection and placeholder
+	// registration all happen in this one critical section. A rejected job is
+	// never registered, so two concurrent writers can no longer reject each
+	// other after both placeholders became visible.
+	if code, detail := m.activeConflictLocked(key, job, permission); code != "" {
+		m.mu.Unlock()
+		m.reportFailure(job, "", code, detail)
+		m.fireDispatchFinished(job.MissionID, job.Slot, job.NativeSessionID, false)
 		return
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -375,7 +411,7 @@ func (m *Manager) HandleDispatch(job protocol.DispatchJob) {
 			if nativeRef == "" {
 				nativeRef = job.NativeSessionID
 			}
-			m.fireDispatchFinished(job.MissionID, job.Slot, nativeRef)
+			m.fireDispatchFinished(job.MissionID, job.Slot, nativeRef, handle.reportCommitted())
 			m.mu.Lock()
 			if m.runs[key] == handle {
 				delete(m.runs, key)
@@ -425,15 +461,9 @@ func (m *Manager) CancelMission(missionID string) {
 }
 
 func (m *Manager) execute(ctx context.Context, handle *runHandle, job protocol.DispatchJob) {
-	permission, ok := validPermissionTier(job.Permission)
-	if !ok {
-		m.reportFailure(job, "", "INVALID_PERMISSION", "权限档位无效，任务未执行")
-		return
-	}
-	if code, detail := m.activeConflict(m.activeKey(job), job, permission); code != "" {
-		m.reportFailure(job, "", code, detail)
-		return
-	}
+	// HandleDispatch already validated the permission tier and arbitrated
+	// conflicts while registering the placeholder.
+	permission, _ := validPermissionTier(job.Permission)
 	runner, registered := m.runner(job.ProviderKind)
 	if !registered {
 		m.reportFailure(job, "", "ENGINE_NOT_READY", unsupportedEngineMessage(job.ProviderKind))
@@ -516,6 +546,7 @@ func (m *Manager) execute(ctx context.Context, handle *runHandle, job protocol.D
 		manager: m, hub: m.hub, job: job, session: execSession, handle: handle,
 		progressInterval: m.options.ProgressEvery,
 	}
+	defer func() { handle.setReportCommitted(sink.reportCommitted()) }()
 	var lease *protocol.WorkspaceLease
 	if permission == PermissionWorkspace || permission == PermissionElevatedOnce {
 		acquired, acquireErr := m.hub.AcquireWorkspaceLease(ctx, job.WorkspaceKey,
@@ -530,8 +561,13 @@ func (m *Manager) execute(ctx context.Context, handle *runHandle, job protocol.D
 		}
 		lease = &acquired
 		renewCtx, renewCancel := context.WithCancel(ctx)
-		defer renewCancel()
+		renewDone := make(chan struct{})
+		// Stop renewals and wait for the goroutine to exit before releasing
+		// with the original fence. Releasing first would race an in-flight
+		// renewal and could leak the lease after a fence change.
 		defer func() {
+			renewCancel()
+			<-renewDone
 			releaseCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			_ = m.hub.ReleaseWorkspaceLease(releaseCtx, job.WorkspaceKey,
@@ -541,7 +577,10 @@ func (m *Manager) execute(ctx context.Context, handle *runHandle, job protocol.D
 		if interval < 20*time.Millisecond {
 			interval = 20 * time.Millisecond
 		}
-		go m.renewLease(renewCtx, handle, job, execSession, interval)
+		go func() {
+			defer close(renewDone)
+			m.renewLease(renewCtx, handle, job, execSession, lease.Fence, interval)
+		}()
 	}
 	sink.announceProgress(managerStartupProgressText)
 	prompt := job.Prompt
@@ -670,9 +709,10 @@ func detectSandboxBlockReason(permission PermissionTier, runErr error, summary s
 	return reason, true
 }
 
-func (m *Manager) activeConflict(currentKey string, job protocol.DispatchJob, permission PermissionTier) (string, string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
+// activeConflictLocked reports whether another registered execution conflicts
+// with job. Callers must hold m.mu and must call it before registering job's
+// own placeholder.
+func (m *Manager) activeConflictLocked(currentKey string, job protocol.DispatchJob, permission PermissionTier) (string, string) {
 	for key, other := range m.runs {
 		if key == currentKey || other == nil {
 			continue
@@ -743,12 +783,12 @@ func protocolFailure(err error, fallbackCode, fallbackMessage string) (string, s
 }
 
 func unsupportedEngineMessage(kind string) string {
-	normalized := strings.ToLower(strings.TrimSpace(kind))
+	normalized := normalizeProviderKind(kind)
 	display := normalized
 	switch normalized {
-	case "dsf", "dsh":
+	case "dsh":
 		display = "DSF"
-	case "m4", "mcode":
+	case "mcode":
 		display = "MiniMax"
 	case "codex":
 		display = "Codex"
@@ -760,7 +800,7 @@ func unsupportedEngineMessage(kind string) string {
 		display = strings.TrimSpace(kind)
 	}
 	switch normalized {
-	case "dsf", "dsh", "m4", "mcode":
+	case "dsh", "mcode":
 		return fmt.Sprintf("%s 执行器尚未接入：该引擎将在 Wave 4b-2 接入执行器", display)
 	default:
 		return fmt.Sprintf("%s 执行器尚未接入，请先检查角色引擎配置", display)
@@ -769,7 +809,7 @@ func unsupportedEngineMessage(kind string) string {
 
 func (m *Manager) renewLease(
 	ctx context.Context, handle *runHandle, job protocol.DispatchJob,
-	session protocol.ExecutionSession, interval time.Duration,
+	session protocol.ExecutionSession, fence int64, interval time.Duration,
 ) {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -778,8 +818,8 @@ func (m *Manager) renewLease(
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			_, err := m.hub.AcquireWorkspaceLease(ctx, job.WorkspaceKey,
-				session.SessionID, session.TurnID, m.options.LeaseTTL.Milliseconds())
+			_, err := m.hub.RenewWorkspaceLease(ctx, job.WorkspaceKey,
+				session.SessionID, session.TurnID, fence, m.options.LeaseTTL.Milliseconds())
 			if err != nil {
 				code, detail := protocolFailure(err, "LEASE_LOST", "工作区写租约续约失败，任务已取消")
 				if code == protocol.CodeLeaseStale || code == protocol.CodeLeaseExpired ||
@@ -812,15 +852,16 @@ type runSink struct {
 	session protocol.ExecutionSession
 	handle  *runHandle
 
-	progressInterval time.Duration
-	mu               sync.Mutex
-	terminal         bool
-	terminalText     string
-	reportCommitted  bool
-	artifactIDs      []string
-	lastProgress     time.Time
-	lastProgressText string
-	nativeRef        string
+	progressInterval     time.Duration
+	mu                   sync.Mutex
+	terminal             bool
+	terminalText         string
+	terminalCommitted    bool
+	finalAnswerCommitted bool
+	artifactIDs          []string
+	lastProgress         time.Time
+	lastProgressText     string
+	nativeRef            string
 }
 
 func (s *runSink) isTerminal() bool {
@@ -851,16 +892,32 @@ func (s *runSink) setTerminalText(text string) {
 	s.mu.Unlock()
 }
 
-func (s *runSink) markReportCommitted() {
+func (s *runSink) markTerminalCommitted() {
 	s.mu.Lock()
-	s.reportCommitted = true
+	s.terminalCommitted = true
 	s.mu.Unlock()
 }
 
+func (s *runSink) markFinalAnswerCommitted() {
+	s.mu.Lock()
+	s.finalAnswerCommitted = true
+	s.mu.Unlock()
+}
+
+// terminalReported reports whether any terminal report (final answer or
+// failure) was persisted. Escalation detection relies on this so a stored
+// failure report can still propose an elevated retry.
 func (s *runSink) terminalReported() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.reportCommitted
+	return s.terminalCommitted
+}
+
+// reportCommitted reports whether the final answer itself was committed.
+func (s *runSink) reportCommitted() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.finalAnswerCommitted
 }
 
 func (s *runSink) authorID() string {
@@ -1016,7 +1073,8 @@ func (s *runSink) OnDone(summary string) {
 		// execution whose result the group never received.
 		return
 	}
-	s.markReportCommitted()
+	s.markTerminalCommitted()
+	s.markFinalAnswerCommitted()
 	// Extract from the full original answer, not the chat-bounded summary:
 	// a long execution can end with a proposal block that would otherwise be
 	// cut off by the 128 KiB chat limit.
@@ -1062,7 +1120,7 @@ func (s *runSink) OnFailed(code, message string) {
 		SessionID: s.session.SessionID, AuthorID: s.authorID(),
 		Code: code, Message: truncateRunes(detail, 600),
 	}); err == nil {
-		s.markReportCommitted()
+		s.markTerminalCommitted()
 	}
 }
 

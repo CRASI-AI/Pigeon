@@ -7,6 +7,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,6 +22,123 @@ func leaseCode(err error) string {
 		return pe.Code
 	}
 	return ""
+}
+
+func seedDispatchOperation(t *testing.T, env *testEnv, opID, runID string, epoch int64) {
+	t.Helper()
+	now := env.h.nowMS()
+	err := env.st.Write(context.Background(), func(q *store.Queries) error {
+		return q.InsertOperation(context.Background(), store.Operation{
+			ID: opID, PrincipalID: "test:seed", MsgID: "seed:" + opID,
+			RequestHash: "seed-request-hash", Kind: "dispatch", RunID: runID,
+			Epoch: epoch, PayloadJSON: "{}", ResultJSON: "{}",
+			State: "queued", Rev: 1, CreatedAt: now, UpdatedAt: now,
+		})
+	})
+	if err != nil {
+		t.Fatalf("seed dispatch operation %s: %v", opID, err)
+	}
+}
+
+func (e *testEnv) storedMission() store.Mission {
+	e.t.Helper()
+	var m store.Mission
+	if err := e.st.Read(context.Background(), func(q *store.Queries) error {
+		var err error
+		m, err = q.GetMission(context.Background(), e.mission.ID)
+		return err
+	}); err != nil {
+		e.t.Fatalf("get stored mission: %v", err)
+	}
+	return m
+}
+
+func (e *testEnv) sessionsByMission() []store.Session {
+	e.t.Helper()
+	var out []store.Session
+	if err := e.st.Read(context.Background(), func(q *store.Queries) error {
+		var err error
+		out, err = q.ListSessionsByMission(context.Background(), e.mission.ID)
+		return err
+	}); err != nil {
+		e.t.Fatalf("list sessions: %v", err)
+	}
+	return out
+}
+
+func (e *testEnv) events() []store.Event {
+	e.t.Helper()
+	var out []store.Event
+	if err := e.st.Read(context.Background(), func(q *store.Queries) error {
+		var err error
+		out, err = q.ListEvents(context.Background(), 0, 1000)
+		return err
+	}); err != nil {
+		e.t.Fatalf("list events: %v", err)
+	}
+	return out
+}
+
+func eventsOfKind(env *testEnv, kind string) []store.Event {
+	env.t.Helper()
+	var out []store.Event
+	for _, ev := range env.events() {
+		if ev.Kind == kind {
+			out = append(out, ev)
+		}
+	}
+	return out
+}
+
+func decodeProjection(t *testing.T, ev store.Event) map[string]any {
+	t.Helper()
+	var projection map[string]any
+	if err := json.Unmarshal([]byte(ev.ProjectionJSON), &projection); err != nil {
+		t.Fatalf("decode %s projection: %v", ev.Kind, err)
+	}
+	return projection
+}
+
+func assertMissionRev(t *testing.T, label string, projection map[string]any, want int64) {
+	t.Helper()
+	raw, ok := projection["mission_rev"]
+	if !ok {
+		t.Fatalf("%s projection is missing mission_rev: %v", label, projection)
+	}
+	got, ok := raw.(float64)
+	if !ok || int64(got) != want {
+		t.Fatalf("%s mission_rev = %v, want %d (projection=%v)", label, raw, want, projection)
+	}
+}
+
+func setupDispatchJob(t *testing.T, env *testEnv, msgID, slot, permission string) protocol.DispatchJob {
+	t.Helper()
+	ctx := context.Background()
+	dev, _ := pairTestDevice(t, env, "mac", "macos")
+	if _, err := env.h.HandleDeviceCommand(ctx, dev.ID, protocol.DeviceCommand{
+		V: protocol.Version, MsgID: msgID + "_ws", Action: protocol.CommandUpsertWorkspace,
+		ExpectedRev: 0, WorkspaceKey: env.mission.WorkspaceKey,
+		WorkspacePrimaryPath: t.TempDir(),
+	}); err != nil {
+		t.Fatalf("upsert workspace: %v", err)
+	}
+	jobs := make(chan protocol.DispatchJob, 2)
+	env.h.SetDispatchHook(func(job protocol.DispatchJob) { jobs <- job })
+	mission := env.storedMission()
+	if _, err := env.h.HandleDeviceCommand(ctx, dev.ID, protocol.DeviceCommand{
+		V: protocol.Version, MsgID: msgID + "_dispatch", Action: protocol.CommandDispatch,
+		ExpectedRev: mission.Rev, MissionID: env.mission.ID, Slot: slot,
+		ProviderKind: "engine-a", Text: "epoch task", PermissionTier: permission,
+	}); err != nil {
+		t.Fatalf("dispatch command: %v", err)
+	}
+	select {
+	case job := <-jobs:
+		return job
+	case <-time.After(2 * time.Second):
+		t.Fatal("dispatch hook did not fire")
+		return protocol.DispatchJob{}
+	}
 }
 
 func TestLeaseFenceMonotonicOwnershipExpiryAndRelease(t *testing.T) {
@@ -97,6 +216,7 @@ func TestBeginExecutionRejectsLiveLeaseWithoutDeactivatingOwner(t *testing.T) {
 		Slot: "executor", WorkspaceKey: env.mission.WorkspaceKey,
 		Permission: "workspace", Prompt: "write one",
 	}
+	seedDispatchOperation(t, env, job1.OperationID, job1.RunID, env.attach.Epoch)
 	session1, err := env.h.BeginExecution(ctx, job1)
 	if err != nil {
 		t.Fatalf("first BeginExecution: %v", err)
@@ -116,6 +236,7 @@ func TestBeginExecutionRejectsLiveLeaseWithoutDeactivatingOwner(t *testing.T) {
 	}
 	job2 := job1
 	job2.RunID, job2.OperationID, job2.Prompt = run2.ID, "op_write_two", "write two"
+	seedDispatchOperation(t, env, job2.OperationID, job2.RunID, env.attach.Epoch)
 
 	if _, err := env.h.BeginExecution(ctx, job2); leaseCode(err) != protocol.CodeLeaseBusy {
 		t.Fatalf("contending BeginExecution err=%v, want LEASE_BUSY", err)
@@ -395,6 +516,7 @@ func TestRecoverResetsRunningSessionsAndClosesDanglingProgress(t *testing.T) {
 		Slot: "executor", ProviderKind: "engine-a", WorkspaceKey: env.mission.WorkspaceKey,
 		Permission: "readonly", Prompt: "recover interrupted execution",
 	}
+	seedDispatchOperation(t, env, job.OperationID, job.RunID, env.attach.Epoch)
 	execSession, err := env.h.BeginExecution(ctx, job)
 	if err != nil {
 		t.Fatalf("BeginExecution: %v", err)
@@ -562,4 +684,624 @@ func TestRecoverResetsRunningSessionsAndClosesDanglingProgress(t *testing.T) {
 	if got := len(env.messages()); got != beforeIdempotent {
 		t.Fatalf("second Recover appended messages: before=%d after=%d", beforeIdempotent, got)
 	}
+}
+
+// --- Wave 7a-1 A1(a): persisted dispatch operation epoch validation ---------
+
+func TestBeginExecutionValidatesPersistedDispatchOperationEpoch(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("stale operation after stop and rearm is rejected", func(t *testing.T) {
+		env := newTestEnv(t, nil, nil)
+		job := setupDispatchJob(t, env, "cmd_epoch_stale", "executor", "readonly")
+		stop, err := env.h.Stop(ctx, "epoch swap")
+		if err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+		if _, err := env.h.Rearm(ctx, stop.Epoch); err != nil {
+			t.Fatalf("Rearm: %v", err)
+		}
+		before := len(env.sessionsByMission())
+		if _, err := env.h.BeginExecution(ctx, job); leaseCode(err) != protocol.CodeStaleEpoch {
+			t.Fatalf("BeginExecution with old-epoch operation err=%v, want STALE_EPOCH", err)
+		}
+		if after := len(env.sessionsByMission()); after != before {
+			t.Fatalf("rejected stale execution created sessions: before=%d after=%d", before, after)
+		}
+		// A fresh authorization on the same run (as an elevated retry does) is
+		// still allowed once it carries the current epoch.
+		fresh := job
+		fresh.OperationID = "op_epoch_fresh"
+		fresh.Prompt = "fresh authorization"
+		seedDispatchOperation(t, env, fresh.OperationID, fresh.RunID, stop.Epoch)
+		session, err := env.h.BeginExecution(ctx, fresh)
+		if err != nil || session.SessionID == "" {
+			t.Fatalf("BeginExecution with fresh-epoch operation on existing run = %+v err=%v", session, err)
+		}
+	})
+
+	t.Run("missing operation is rejected without minting a session", func(t *testing.T) {
+		env := newTestEnv(t, nil, nil)
+		job := setupDispatchJob(t, env, "cmd_epoch_missing", "executor", "readonly")
+		job.OperationID = "op_epoch_missing"
+		before := len(env.sessionsByMission())
+		if _, err := env.h.BeginExecution(ctx, job); leaseCode(err) != protocol.CodeStaleEpoch {
+			t.Fatalf("BeginExecution with missing operation err=%v, want STALE_EPOCH", err)
+		}
+		if after := len(env.sessionsByMission()); after != before {
+			t.Fatalf("missing-operation rejection created sessions: before=%d after=%d", before, after)
+		}
+	})
+
+	t.Run("empty operation id is rejected", func(t *testing.T) {
+		env := newTestEnv(t, nil, nil)
+		job := setupDispatchJob(t, env, "cmd_epoch_empty", "executor", "readonly")
+		job.OperationID = ""
+		if _, err := env.h.BeginExecution(ctx, job); leaseCode(err) != protocol.CodeInvalidArgument {
+			t.Fatalf("BeginExecution without operation id err=%v, want INVALID_ARGUMENT", err)
+		}
+	})
+
+	t.Run("stopped hub still rejects before operation validation", func(t *testing.T) {
+		env := newTestEnv(t, nil, nil)
+		job := setupDispatchJob(t, env, "cmd_epoch_stopped", "executor", "readonly")
+		if _, err := env.h.Stop(ctx, "stopped before begin"); err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+		if _, err := env.h.BeginExecution(ctx, job); leaseCode(err) != protocol.CodeStopped {
+			t.Fatalf("BeginExecution while stopped err=%v, want STOPPED", err)
+		}
+	})
+}
+
+// --- Wave 7a-1 A1(b): Stop cancellation independent of push hooks ----------
+
+func TestStopHookFiresForEveryStopAndNotFromPushEvent(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("direct control.stopped push event never triggers stop hook", func(t *testing.T) {
+		env := newTestEnv(t, nil, nil)
+		var calls atomic.Int64
+		env.h.SetStopHook(func() { calls.Add(1) })
+		env.h.firePushEvent(protocol.EventView{Kind: "control.stopped", EntityRef: "control:global"})
+		if got := calls.Load(); got != 0 {
+			t.Fatalf("firePushEvent(control.stopped) triggered StopHook: calls = %d, want 0", got)
+		}
+	})
+
+	t.Run("first stop without push hook still notifies", func(t *testing.T) {
+		env := newTestEnv(t, nil, nil)
+		var calls atomic.Int64
+		env.h.SetStopHook(func() { calls.Add(1) })
+
+		first, err := env.h.Stop(ctx, "first stop")
+		if err != nil {
+			t.Fatalf("first Stop: %v", err)
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("StopHook calls after first Stop = %d, want 1", got)
+		}
+		if !first.Stopped {
+			t.Fatalf("first Stop view = %+v, want stopped", first)
+		}
+	})
+
+	t.Run("repeated stop still notifies", func(t *testing.T) {
+		env := newTestEnv(t, nil, nil)
+		var calls atomic.Int64
+		env.h.SetStopHook(func() { calls.Add(1) })
+
+		first, err := env.h.Stop(ctx, "first stop")
+		if err != nil {
+			t.Fatalf("first Stop: %v", err)
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("StopHook calls after first Stop = %d, want 1", got)
+		}
+		again, err := env.h.Stop(ctx, "repeat stop")
+		if err != nil {
+			t.Fatalf("repeated Stop: %v", err)
+		}
+		if again.Stopped != first.Stopped || again.Epoch != first.Epoch || again.Rev != first.Rev {
+			t.Fatalf("repeated Stop changed state: first=%+v again=%+v", first, again)
+		}
+		if got := calls.Load(); got != 2 {
+			t.Fatalf("StopHook calls after repeated Stop = %d, want 2", got)
+		}
+	})
+
+	t.Run("with push hook notified exactly once", func(t *testing.T) {
+		env := newTestEnv(t, nil, nil)
+		pushes := make(chan protocol.EventView, 2)
+		env.h.SetPushEventHook(func(ev protocol.EventView) { pushes <- ev })
+		var calls atomic.Int64
+		env.h.SetStopHook(func() { calls.Add(1) })
+
+		if _, err := env.h.Stop(ctx, "stop with push"); err != nil {
+			t.Fatalf("Stop with push hook: %v", err)
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("StopHook calls with push hook installed = %d, want 1", got)
+		}
+		select {
+		case ev := <-pushes:
+			if ev.Kind != "control.stopped" || ev.EntityRef != "control:global" {
+				t.Fatalf("stop push event = %+v", ev)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("stop push event was not delivered")
+		}
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("stop push delivery triggered StopHook again: calls = %d, want 1", got)
+		}
+	})
+}
+
+// --- Wave 7a-1 contract 3: mission_rev on dispatch event projections --------
+
+func TestDispatchEventProjectionsCarryMissionRevision(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("command dispatch", func(t *testing.T) {
+		env := newTestEnv(t, nil, nil)
+		before := env.storedMission()
+		job := setupDispatchJob(t, env, "cmd_rev_normal", "executor", "readonly")
+		after := env.storedMission()
+		if after.Rev != before.Rev+1 {
+			t.Fatalf("mission rev after dispatch = %d, want %d", after.Rev, before.Rev+1)
+		}
+		events := eventsOfKind(env, "dispatch.recorded")
+		if len(events) != 1 {
+			t.Fatalf("dispatch.recorded events = %d, want 1", len(events))
+		}
+		ev := events[0]
+		if ev.OpID != job.OperationID || ev.EntityRef != job.RunID {
+			t.Fatalf("dispatch.recorded identity = %+v, want op=%s run=%s", ev, job.OperationID, job.RunID)
+		}
+		projection := decodeProjection(t, ev)
+		assertMissionRev(t, "dispatch.recorded", projection, after.Rev)
+		for _, field := range []string{"run_id", "operation_id", "slot", "objective_ref", "state", "permission_tier", "provider_kind", "gate_id"} {
+			if _, ok := projection[field]; !ok {
+				t.Fatalf("dispatch.recorded projection missing existing field %q: %v", field, projection)
+			}
+		}
+	})
+
+	t.Run("elevated dispatch", func(t *testing.T) {
+		env := newTestEnv(t, nil, nil)
+		dev, _ := pairTestDevice(t, env, "mac", "macos")
+		if _, err := env.h.HandleDeviceCommand(ctx, dev.ID, protocol.DeviceCommand{
+			V: protocol.Version, MsgID: "cmd_rev_elevated_ws", Action: protocol.CommandUpsertWorkspace,
+			ExpectedRev: 0, WorkspaceKey: env.mission.WorkspaceKey,
+			WorkspacePrimaryPath: t.TempDir(),
+		}); err != nil {
+			t.Fatalf("upsert workspace: %v", err)
+		}
+		before := env.storedMission()
+		if _, err := env.h.HandleDeviceCommand(ctx, dev.ID, protocol.DeviceCommand{
+			V: protocol.Version, MsgID: "cmd_rev_elevated", Action: protocol.CommandDispatch,
+			ExpectedRev: before.Rev, MissionID: env.mission.ID, Slot: "executor",
+			ProviderKind: "engine-a", Text: "elevated revision task", PermissionTier: "elevated_once",
+		}); err != nil {
+			t.Fatalf("elevated dispatch: %v", err)
+		}
+		after := env.storedMission()
+		if after.Rev != before.Rev+1 {
+			t.Fatalf("mission rev after elevated dispatch = %d, want %d", after.Rev, before.Rev+1)
+		}
+		dispatchEvents := eventsOfKind(env, "dispatch.recorded")
+		if len(dispatchEvents) != 1 {
+			t.Fatalf("dispatch.recorded events = %d, want 1", len(dispatchEvents))
+		}
+		assertMissionRev(t, "elevated dispatch.recorded", decodeProjection(t, dispatchEvents[0]), after.Rev)
+		gateEvents := eventsOfKind(env, "gate.created")
+		if len(gateEvents) != 1 {
+			t.Fatalf("gate.created events = %d, want 1", len(gateEvents))
+		}
+		gateProjection := decodeProjection(t, gateEvents[0])
+		assertMissionRev(t, "elevated gate.created", gateProjection, after.Rev)
+		for _, field := range []string{"gate_id", "kind", "state", "rev", "blocked", "subject", "expires_at", "question", "reason", "proposal_ref", "reply_text", "selected_option"} {
+			if _, ok := gateProjection[field]; !ok {
+				t.Fatalf("elevated gate.created projection missing gate field %q: %v", field, gateProjection)
+			}
+		}
+		// The gate.card message body stays untouched by the event projection.
+		foundCard := false
+		for _, message := range env.messages() {
+			if message.Kind != "gate.card" {
+				continue
+			}
+			foundCard = true
+			var body map[string]any
+			if err := json.Unmarshal([]byte(message.BodyJSON), &body); err != nil {
+				t.Fatalf("decode gate.card: %v", err)
+			}
+			if _, ok := body["mission_rev"]; ok {
+				t.Fatalf("gate.card body gained mission_rev: %v", body)
+			}
+		}
+		if !foundCard {
+			t.Fatal("elevated gate.card message was not inserted")
+		}
+	})
+
+	t.Run("handoff consumption", func(t *testing.T) {
+		env := newTestEnv(t, nil, nil)
+		seedHandoffRoles(t, env)
+		dev, _ := pairTestDevice(t, env, "mac", "macos")
+		jobs := make(chan protocol.DispatchJob, 2)
+		env.h.SetDispatchHook(func(job protocol.DispatchJob) { jobs <- job })
+		before := env.storedMission()
+		proposal := protocol.HandoffDispatchProposal{
+			MissionID: env.mission.ID, RunID: env.run.ID,
+			SourceSessionID: env.attach.SessionID, SourceSlot: "orchestrator",
+			TargetSlot: "executor", SessionMode: "new", PermissionTier: "readonly",
+			Prompt: "handoff revision test", Title: "handoff rev",
+		}
+		gate, _ := proposeHandoffGate(t, env, proposal)
+		if mid := env.storedMission(); mid.Rev != before.Rev {
+			t.Fatalf("handoff proposal changed mission rev: %d -> %d", before.Rev, mid.Rev)
+		}
+		if _, err := env.h.HandleDeviceCommand(ctx, dev.ID, handoffDecideCommand(gate, "cmd_rev_handoff", "approve")); err != nil {
+			t.Fatalf("approve handoff: %v", err)
+		}
+		var job protocol.DispatchJob
+		select {
+		case job = <-jobs:
+		case <-time.After(2 * time.Second):
+			t.Fatal("approved handoff dispatch was not fired")
+		}
+		after := env.storedMission()
+		if after.Rev != before.Rev+1 {
+			t.Fatalf("mission rev after handoff consumption = %d, want %d", after.Rev, before.Rev+1)
+		}
+
+		var dispatchEv, consumedEv *store.Event
+		for _, ev := range env.events() {
+			if ev.Kind == "dispatch.recorded" && ev.OpID == job.OperationID {
+				copied := ev
+				dispatchEv = &copied
+			}
+			if ev.Kind == "gate.consumed" && ev.EntityRef == gate.ID {
+				copied := ev
+				consumedEv = &copied
+			}
+		}
+		if dispatchEv == nil {
+			t.Fatal("handoff dispatch.recorded event was not found")
+		}
+		if consumedEv == nil {
+			t.Fatal("handoff gate.consumed event was not found")
+		}
+		dispatchProjection := decodeProjection(t, *dispatchEv)
+		assertMissionRev(t, "handoff dispatch.recorded", dispatchProjection, after.Rev)
+		for _, field := range []string{"run_id", "operation_id", "slot", "objective_ref", "state", "permission_tier", "provider_kind", "gate_id"} {
+			if _, ok := dispatchProjection[field]; !ok {
+				t.Fatalf("handoff dispatch.recorded projection missing existing field %q: %v", field, dispatchProjection)
+			}
+		}
+		consumedProjection := decodeProjection(t, *consumedEv)
+		assertMissionRev(t, "handoff gate.consumed", consumedProjection, after.Rev)
+		var gotView GateView
+		if err := json.Unmarshal([]byte(consumedEv.ProjectionJSON), &gotView); err != nil {
+			t.Fatalf("decode handoff gate.consumed projection: %v", err)
+		}
+		if want := gateView(env.gate(gate.ID)); !reflect.DeepEqual(gotView, want) {
+			t.Fatalf("handoff gate.consumed projection = %+v, want gate view %+v", gotView, want)
+		}
+		if gotView.State != "consumed" || gotView.GateID != gate.ID {
+			t.Fatalf("handoff gate.consumed view = %+v", gotView)
+		}
+	})
+}
+
+// --- Wave 7a-1 A3: strict expected-fence renewal ----------------------------
+
+func (e *testEnv) leaseRow(t *testing.T, workspaceKey string) (store.Lease, error) {
+	t.Helper()
+	var l store.Lease
+	err := e.st.Read(context.Background(), func(q *store.Queries) error {
+		var err error
+		l, err = q.GetLease(context.Background(), workspaceKey)
+		return err
+	})
+	return l, err
+}
+
+func eventsForEntity(env *testEnv, kind, entityRef string) []store.Event {
+	env.t.Helper()
+	var out []store.Event
+	for _, ev := range env.events() {
+		if ev.Kind == kind && ev.EntityRef == entityRef {
+			out = append(out, ev)
+		}
+	}
+	return out
+}
+
+func TestRenewLeaseExtendsMatchingLiveLeaseAndRejectsForeignCallers(t *testing.T) {
+	env := newTestEnv(t, nil, nil)
+	ctx := context.Background()
+	base := time.Unix(1700000000, 0).UTC()
+	clock := base
+	env.h.now = func() time.Time { return clock }
+	workspace := "repo:renew"
+	other, err := env.h.AttachObserve(ctx, AttachObserveInput{
+		MissionID: env.mission.ID, RunID: env.run.ID, Slot: "reviewer", ActorID: "actor-renew-other",
+	})
+	if err != nil {
+		t.Fatalf("attach second owner: %v", err)
+	}
+	first, err := env.h.AcquireLease(ctx, workspace, env.attach.SessionID, env.attach.TurnID, time.Minute)
+	if err != nil || first.Fence != 1 {
+		t.Fatalf("initial lease = %+v err=%v", first, err)
+	}
+
+	renewedAt := base.Add(20 * time.Second)
+	clock = renewedAt
+	renewed, err := env.h.RenewLease(ctx, workspace, env.attach.SessionID, env.attach.TurnID, first.Fence, 2*time.Minute)
+	if err != nil {
+		t.Fatalf("RenewLease matching live lease: %v", err)
+	}
+	wantExpiry := renewedAt.Add(2 * time.Minute).UnixMilli()
+	if renewed.WorkspaceKey != workspace || renewed.Fence != first.Fence || renewed.State != "active" ||
+		renewed.Rev != first.Rev+1 || renewed.OwnerSession != env.attach.SessionID ||
+		renewed.TurnID != env.attach.TurnID || renewed.Epoch != first.Epoch ||
+		renewed.ExpiresAt != nowRFC(wantExpiry) {
+		t.Fatalf("renewed lease = %+v, first = %+v", renewed, first)
+	}
+	row, err := env.leaseRow(t, workspace)
+	if err != nil {
+		t.Fatalf("read renewed lease row: %v", err)
+	}
+	if row.Fence != first.Fence || row.Rev != renewed.Rev || row.State != "active" ||
+		row.OwnerSession != env.attach.SessionID || row.TurnID != env.attach.TurnID ||
+		row.ExpiresAt != wantExpiry || row.Epoch != first.Epoch {
+		t.Fatalf("renewed lease row = %+v, first = %+v", row, first)
+	}
+	leaseEvents := eventsForEntity(env, "lease.acquired", workspace)
+	if len(leaseEvents) != 2 {
+		t.Fatalf("lease.acquired events = %d, want initial grant + renewal", len(leaseEvents))
+	}
+	renewEvent := leaseEvents[len(leaseEvents)-1]
+	if renewEvent.MissionID != env.mission.ID || renewEvent.EntityRev != renewed.Rev {
+		t.Fatalf("renewal lease.acquired event = %+v", renewEvent)
+	}
+	renewProjection := decodeProjection(t, renewEvent)
+	if renewProjection["fence"] != float64(first.Fence) || renewProjection["state"] != "active" ||
+		renewProjection["rev"] != float64(renewed.Rev) ||
+		renewProjection["expires_at"] != nowRFC(wantExpiry) {
+		t.Fatalf("renewal lease.acquired projection = %v", renewProjection)
+	}
+
+	// A zero ttl uses the hub's configured default lease TTL.
+	clock = renewedAt.Add(10 * time.Second)
+	defaultTTL, err := env.h.RenewLease(ctx, workspace, env.attach.SessionID, env.attach.TurnID, renewed.Fence, 0)
+	if err != nil {
+		t.Fatalf("RenewLease with default ttl: %v", err)
+	}
+	if defaultTTL.Fence != first.Fence ||
+		defaultTTL.ExpiresAt != nowRFC(clock.Add(defaultLeaseTTL).UnixMilli()) ||
+		defaultTTL.Rev != renewed.Rev+1 {
+		t.Fatalf("default-ttl lease = %+v", defaultTTL)
+	}
+
+	eventsBeforeFailures := len(eventsForEntity(env, "lease.acquired", workspace))
+	before, err := env.leaseRow(t, workspace)
+	if err != nil {
+		t.Fatalf("read lease before failures: %v", err)
+	}
+	assertUnchanged := func(t *testing.T, label string, err error, wantCode string) {
+		t.Helper()
+		if leaseCode(err) != wantCode {
+			t.Fatalf("%s err=%v, want %s", label, err, wantCode)
+		}
+		after, readErr := env.leaseRow(t, workspace)
+		if readErr != nil {
+			t.Fatalf("%s lease row unavailable: %v", label, readErr)
+		}
+		if after != before {
+			t.Fatalf("%s mutated lease row: before=%+v after=%+v", label, before, after)
+		}
+		if got := len(eventsForEntity(env, "lease.acquired", workspace)); got != eventsBeforeFailures {
+			t.Fatalf("%s appended lease events: %d, want %d", label, got, eventsBeforeFailures)
+		}
+	}
+
+	_, err = env.h.RenewLease(ctx, workspace, env.attach.SessionID, env.attach.TurnID, defaultTTL.Fence+1, time.Minute)
+	assertUnchanged(t, "wrong fence", err, protocol.CodeLeaseStale)
+	_, err = env.h.RenewLease(ctx, workspace, other.SessionID, other.TurnID, defaultTTL.Fence, time.Minute)
+	assertUnchanged(t, "wrong owner", err, protocol.CodeLeaseStale)
+	_, err = env.h.RenewLease(ctx, workspace, env.attach.SessionID, other.TurnID, defaultTTL.Fence, time.Minute)
+	assertUnchanged(t, "wrong turn", err, protocol.CodeLeaseStale)
+	_, err = env.h.RenewLease(ctx, workspace, other.SessionID, env.attach.TurnID, defaultTTL.Fence, time.Minute)
+	assertUnchanged(t, "crossed owner and turn", err, protocol.CodeLeaseStale)
+
+	// Invalid arguments are rejected before touching any row.
+	for _, tc := range []struct {
+		name, workspaceKey, sessionID, turnID string
+		ttl                                   time.Duration
+	}{
+		{"empty workspace", "", env.attach.SessionID, env.attach.TurnID, time.Minute},
+		{"empty session", workspace, "", env.attach.TurnID, time.Minute},
+		{"empty turn", workspace, env.attach.SessionID, "", time.Minute},
+		{"padded workspace", workspace + " ", env.attach.SessionID, env.attach.TurnID, time.Minute},
+		{"ttl too small", workspace, env.attach.SessionID, env.attach.TurnID, -time.Millisecond},
+		{"ttl too large", workspace, env.attach.SessionID, env.attach.TurnID, 6 * time.Minute},
+	} {
+		if _, err := env.h.RenewLease(ctx, tc.workspaceKey, tc.sessionID, tc.turnID, defaultTTL.Fence, tc.ttl); leaseCode(err) != protocol.CodeInvalidArgument {
+			t.Fatalf("%s err=%v, want INVALID_ARGUMENT", tc.name, err)
+		}
+	}
+
+	// A missing lease is never minted by renewal.
+	missingKey := "repo:renew-missing"
+	if _, err := env.h.RenewLease(ctx, missingKey, env.attach.SessionID, env.attach.TurnID, 1, time.Minute); leaseCode(err) != protocol.CodeLeaseStale {
+		t.Fatalf("missing lease renew err=%v, want LEASE_STALE", err)
+	}
+	if _, err := env.leaseRow(t, missingKey); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("renewal minted a missing lease: err=%v", err)
+	}
+	if got := len(eventsForEntity(env, "lease.acquired", missingKey)); got != 0 {
+		t.Fatalf("missing lease renewal appended %d events, want 0", got)
+	}
+	// The live lease is still intact after all rejected attempts.
+	if after, err := env.leaseRow(t, workspace); err != nil || after != before {
+		t.Fatalf("live lease changed after rejected renewals: before=%+v after=%+v err=%v", before, after, err)
+	}
+}
+
+func TestRenewLeaseRejectsExpiredStoppedAndStaleEpochLeases(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("expired by clock never mints a fence", func(t *testing.T) {
+		env := newTestEnv(t, nil, nil)
+		base := time.Unix(1700001000, 0).UTC()
+		clock := base
+		env.h.now = func() time.Time { return clock }
+		workspace := "repo:expire"
+		other, err := env.h.AttachObserve(ctx, AttachObserveInput{
+			MissionID: env.mission.ID, RunID: env.run.ID, Slot: "reviewer", ActorID: "actor-expire-other",
+		})
+		if err != nil {
+			t.Fatalf("attach second owner: %v", err)
+		}
+		first, err := env.h.AcquireLease(ctx, workspace, env.attach.SessionID, env.attach.TurnID, time.Minute)
+		if err != nil {
+			t.Fatalf("initial lease: %v", err)
+		}
+		clock = base.Add(time.Minute + time.Second)
+		before, err := env.leaseRow(t, workspace)
+		if err != nil {
+			t.Fatalf("read expired lease row: %v", err)
+		}
+		eventsBefore := len(eventsForEntity(env, "lease.acquired", workspace))
+		if _, err := env.h.RenewLease(ctx, workspace, env.attach.SessionID, env.attach.TurnID, first.Fence, time.Minute); leaseCode(err) != protocol.CodeLeaseExpired {
+			t.Fatalf("renew after expiry err=%v, want LEASE_EXPIRED", err)
+		}
+		if after, err := env.leaseRow(t, workspace); err != nil || after != before {
+			t.Fatalf("expired renewal mutated lease row: before=%+v after=%+v err=%v", before, after, err)
+		}
+		if got := len(eventsForEntity(env, "lease.acquired", workspace)); got != eventsBefore {
+			t.Fatalf("expired renewal appended events: %d, want %d", got, eventsBefore)
+		}
+		// Only a later Acquire mints the next fence.
+		second, err := env.h.AcquireLease(ctx, workspace, other.SessionID, other.TurnID, time.Minute)
+		if err != nil || second.Fence != first.Fence+1 {
+			t.Fatalf("post-expiry acquire = %+v err=%v, want fence %d", second, err, first.Fence+1)
+		}
+	})
+
+	t.Run("persisted expired state is rejected before expires_at", func(t *testing.T) {
+		env := newTestEnv(t, nil, nil)
+		base := time.Unix(1700002000, 0).UTC()
+		env.h.now = func() time.Time { return base }
+		workspace := "repo:state-expired"
+		first, err := env.h.AcquireLease(ctx, workspace, env.attach.SessionID, env.attach.TurnID, time.Minute)
+		if err != nil {
+			t.Fatalf("initial lease: %v", err)
+		}
+		if err := env.st.Write(ctx, func(q *store.Queries) error {
+			l, err := q.GetLease(ctx, workspace)
+			if err != nil {
+				return err
+			}
+			l.State = "expired"
+			return q.SaveLease(ctx, l)
+		}); err != nil {
+			t.Fatalf("mark lease expired: %v", err)
+		}
+		before, _ := env.leaseRow(t, workspace)
+		if _, err := env.h.RenewLease(ctx, workspace, env.attach.SessionID, env.attach.TurnID, first.Fence, time.Minute); leaseCode(err) != protocol.CodeLeaseExpired {
+			t.Fatalf("renew persisted expired lease err=%v, want LEASE_EXPIRED", err)
+		}
+		if after, err := env.leaseRow(t, workspace); err != nil || after != before {
+			t.Fatalf("persisted-expired renewal mutated row: before=%+v after=%+v err=%v", before, after, err)
+		}
+	})
+
+	t.Run("stopped hub rejects renewal", func(t *testing.T) {
+		env := newTestEnv(t, nil, nil)
+		workspace := "repo:stopped"
+		first, err := env.h.AcquireLease(ctx, workspace, env.attach.SessionID, env.attach.TurnID, time.Minute)
+		if err != nil {
+			t.Fatalf("initial lease: %v", err)
+		}
+		if _, err := env.h.Stop(ctx, "stop renewal"); err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+		before, _ := env.leaseRow(t, workspace)
+		eventsBefore := len(eventsForEntity(env, "lease.acquired", workspace))
+		if _, err := env.h.RenewLease(ctx, workspace, env.attach.SessionID, env.attach.TurnID, first.Fence, time.Minute); leaseCode(err) != protocol.CodeStopped {
+			t.Fatalf("renew while stopped err=%v, want STOPPED", err)
+		}
+		if after, err := env.leaseRow(t, workspace); err != nil || after != before {
+			t.Fatalf("stopped renewal mutated row: before=%+v after=%+v err=%v", before, after, err)
+		}
+		if got := len(eventsForEntity(env, "lease.acquired", workspace)); got != eventsBefore {
+			t.Fatalf("stopped renewal appended events: %d, want %d", got, eventsBefore)
+		}
+	})
+
+	t.Run("invalidated after rearm is stale", func(t *testing.T) {
+		env := newTestEnv(t, nil, nil)
+		workspace := "repo:rearm-stale"
+		first, err := env.h.AcquireLease(ctx, workspace, env.attach.SessionID, env.attach.TurnID, time.Minute)
+		if err != nil {
+			t.Fatalf("initial lease: %v", err)
+		}
+		stop, err := env.h.Stop(ctx, "stop then rearm")
+		if err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+		if _, err := env.h.Rearm(ctx, stop.Epoch); err != nil {
+			t.Fatalf("Rearm: %v", err)
+		}
+		before, _ := env.leaseRow(t, workspace)
+		if before.State != "invalidated" {
+			t.Fatalf("lease after rearm state = %q, want invalidated", before.State)
+		}
+		if _, err := env.h.RenewLease(ctx, workspace, env.attach.SessionID, env.attach.TurnID, first.Fence, time.Minute); leaseCode(err) != protocol.CodeLeaseStale {
+			t.Fatalf("renew invalidated lease err=%v, want LEASE_STALE", err)
+		}
+		if after, err := env.leaseRow(t, workspace); err != nil || after != before {
+			t.Fatalf("invalidated renewal mutated row: before=%+v after=%+v err=%v", before, after, err)
+		}
+	})
+
+	t.Run("epoch mismatch on an active row is stale", func(t *testing.T) {
+		env := newTestEnv(t, nil, nil)
+		workspace := "repo:epoch-stale"
+		first, err := env.h.AcquireLease(ctx, workspace, env.attach.SessionID, env.attach.TurnID, time.Minute)
+		if err != nil {
+			t.Fatalf("initial lease: %v", err)
+		}
+		stop, err := env.h.Stop(ctx, "bump epoch")
+		if err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+		if _, err := env.h.Rearm(ctx, stop.Epoch); err != nil {
+			t.Fatalf("Rearm: %v", err)
+		}
+		// Simulate an active lease row whose epoch predates the current control epoch.
+		if err := env.st.Write(ctx, func(q *store.Queries) error {
+			l, err := q.GetLease(ctx, workspace)
+			if err != nil {
+				return err
+			}
+			l.State = "active"
+			l.Epoch = first.Epoch
+			l.ExpiresAt = env.h.nowMS() + time.Minute.Milliseconds()
+			return q.SaveLease(ctx, l)
+		}); err != nil {
+			t.Fatalf("resurrect stale-epoch lease: %v", err)
+		}
+		before, _ := env.leaseRow(t, workspace)
+		if _, err := env.h.RenewLease(ctx, workspace, env.attach.SessionID, env.attach.TurnID, first.Fence, time.Minute); leaseCode(err) != protocol.CodeLeaseStale {
+			t.Fatalf("renew stale-epoch lease err=%v, want LEASE_STALE", err)
+		}
+		if after, err := env.leaseRow(t, workspace); err != nil || after != before {
+			t.Fatalf("stale-epoch renewal mutated row: before=%+v after=%+v err=%v", before, after, err)
+		}
+	})
 }

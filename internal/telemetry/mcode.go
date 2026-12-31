@@ -73,7 +73,8 @@ func (p *MCodeProvider) Snapshot(ctx context.Context) protocol.SessionTelemetry 
 }
 
 // SnapshotForSession evaluates only messages.jsonl files whose parent session
-// directory carries the requested native reference.
+// directory carries the requested native reference (or a uniquely matching
+// short reference).
 func (p *MCodeProvider) SnapshotForSession(ctx context.Context, sessionID string) protocol.SessionTelemetry {
 	candidates := walkCandidates(p.dir, func(name string) bool { return name == "messages.jsonl" })
 	filtered := make([]candidateFile, 0, len(candidates))
@@ -82,6 +83,9 @@ func (p *MCodeProvider) SnapshotForSession(ctx context.Context, sessionID string
 			filtered = append(filtered, candidate)
 		}
 	}
+	filtered = filterSessionCandidates(filtered, sessionID, func(candidate candidateFile) string {
+		return filepath.Base(filepath.Dir(candidate.path))
+	})
 	return p.snapshotFromCandidates(ctx, limitCandidates(filtered, p.maxFiles),
 		"no readable mcode messages log matched this session")
 }

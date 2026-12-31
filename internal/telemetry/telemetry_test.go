@@ -716,3 +716,246 @@ func TestCodexProviderScopedSnapshotSelectsKnownSession(t *testing.T) {
 		t.Fatalf("missing scoped codex snapshot = %+v", missing)
 	}
 }
+
+const (
+	scopedSharedPrefix = "aaaaaaaa"
+	scopedOlderUUID    = "aaaaaaaa-1111-4222-8333-444444444444"
+	scopedNewerUUID    = "aaaaaaaa-9999-4222-8333-444444444444"
+)
+
+func writeAgedFixture(t *testing.T, path, content string, mod time.Time) {
+	t.Helper()
+	writeFixture(t, path, content)
+	if err := os.Chtimes(path, mod, mod); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertScopedSnapshot(t *testing.T, label string, snap protocol.SessionTelemetry, wantStatus string, wantInput int64) {
+	t.Helper()
+	if snap.Status != wantStatus {
+		t.Fatalf("%s: status = %q note=%q, want %q (snapshot=%+v)", label, snap.Status, snap.Note, wantStatus, snap)
+	}
+	if wantStatus == protocol.TelemetryStatusOK && snap.InputTokens != wantInput {
+		t.Fatalf("%s: input tokens = %d, want %d (snapshot=%+v)", label, snap.InputTokens, wantInput, snap)
+	}
+}
+
+type scopedSnapshotCase struct {
+	name      string
+	query     string
+	want      string
+	wantInput int64
+}
+
+func sharedPrefixScopedCases() []scopedSnapshotCase {
+	return []scopedSnapshotCase{
+		{"full older uuid exact", scopedOlderUUID, protocol.TelemetryStatusOK, 100},
+		{"full older uuid uppercase", strings.ToUpper(scopedOlderUUID), protocol.TelemetryStatusOK, 100},
+		{"full newer uuid exact", scopedNewerUUID, protocol.TelemetryStatusOK, 200},
+		{"shared short ref is ambiguous", scopedSharedPrefix, protocol.TelemetryStatusUnavailable, 0},
+		{"shared short ref uppercase is ambiguous", strings.ToUpper(scopedSharedPrefix), protocol.TelemetryStatusUnavailable, 0},
+		{"unique short ref older", "aaaaaaaa-111", protocol.TelemetryStatusOK, 100},
+		{"unique short ref newer", "aaaaaaaa-999", protocol.TelemetryStatusOK, 200},
+		{"unknown full uuid", "bbbbbbbb-1111-4222-8333-444444444444", protocol.TelemetryStatusUnavailable, 0},
+	}
+}
+
+func TestCodexProviderScopedSnapshotExactUUIDAndUniqueShortRef(t *testing.T) {
+	root := t.TempDir()
+	olderPath := filepath.Join(root, "2026", "12", "27", "rollout-2026-12-27T08-00-00-"+scopedOlderUUID+".jsonl")
+	newerPath := filepath.Join(root, "2026", "12", "27", "rollout-2026-12-27T08-01-00-"+scopedNewerUUID+".jsonl")
+	oldTime := time.Date(2026, 12, 27, 8, 0, 0, 0, time.UTC)
+	writeAgedFixture(t, olderPath, scopedCodexBody(100), oldTime)
+	writeAgedFixture(t, newerPath, scopedCodexBody(200), oldTime.Add(time.Hour))
+	p := NewCodexProvider(CodexOptions{Dir: root})
+	ctx := context.Background()
+	for _, tc := range sharedPrefixScopedCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			assertScopedSnapshot(t, tc.name, p.SnapshotForSession(ctx, tc.query), tc.want, tc.wantInput)
+		})
+	}
+}
+
+func scopedCodexBody(input int) string {
+	return fmt.Sprintf(`{"type":"event_msg","timestamp":"2026-12-27T08:11:10Z","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":%d,"output_tokens":10,"total_tokens":%d},"last_token_usage":{"input_tokens":%d,"output_tokens":2,"total_tokens":%d},"model_context_window":1000}}}`+"\n",
+		input, input+10, input, input+2)
+}
+
+func TestAgyProviderScopedSnapshotExactUUIDAndUniqueShortRef(t *testing.T) {
+	root := t.TempDir()
+	oldTime := time.Date(2026, 12, 27, 8, 0, 0, 0, time.UTC)
+	transcript := func(id string) string {
+		return filepath.Join(root, id, ".system_generated", "logs", "transcript.jsonl")
+	}
+	writeAgedFixture(t, transcript(scopedOlderUUID),
+		`{"type":"PLANNER_RESPONSE","created_at":"2026-12-26T10:00:00Z","input_tokens":100}`+"\n", oldTime)
+	writeAgedFixture(t, transcript(scopedNewerUUID),
+		`{"type":"PLANNER_RESPONSE","created_at":"2026-12-26T10:00:01Z","input_tokens":200}`+"\n", oldTime.Add(time.Hour))
+	p := NewAgyProvider(AgyOptions{Dir: root})
+	ctx := context.Background()
+	for _, tc := range sharedPrefixScopedCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			assertScopedSnapshot(t, tc.name, p.SnapshotForSession(ctx, tc.query), tc.want, tc.wantInput)
+		})
+	}
+}
+
+func TestDSHProviderScopedSnapshotExactUUIDAndUniqueShortRef(t *testing.T) {
+	root := t.TempDir()
+	oldTime := time.Date(2026, 12, 27, 8, 0, 0, 0, time.UTC)
+	script := filepath.Join(t.TempDir(), "fake-zstd")
+	writeFixture(t, script, "#!/bin/sh\nshift\nexec cat \"$@\"\n")
+	if err := os.Chmod(script, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dshBody := func(input int) string {
+		return fmt.Sprintf(`{"seq":1,"time":%d,"type":"assistant/message","data":{"usage":{"inputTokens":%d,"outputTokens":10,"cacheReadTokens":0,"cacheWriteTokens":0,"totalTokens":%d}}}`+"\n",
+			oldTime.UnixMilli(), input, input+10)
+	}
+	olderPath := filepath.Join(root, "session-"+scopedOlderUUID, "session.v4.jsonl.zstd")
+	newerPath := filepath.Join(root, "session-"+scopedNewerUUID, "session.v4.jsonl.zstd")
+	writeAgedFixture(t, olderPath, dshBody(100), oldTime)
+	writeAgedFixture(t, newerPath, dshBody(200), oldTime.Add(time.Hour))
+	p := NewDSHProvider(DSHOptions{
+		Dir: root, Command: script,
+		LookPath: func(string) (string, error) { return script, nil },
+	})
+	ctx := context.Background()
+	cases := sharedPrefixScopedCases()
+	cases = append(cases,
+		scopedSnapshotCase{"full native ref older", "session-" + scopedOlderUUID, protocol.TelemetryStatusOK, 100},
+		scopedSnapshotCase{"full native ref newer", "session-" + scopedNewerUUID, protocol.TelemetryStatusOK, 200},
+	)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assertScopedSnapshot(t, tc.name, p.SnapshotForSession(ctx, tc.query), tc.want, tc.wantInput)
+		})
+	}
+}
+
+func TestMCodeProviderScopedSnapshotExactUUIDAndUniqueShortRef(t *testing.T) {
+	root := t.TempDir()
+	oldTime := time.Date(2026, 12, 27, 8, 0, 0, 0, time.UTC)
+	config := filepath.Join(t.TempDir(), "config.yaml")
+	writeFixture(t, config, "defaultModelContextWindow: 400000\n")
+	body := func(input int) string {
+		return fmt.Sprintf(`{"message":{"role":"assistant","timestamp":%d,"usage":{"input":%d,"output":10,"totalTokens":%d}}}`+"\n",
+			oldTime.UnixMilli(), input, input+10)
+	}
+	olderPath := filepath.Join(root, "2026", "12", "27", "session-"+scopedOlderUUID, "messages.jsonl")
+	newerPath := filepath.Join(root, "2026", "12", "27", "session-"+scopedNewerUUID, "messages.jsonl")
+	writeAgedFixture(t, olderPath, body(100), oldTime)
+	writeAgedFixture(t, newerPath, body(200), oldTime.Add(time.Hour))
+	p := NewMCodeProvider(MCodeOptions{Dir: root, ConfigFile: config})
+	ctx := context.Background()
+	cases := sharedPrefixScopedCases()
+	cases = append(cases,
+		scopedSnapshotCase{"full parent ref older", "session-" + scopedOlderUUID, protocol.TelemetryStatusOK, 100},
+		scopedSnapshotCase{"full parent ref newer", "session-" + scopedNewerUUID, protocol.TelemetryStatusOK, 200},
+	)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assertScopedSnapshot(t, tc.name, p.SnapshotForSession(ctx, tc.query), tc.want, tc.wantInput)
+		})
+	}
+}
+
+func TestFilterSessionCandidatesExactUUIDAndUniqueShortRef(t *testing.T) {
+	oldTime := time.Date(2026, 12, 27, 8, 0, 0, 0, time.UTC)
+	newTime := oldTime.Add(time.Hour)
+	older := candidateFile{path: "/fixtures/rollout-2026-12-27T08-00-00-" + scopedOlderUUID + ".jsonl", mod: oldTime}
+	newer := candidateFile{path: "/fixtures/rollout-2026-12-27T08-01-00-" + scopedNewerUUID + ".jsonl", mod: newTime}
+	nativeOne := candidateFile{path: "/fixtures/session-custom-1", mod: newTime}
+	nativeTen := candidateFile{path: "/fixtures/session-custom-10", mod: oldTime}
+	candidates := []candidateFile{older, newer, nativeOne, nativeTen}
+	baseText := func(c candidateFile) string { return filepath.Base(c.path) }
+
+	assertPaths := func(t *testing.T, got []candidateFile, want ...candidateFile) {
+		t.Helper()
+		if len(got) != len(want) {
+			t.Fatalf("filtered %d candidates, want %d: %+v", len(got), len(want), got)
+		}
+		for i := range want {
+			if got[i].path != want[i].path {
+				t.Fatalf("filtered[%d] = %q, want %q", i, got[i].path, want[i].path)
+			}
+		}
+	}
+
+	assertPaths(t, filterSessionCandidates(candidates, scopedOlderUUID, baseText), older)
+	assertPaths(t, filterSessionCandidates(candidates, strings.ToUpper(scopedOlderUUID), baseText), older)
+	assertPaths(t, filterSessionCandidates(candidates, scopedNewerUUID, baseText), newer)
+	if got := filterSessionCandidates(candidates, scopedSharedPrefix, baseText); len(got) != 0 {
+		t.Fatalf("ambiguous short ref matched %+v", got)
+	}
+	assertPaths(t, filterSessionCandidates(candidates, "aaaaaaaa-111", baseText), older)
+	assertPaths(t, filterSessionCandidates(candidates, "aaaaaaaa-999", baseText), newer)
+	// Non-UUID exact refs prefer the exact normalized name over a longer name
+	// that merely contains it as a substring.
+	assertPaths(t, filterSessionCandidates(candidates, "session-custom-1", baseText), nativeOne)
+	if got := filterSessionCandidates(candidates, "session-custom", baseText); len(got) != 0 {
+		t.Fatalf("ambiguous non-UUID short ref matched %+v", got)
+	}
+
+	// The same session reached through multiple naming styles/files is kept and
+	// preserves the provider's existing order.
+	duplicateRoots := []candidateFile{
+		{path: "/root-a/" + scopedOlderUUID + "/transcript.jsonl", mod: newTime},
+		{path: "/root-b/session-" + scopedOlderUUID + "/session.v4.jsonl.zstd", mod: oldTime},
+	}
+	parentText := func(c candidateFile) string { return filepath.Base(filepath.Dir(c.path)) }
+	assertPaths(t, filterSessionCandidates(duplicateRoots, scopedOlderUUID, parentText), duplicateRoots...)
+	assertPaths(t, filterSessionCandidates(duplicateRoots, scopedSharedPrefix, parentText), duplicateRoots...)
+
+	// Single-candidate matching keeps full-UUID matching strict while allowing
+	// ordinary exact/prefix native refs.
+	if candidateMatchesSession(newer.path, scopedOlderUUID) {
+		t.Fatal("full UUID query matched a different candidate UUID")
+	}
+	if !candidateMatchesSession(older.path, scopedOlderUUID) {
+		t.Fatal("full UUID query did not match the exact candidate UUID")
+	}
+	if !candidateMatchesSession("rollout-2026-12-27T08-00-00-"+scopedOlderUUID+".jsonl", "aaaaaaaa-111") {
+		t.Fatal("unique short prefix did not match its candidate")
+	}
+	if !candidateMatchesSession("session-custom-1", "session-custom-1") {
+		t.Fatal("exact non-UUID native ref did not match")
+	}
+}
+
+func TestSessionRefNormalizationHandlesUppercaseSuffixes(t *testing.T) {
+	upper := strings.ToUpper(scopedOlderUUID)
+	cases := []struct {
+		name  string
+		value string
+		want  string
+	}{
+		{"codex uppercase jsonl suffix", "rollout-2026-12-27T08-00-00-" + upper + ".JSONL", scopedOlderUUID},
+		{"dsh uppercase zstd suffix", "session-" + upper + ".ZSTD", scopedOlderUUID},
+		{"mixed case with whitespace", "  Rollout-2026-12-27T08-00-00-" + upper + ".JsonL  ", scopedOlderUUID},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := extractSessionUUID(tc.value); got != tc.want {
+				t.Fatalf("extractSessionUUID(%q) = %q, want %q", tc.value, got, tc.want)
+			}
+			if got := shortUUIDRef(tc.value); got != tc.want[:8] {
+				t.Fatalf("shortUUIDRef(%q) = %q, want %q", tc.value, got, tc.want[:8])
+			}
+		})
+	}
+	if !candidateMatchesSession("rollout-2026-12-27T08-00-00-"+upper+".JSONL", scopedOlderUUID) {
+		t.Fatal("full UUID reference did not match an uppercase-suffixed candidate")
+	}
+	candidates := []candidateFile{
+		{path: "/fixtures/rollout-2026-12-27T08-00-00-" + upper + ".JSONL"},
+		{path: "/fixtures/rollout-2026-12-27T08-01-00-" + strings.ToUpper(scopedNewerUUID) + ".JSONL"},
+	}
+	got := filterSessionCandidates(candidates, scopedOlderUUID, func(candidate candidateFile) string {
+		return filepath.Base(candidate.path)
+	})
+	if len(got) != 1 || got[0].path != candidates[0].path {
+		t.Fatalf("uppercase-suffixed candidate filter = %+v, want only %q", got, candidates[0].path)
+	}
+}
