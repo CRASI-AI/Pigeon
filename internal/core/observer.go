@@ -350,8 +350,9 @@ func (h *Hub) PublishObservedTurnReport(ctx context.Context, in ObservedTurnRepo
 		if err := q.InsertMessage(ctx, store.Message{
 			ID: msgID, MissionID: m.ID, SessionID: in.SessionID, AuthorID: in.Slot,
 			Kind: "report.done",
-			BodyJSON: string(marshalRaw(map[string]any{
-				"kind": "done", "outcome": messageOutcome, "artifact_ids": artifactIDs,
+			BodyJSON: string(marshalRaw(protocol.ReportDone{
+				Kind: "done", Outcome: messageOutcome, ArtifactIDs: artifactIDs,
+				OutcomeStatus: "done", Origin: "external_sync", Truncated: artifactEligible,
 			})),
 			OpID: opID, CreatedAt: now,
 		}); err != nil {

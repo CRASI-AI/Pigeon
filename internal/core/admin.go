@@ -186,10 +186,12 @@ func (h *Hub) AdminReport(ctx context.Context, in AdminReportInput) (AdminReport
 			}
 			body = string(marshalRaw(protocol.ReportDone{
 				Kind: "done", Outcome: outcome, ArtifactIDs: []string{},
+				OutcomeStatus: "failed", Origin: "admin_report",
 			}))
 		default:
 			body = string(marshalRaw(protocol.ReportDone{
 				Kind: "done", Outcome: summary, ArtifactIDs: []string{},
+				OutcomeStatus: "done", Origin: "admin_report",
 			}))
 		}
 		if err := q.InsertMessage(ctx, store.Message{

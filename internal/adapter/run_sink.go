@@ -244,7 +244,7 @@ func (s *runSink) OnDone(summary string) {
 	if err := s.hub.ReportExecutionDone(ctx, protocol.RunDoneReport{
 		MissionID: s.job.MissionID, RunID: s.job.RunID, OperationID: s.job.OperationID,
 		SessionID: s.session.SessionID, AuthorID: s.authorID(), Summary: summary,
-		ArtifactIDs: ids,
+		ArtifactIDs: ids, Truncated: len([]byte(originalSummary)) > maxChatSummaryBytes,
 	}); err != nil {
 		// The final answer did not land. Never open proposal cards for an
 		// execution whose result the group never received.

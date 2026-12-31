@@ -122,6 +122,13 @@ func (h *Hub) handleReport(ctx context.Context, claims tokenClaims, req *protoco
 					return e
 				}
 			}
+			// The MCP report producer always attributes a report(kind=done) to
+			// the MCP origin and never claims truncation; clients do not have
+			// to supply the Wave 7e structured fields.
+			bodyJSON = string(marshalRaw(protocol.ReportDone{
+				Kind: b.Kind, Outcome: b.Outcome, ArtifactIDs: b.ArtifactIDs,
+				OutcomeStatus: "done", Origin: "mcp_report",
+			}))
 			// A self-reported done never touches gates. It only releases the
 			// current session's logical turn lock.
 			sess.ActiveTurnID = ""

@@ -199,6 +199,11 @@ type ReportDone struct {
 	Kind        string   `json:"kind"`
 	Outcome     string   `json:"outcome"`
 	ArtifactIDs []string `json:"artifact_ids"`
+	// Wave 7e structured report metadata. All three fields are optional so
+	// legacy rows decode unchanged and old producers keep their exact body.
+	OutcomeStatus string `json:"outcome_status,omitempty"`
+	Origin        string `json:"origin,omitempty"`
+	Truncated     bool   `json:"truncated,omitempty"`
 }
 
 type AskHuman struct {

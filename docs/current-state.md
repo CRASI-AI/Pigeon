@@ -1,6 +1,6 @@
 # Pigeon 当前系统权威现状（schema v6）
 
-> 口径日期：**2026-12-31** · 分支 `develop` · Wave 6e 收口。
+> 口径日期：**2026-12-31** · 分支 `wave7/7e-protocol-and-docs` · Wave 7e 收口。
 > 本文逐项对照当前源码，是当前系统现状的**单一权威入口**。
 > 历史设计定稿 [architecture-baseline-v1.md](architecture-baseline-v1.md) 仍有价值，但其中
 > 命令集、路由数、schema 版本与部分 Wave 4 衔接项已被后续波次取代，**冲突时以本文为准**。
@@ -73,6 +73,36 @@ iPad 常规宽度与 Mac 共用 `SidebarShellView` 双栏侧边栏（按 `worksp
   上云基线，`summary` 模式下 Body 展示强制脱敏且 ≤ 80 字的首句摘要。
 - **Wave 6e 新增**：聊天流改为非懒加载 `VStack` 窗口分页（默认 25 条、每次展开 25 条）+
   底部哨兵，根治超长消息下的滚动空白与游标错位。
+- **Wave 7a 新增**：P0 并发与双端止血——派发执行校验原始 `operation.epoch`，
+  `HandleDispatch` 临界区内原子完成写冲突判定与占位，写租约
+  `RenewWorkspaceLease(expectedFence)` 失败即取消并等待协程退出后释放；外部观察水位
+  决策纯函数化并在写事务内复核会话/turn 所有权，遥测完整 UUID 精确匹配（短引用仅唯一
+  命中才返回）；Swift 输入栏在点击时冻结不可变 `ComposerIntent` 与 `draftRevision`，
+  防异步传图切角色漂移与误清草稿，事件投影补 `mission_rev` 并单调合并。
+- **Wave 7b 新增**：`internal/archguard` 升级（修正 `isStdlib` 对 `pigeon/internal/...`
+  的误判、把额度 HTTP 客户端移出 `internal/protocol`、补 protocol 纯净/observer 只读
+  与 INV-1 引擎中立守卫）；新增 stdlib-only 零依赖的 `internal/engine` 作为四家
+  引擎唯一静态能力/别名表，Swift `EngineRegistry` 逐字段镜像，
+  adapter/discovery/telemetry/observer/cmd 统一读取。
+- **Wave 7c 新增**：同包拆分 Go 巨石（`core/gates.go`、`discovery/discovery.go`、
+  `adapter/manager.go`、`cmd/pigeond/main.go`、`store/queries.go` 等）；抽取
+  `internal/rosqlite`（唯一 immutable 只读 SQLite 打开器）与 `internal/pollcache`
+  （quota/telemetry 共用后台轮询缓存引擎）并补齐 rosqlite 唯一入口与 pollcache 叶包
+  守卫；角色刷新重建串行合并并隔离 panic，
+  reload 与信号退出统一走同一排空协调器。
+- **Wave 7d 新增**：`PigeonStore` 收口为门面并清理 7 个零消费 `@Published`，连接状态/
+  时间戳由 `ConnectionCoordinator` 去重，快照/消息刷新由 `MissionRefreshCoordinator`
+  按代际与单调序号仲裁；`MissionChatView` 拆为 Header/Timeline/MessageRow/Composer/
+  TelemetryPopover，消息行改用不可变 `MessageRowDisplayModel` 且不再逐行观察 Store；
+  `MarkdownDocument` 移出 `UI/` 到 `State/`；完整保留 Wave 6e 的非懒加载窗口 `VStack`
+  （默认 25 条、每次展开 25 条）与底部哨兵滚动。
+- **Wave 7e 新增**：`report.done` 增量扩展可选结构化字段 `outcome_status` / `origin` /
+  `truncated`（`omitempty`），新旧双格式兼容；推送分类优先结构化字段并对历史行回退旧
+  前缀启发式，`interrupted` 归入 `failed` 类别、`external_sync` origin 归入
+  `external_sync` 类别；新增跨端共享脱敏契约夹具
+  `testdata/contracts/report_done_fixtures.json`（6 个新格式 + 3 个历史格式用例）。
+  **SQLite schema 仍为 `user_version = 6`（15 张业务表），Wave 7 未新增迁移；远程 HTTP
+  `/v0/*` 仍恰好 20 条路由，Wave 7 未增删路由。**
 
 ```text
 四家 Harness（MCP 上行 / CLI 下行 / 本地只读存储）
@@ -101,10 +131,10 @@ pigeond admin / 本机 CLI ── UDS ──────────────
 | 运行时依赖 | `go.mod` 直接依赖仍只有 4 个：`coder/websocket`、`modelcontextprotocol/go-sdk`、`golang.org/x/sys`、`modernc.org/sqlite`；`go.mod` / `go.sum` 字节未变 |
 | 中立性 | `internal/core` 与 `internal/store` 不出现任何引擎/模型名，也不导入 adapter/quota/telemetry/mcp；工作区绑定把引擎专属提示隔离在 `provider_hints` 中性 map 中 |
 
-### 1.1 13 个 Go 包职责矩阵
+### 1.1 16 个 Go 包职责矩阵
 
 `cmd/pigeond` 是唯一可执行入口；`internal/uds/client` 是 UDS 的轻量客户端子包。其余
-**13 个顶层 Go 包**职责如下：
+**16 个顶层 Go 包**职责如下：
 
 | # | 包 | 职责与边界 |
 |---:|---|---|
@@ -114,13 +144,16 @@ pigeond admin / 本机 CLI ── UDS ──────────────
 | 4 | `internal/api` | 唯一 TCP/WebSocket 监听面：20 条 `/v0/*` 路由、设备 Bearer 鉴权、配对与只读查询 |
 | 5 | `internal/mcp` | 无状态 4 工具 stdio MCP 代理；不碰 SQLite、不监听网络、只经 UDS 转发 |
 | 6 | `internal/adapter` | 四家统一执行器 Manager、Runner 能力目录、进程组清理、子进程环境隔离、模型目录与跨角色派发桥接 |
-| 7 | `internal/discovery` | 四家本地项目/工作区/会话只读扫描；immutable SQLite 打开，不写 provider 目录 |
-| 8 | `internal/observer` | 已绑定外部会话只读观察、进展状态同步与多轮历史读取 |
-| 9 | `internal/telemetry` | 四家显式压缩与上下文遥测只读 Provider、后台聚合与缓存 |
-| 10 | `internal/quota` | 四家只读额度 Provider（Antigravity / Codex / DeepSeek 余额 / MiniMax 双窗口）与后台缓存 |
+| 7 | `internal/discovery` | 四家本地项目/工作区/会话只读扫描；经 `internal/rosqlite` 以 immutable 只读打开，不写 provider 目录 |
+| 8 | `internal/observer` | 已绑定外部会话只读观察、进展状态同步与多轮历史读取；只读 SQLite 经 `internal/rosqlite` |
+| 9 | `internal/telemetry` | 四家显式压缩与上下文遥测只读 Provider、后台聚合与缓存（共享 `internal/pollcache` 轮询缓存引擎） |
+| 10 | `internal/quota` | 四家只读额度 Provider（Antigravity / Codex / DeepSeek 余额 / MiniMax 双窗口）与后台缓存（共享 `internal/pollcache` 轮询缓存引擎） |
 | 11 | `internal/apns` | stdlib-only APNs 脱敏推送（ES256 JWT、队列、无效 token 清理） |
 | 12 | `internal/uds` | 私有 UDS 服务端、目录/实例锁/运行标记与连接管理 |
-| 13 | `internal/archguard` | 架构边界、依赖面、INV-1 中立性、脱敏红线与签名/依赖基线机械守卫测试 |
+| 13 | `internal/archguard` | 架构边界、依赖面、INV-1 中立性、protocol 纯净/observer 只读/rosqlite 唯一入口/pollcache 叶包守卫、脱敏红线与签名/依赖基线机械守卫测试 |
+| 14 | `internal/engine` | 四家引擎（`agy`/`codex`/`dsh`/`mcode`）唯一静态能力与别名表：规范 id、别名、展示名、工具名、hint keys、执行/额度/遥测/发现/观察能力与模型/推理/图片/续接/stream JSON/附加目录能力；stdlib-only 零依赖叶包，Go 与 Swift `EngineRegistry` 逐字段镜像 |
+| 15 | `internal/rosqlite` | 唯一只读 SQLite 打开器 `OpenImmutable`：DSN 固定 `mode=ro&immutable=1` 并限制单连接；只暴露该方法，discovery 与 observer 共用，不可写、不可自定义 DSN 或换驱动 |
+| 16 | `internal/pollcache` | quota 与 telemetry 共用的后台轮询缓存引擎：`Provider[T]`/`Rules[T]`/`Cache[T]` 负责槽位代际失效、TTL/刷新周期、stale 回退与 `Reconfigure`；`Snapshot` 永不触发 Provider，stdlib-only 叶包 |
 
 补充：`internal/uds/client` 供 `pigeond admin` 与 `pigeond mcp` 连接本机 UDS；
 `cmd/pigeond` 组合上述包并承载 `serve` / `mcp` / `admin` 三个子命令。
@@ -268,7 +301,7 @@ WebSocket 帧只有三类：`hello`（新连接的游标与高水位）、`event
 
 | 工具 | `body` | 语义 / 边界 |
 |---|---|---|
-| `report` | `kind=progress {phase,text}` / `artifact {staged_path,digest,media_type,size?}` / `ready {pack_digest,scope_ref,next_ref}` / `done {outcome,artifact_ids[]}` | 进度、只读产物登记（脱离事务安全复制 + SHA-256 校验）、报告就绪、自报完成；**自报 `done` 永不关闭人类门** |
+| `report` | `kind=progress {phase,text}` / `artifact {staged_path,digest,media_type,size?}` / `ready {pack_digest,scope_ref,next_ref}` / `done {outcome,artifact_ids[]}` | 进度、只读产物登记（脱离事务安全复制 + SHA-256 校验）、报告就绪、自报完成；**自报 `done` 永不关闭人类门**。Wave 7e 起服务端把 `done` 归一化写入 `outcome_status="done"`、`origin="mcp_report"`（不写 `truncated`），调用方无需传结构化字段 |
 | `ask_human` | `kind=question|plan|scope_change|risk`、`question`、`options[]?`、`proposal_ref?`、`reason?`、`wait_ms`（0–20000） | 建/复用未结 gate，把会话置 `WAITING_HUMAN`；有限等待后返回 `pending` 不是错误、也不是同意 |
 | `gate_wait` | `gate_id`（必填）、`wait_ms`（0–20000） | 只读有界长轮询，返回门当前 state/rev/reply 等；超时 `pending` |
 | `handoff` | `target_slot`、`objective_ref`、`artifact_ids[]`、`acceptance_ref`、`session_mode=new|resume`；新式提案还可带 `prompt`、`permission_tier`、`native_ref` | 记录交接提议；做根预算、门禁与折返保护；携带 `prompt` 时只创建需人工批准的跨角色派发审批卡，批准后消费一次才交给执行器；**不是自动执行** |
@@ -284,6 +317,8 @@ Capability Token 由 `pigeond admin attach-observe` 签发（默认 300 秒，`-
 或 `--workspace-key` 选择目标（后者取最近更新的活跃未归档议题），`--slot` 默认 `executor`，
 `--status` 支持 `done|progress|failed`（默认 `done`），`--summary` / `--summary-file` 上限
 8000 字节；不伪造 session/run，并复用与正常报告一致的中性推送钩子（仅 `done`/`failed` 摘要事件）。
+Wave 7e 起 `done`/`failed` 报告写入 `origin="admin_report"` 与对应的
+`outcome_status="done"`/`"failed"`（不写 `truncated`）。
 `reload` 只通过私有 UDS 向运行中的 `pigeond` 请求排空重启并打印 JSON 结果：停止接收新派发
 （新派发失败码 `RELOADING`），等待在途执行结束，400ms 缓冲后干净退出且不改写
 `control_state.stopped`；LaunchAgent `KeepAlive=true` 随后拉起替换后的二进制。
@@ -300,12 +335,12 @@ Capability Token 由 `pigeond admin attach-observe` 签发（默认 300 秒，`-
 
 | 目录 | 文件 | 职责 |
 |---|---|---|
-| `Models/` | `JSONValue.swift`、`MessageSemantics.swift`、`PigeonModels.swift`、`PigeonWSFrame.swift` | 冻结协议模型（含 `WorkspaceFilePreview`、`WorkspaceBinding`、`EngineCatalog`、`SessionHistoryList`、图片附件回执）与消息语义解析 |
-| `State/` | `ComposerRouting.swift`、`HumanPresentation.swift`、`PigeonReducer.swift`、`PigeonStore.swift`、`QuotaPresentation.swift` | 事件归并器、`@MainActor` Store（含外观偏好状态）、`@角色` 解析、输入栏路由、人类化文案与额度状态映射 |
+| `Models/` | `JSONValue.swift`、`MessageSemantics.swift`、`PigeonModels.swift`、`PigeonWSFrame.swift` | 冻结协议模型（含 `WorkspaceFilePreview`、`WorkspaceBinding`、`EngineCatalog`、`SessionHistoryList`、图片附件回执）与消息语义解析；Wave 7e 起 `ReportDoneBody` 支持可选 `outcome_status`/`origin`/`truncated` 及结构化失败/外部同步/截断判定 |
+| `State/` | `ComposerIntent.swift`、`ComposerRouting.swift`、`ConnectionCoordinator.swift`、`EngineRegistry.swift`、`HumanPresentation.swift`、`MarkdownDocument.swift`、`MissionRefreshCoordinator.swift`、`PigeonReducer.swift`、`PigeonStore.swift`、`QuotaPresentation.swift` | 事件归并器、`@MainActor` Store 门面（含外观偏好状态）、`@角色` 解析与输入栏路由、点击时冻结的不可变发送意图与修订号、引擎能力/别名静态表、Markdown 纯解析与有界缓存、连接状态/时间戳去重协调、快照/消息刷新代际与序号仲裁、人类化文案与额度状态映射 |
 | `Transport/` | `NetworkPathMonitor.swift`、`PigeonHTTPClient.swift`、`PigeonWSClient.swift` | 系统网络路径监听（Wi-Fi / 蜂窝 / VPN 变化）、可重置连接池与幂等重试的鉴权 HTTP 客户端（含 `fetchWorkspaceFile`、图片上传、同步/历史/目录读取）与带 35 秒心跳看门狗的 WebSocket 流 |
 | `Storage/` | `ConnectionProfileStore.swift`、`LocalPairingAdmin.swift`、`TokenStore.swift` | 非秘密连接元数据与外观偏好（UserDefaults）、本机配对管理模型/解析器与仅 macOS 的 `pigeond admin` 客户端（明文配对码只在内存/剪贴板）、Keychain Bearer Token（`ThisDeviceOnly`、按 Bundle ID 派生 service） |
-| `UI/` | `ArtifactPreviewSheet.swift`、`BindSessionSheet.swift`、`Components.swift`、`DispatchSheet.swift`、`GateCardView.swift`、`HandoffDispatchGateCardView.swift`、`MarkdownMessageView.swift`、`MissionChatView.swift`、`MissionListView.swift`、`PairingConnectionView.swift`、`PigeonRootView.swift`、`QuotaView.swift`、`RoleManagementView.swift`、`SessionHistorySheet.swift`、`WorkspaceBindingView.swift`、`WorkspaceFilePreviewSheet.swift` | 共享 SwiftUI 界面：议题、Markdown 嵌套渲染、工作区绑定/发现、会话绑定与多轮历史、审批卡、产物/图片/文件预览、模型与推理胶囊、角色与额度管理、三端导航、设置页、外观切换 |
-| `Tests/PigeonKitTests/` | 测试与支撑文件（含 `LocalPairingAdminTests.swift`、`MarkdownMessageTests.swift`、`NetworkResilienceTests.swift`、`WorkspaceDispatchTests.swift`） | 协议解码、归并器、Store、集成、遥测/额度、Markdown/链接解析、代码高亮、工作区派发、本机配对管理、外观偏好与客户端网络韧性（HTTP 重试、WS 看门狗、切网重连和错误生命周期） |
+| `UI/` | `ArtifactPreviewSheet.swift`、`BindSessionSheet.swift`、`Components.swift`、`DispatchSheet.swift`、`GateCardView.swift`、`HandoffDispatchGateCardView.swift`、`MarkdownMessageView.swift`、`MessageRowView.swift`、`MissionChatView.swift`、`MissionComposerView.swift`、`MissionHeaderView.swift`、`MissionListView.swift`、`MissionTelemetryPopover.swift`、`MissionTimelineView.swift`、`PairingConnectionView.swift`、`PigeonRootView.swift`、`QuotaView.swift`、`RoleManagementView.swift`、`SessionHistorySheet.swift`、`WorkspaceBindingView.swift`、`WorkspaceFilePreviewSheet.swift` | 共享 SwiftUI 界面：议题页装配、Header/Timeline/MessageRow/Composer/TelemetryPopover 分片（消息行仅消费不可变展示模型，不逐行观察 Store）、Markdown 视图（纯文档模型已移至 `State/MarkdownDocument.swift`）、工作区绑定/发现、会话绑定与多轮历史、审批卡、产物/图片/文件预览、模型与推理胶囊、角色与额度管理、三端导航、设置页、外观切换 |
+| `Tests/PigeonKitTests/` | 测试与支撑文件（含 `ComposerIntentTests.swift`、`ConnectionCoordinatorTests.swift`、`EngineRegistryTests.swift`、`MarkdownMessageTests.swift`、`MessageRowDisplayModelTests.swift`、`MissionChatScrollTests.swift`、`MissionChatViewTests.swift`、`MissionRefreshCoordinatorTests.swift`、`NetworkResilienceTests.swift`、`LocalPairingAdminTests.swift`、`WorkspaceDispatchTests.swift`、`ContractFixturesTests.swift`） | 协议解码与共享 `report.done` 契约夹具、归并器、Store、集成、遥测/额度、Markdown/链接解析、代码高亮、工作区派发、本机配对管理、外观偏好与客户端网络韧性（HTTP 重试、WS 看门狗、切网重连和错误生命周期）；Wave 7 新增引擎能力表、输入意图、连接/刷新协调器、消息展示模型与聊天分片/滚动测试 |
 
 ### 6.2 双端能力
 
@@ -404,7 +439,7 @@ Capability Token 由 `pigeond admin attach-observe` 签发（默认 300 秒，`-
   （`title`/`subtitle`/可选 `body`）；标题按角色展示名与结构化状态生成，副标题为工作区键与
   议题标题（不同时拼接），正文为中性结构化短说明。`PushEventMetadata` 在单读事务内只提取
   议题标题、工作区键、角色/转派目标角色展示名、门禁类型、报告成败态（`done`/`failed`/
-  `external_sync`）与 `artifact_ids` 数量；`internal/apns` 将 `MissionTitle`（≤36 runes）、
+  `external_sync`，Wave 7e 起优先由结构化字段判定）与 `artifact_ids` 数量；`internal/apns` 将 `MissionTitle`（≤36 runes）、
   `WorkspaceKey`（≤24）、`RoleName`（≤16）、`TargetRoleName`（≤16）统一去换行/控制字符并按
   rune 截断；`CollapseID` 仍只由 `kind`/`mission_id`/`gate_id` 派生。**不含**问题/选项/原因/
   回复/正文/路径/错误详情/余额/Token。
@@ -422,6 +457,16 @@ Capability Token 由 `pigeond admin attach-observe` 签发（默认 300 秒，`-
   长不透明 Token 以及金额/余额字样，提取第一段可读内容合并为单行并截断到 ≤ 80 runes
   （超长末尾补 `…`）；`Preview` 为空或清洗后为空时回退原有中性结构化 Body，`none` 模式
   保持原样。`CollapseID` 与 `aps.alert` 键白名单（`title`/`subtitle`/`body`）不变。
+- **结构化 `report.done` 分类（Wave 7e）**：`report.done` 的 `OutcomeStatus` 先读结构化
+  字段——`origin="external_sync"` 直接归 `external_sync`；`origin` 为空时保留旧外部同步
+  标记启发式（`external_sync` 布尔/字符串、`status` 或 `kind` 为 `external_sync`、`outcome`
+  含 `【外部会话同步】` 或 `external_sync`）；随后 `outcome_status` 为 `failed`/`interrupted`
+  归 `failed`、为 `done` 归 `done`；`outcome_status` 缺失或不可识别时才回退旧失败启发式
+  （`failed` 布尔、`status` 为 `failed`/`error`、`outcome` 以 `执行失败` 开头），其余归
+  `done`。因此
+  启动恢复补写的 `outcome_status="interrupted"` 报告映射到 `failed` 推送类别，
+  `origin="external_sync"` 映射到 `external_sync` 类别；`PushMetadata` 字段集与
+  `aps.alert` 键白名单不变，推送仍只携带分类结果，不复制 `outcome` 正文。
 - 客户端 entitlement 只有两份平台文件：iOS `aps-environment = development`、macOS
   `com.apple.developer.aps-environment = development`；当前是开发环境，未做生产分发切换。
   `POST /v0/devices/apns` 只能改当前设备自己的 token。设备表只存 `apns_token` 值（服务端
@@ -642,7 +687,10 @@ Capability Token 由 `pigeond admin attach-observe` 签发（默认 300 秒，`-
   后续出现同角色 `report.done` 或带目标 `slot` 的 `command.dispatch` 则清除待收尾项，
   否则补插一条 `report.done`：
   `outcome = "服务已重启，上一条在途执行已中断；请核对进度或按需重新派发。"`，
-  `artifact_ids = []`，并追加 `message.appended` 事件。`RecoveryResult` 新增
+  `artifact_ids = []`，并追加 `message.appended` 事件。Wave 7e 起该补写报告同时携带
+  `outcome_status="interrupted"`、`origin="recovery"`（不写 `truncated`），保留上述旧文本
+  不变，推送按结构化字段归入 `failed` 类别；历史缺少结构化字段的恢复行仍按旧启发式分类。
+  `RecoveryResult` 新增
   `reconciled_sessions` 与 `closed_progress_reports` 计数；重复启动恢复保持幂等，正常
   `report.progress → report.done` 历史不会重复补写，归档议题不参与。
 - **测试**：`adapter` 覆盖零/单在途任务的排空时机、重复调用幂等与排空期间新派发
@@ -661,6 +709,13 @@ Capability Token 由 `pigeond admin attach-observe` 签发（默认 300 秒，`-
   `RoleName`、`TargetRoleName`、`OutcomeStatus`、`ArtifactCount`），Wave 6d 追加的
   `Preview` 仅在 `summary` 模式下由 `sanitizePushPreview` 强制脱敏后生成 Body；`BuildPayload`
   生成 `title`/`subtitle`/`body` 三段文案并做字段级 rune 截断与换行/控制字符清洗。
+- **`report.done` 结构化优先（Wave 7e）**：`report.done` 的 `OutcomeStatus` 不再只看旧文本
+  前缀，而是按 §17.2 的优先级表先判 `origin`（`external_sync`）、再判
+  `outcome_status`（`failed`/`interrupted` → `failed`，`done` → `done`）；`origin` 仅在
+  缺失/空白时回退旧外部同步标记，`outcome_status` 仅在缺失或不可识别时回退 `执行失败`
+  前缀启发式；`interrupted` 与 `failed` 同归
+  `failed`，`external_sync` origin 归 `external_sync`。`PushMetadata.OutcomeStatus` 仍只有
+  `done`/`failed`/`external_sync` 三值，不新增推送字段，也不改变 `aps.alert` 白名单。
 - **统一关闭**：`Components.swift` 新增共享 `SheetCloseButton`（`xmark` 图标、iOS 44pt /
   macOS 32pt 热区、`.accessibilityLabel("关闭")`）与 `.pigeonSheetClose` 工具栏位置（iOS
   `.topBarTrailing`、macOS `.confirmationAction`）；`BindSessionSheet`、
@@ -684,7 +739,114 @@ Capability Token 由 `pigeond admin attach-observe` 签发（默认 300 秒，`-
   `op_id` 回退）与产物计数，且不泄露正文；全量 `go test -race -count=1 ./...` 与 `swift test`
   通过。
 
+## 17. Wave 7 架构收口（7a–7e 细节）
+
+### 17.1 7a–7d 实现要点
+
+- **7a（P0 并发与双端止血）**：`BeginExecution` 重新校验持久化派发操作的 `epoch` 与当前
+  `control_state.epoch`，Stop/Rearm 后迟到的异步派发不能重新入场；`HandleDispatch` 在同一
+  临界区内完成同工作区写冲突判定与 `runs` 占位，避免两个写任务互相判定冲突而双拒；写租约
+  续期走严格 `RenewWorkspaceLease(expectedFence)`，fence 过期即取消执行、等待协程退出后再
+  释放。外部观察把水位决策抽为纯函数，写事务内再次复核 session 归属、`active_turn_id` 与
+  挂载，完成回调只在终报成功落库后推进水位。遥测完整 UUID 只做精确匹配，短引用仅在候选
+  唯一命中时返回。Swift 输入栏点击时冻结 `ComposerIntent`（角色、权限、模型、推理、会话与
+  图片），以 `draftRevision`/图片修订号决定回执后清空内容，防异步传图期间切角色漂移与误清
+  草稿；事件投影补 `mission_rev`，Reducer 单调合并。新增真实 `*core.Hub` 执行方法测试。
+- **7b（守卫升级与引擎能力表）**：`archguard` 修正 `isStdlib` 对 `pigeon/internal/...` 的
+  误判并加入反例自检；额度 HTTP 客户端从 `internal/protocol` 移入
+  `internal/quota/http_client.go`，共享协议包保持纯净；补齐 protocol 纯净、observer 只读
+  与 INV-1 引擎中立守卫。`internal/engine` 以单张静态
+  `Spec` 表定义四家引擎的规范 id、别名、展示名、hint keys 与能力，
+  `adapter`/`discovery`/`telemetry`/`observer`/`cmd/pigeond` 统一读取；Swift
+  `EngineRegistry` 逐字段镜像，集中角色引擎选项与推理档位回退，移除重复的 `agy` 特判。
+- **7c（同包拆分与收敛）**：`internal/core/gates.go` 拆入 `dispatch_cmd.go`、
+  `handoff_proposal.go`、`elevated_retry.go`、`execution_lifecycle.go`、`workspace.go`、
+  `hooks.go` 等文件（保持包内 `cmdMu` 与 `*Tx` 契约不变）；`discovery.go` 拆为分引擎文件加
+  `scanner.go`/`projects.go`/`matcher.go`/`sqlite_helpers.go`；`adapter/manager.go` 拆出 `execute.go`、
+  `run_sink.go`、`attachments.go`、`lease_renew.go`；`cmd/pigeond/main.go` 拆为 `serve.go`、
+  `admin.go`、`mcp.go`、`shutdown.go`、`roles_wiring.go`、`role_refresh.go`、
+  `apns_preview.go`；`store/queries.go` 按表拆分。抽取 `internal/rosqlite` 与
+  `internal/pollcache`，并补齐 rosqlite 唯一入口、pollcache 叶包/导入面守卫；
+  `roleRefreshCoalescer` 以单 worker 串行执行并合并后续触发、隔离
+  panic、关闭时排空；reload 与信号退出统一由 `shutdownCoordinator` 调用同一 `RequestDrain`。
+- **7d（Apple 端解耦）**：`PigeonStore` 保留门面并清理 7 个零消费 `@Published`；
+  `ConnectionCoordinator` 让无变化心跳产生空更新（不写 `@Published`），
+  `MissionRefreshCoordinator` 以全局单调序号 + sync generation + stream id 仲裁快照/消息
+  刷新，旧响应、跨代响应与流重置不覆盖新投影，失败/取消不清 pending。`MissionChatView`
+  拆出 `MissionHeaderView`、`MissionTimelineView`、`MessageRowView`、
+  `MissionComposerView`、`MissionTelemetryPopover`；消息行只消费不可变
+  `MessageRowDisplayModel`，不再逐行观察 Store；议题遥测刷新键只随本议题活动会话投影变化，
+  不再拼接全局 `highWater`。`MarkdownDocument` 从 `UI/` 移到 `State/`，引用块递归受
+  `maxMarkdownNestingDepth = 2` 限制，块/行内解析使用有界缓存。Wave 6e 的非懒加载窗口
+  `VStack`（默认 25 条、步长 25）、底部哨兵与 `MissionChatScrollTests` 保留并适配新时间线。
+
+### 17.2 Wave 7e `report.done` 结构化契约
+
+- **字段**：`protocol.ReportDone` 保留 `kind`/`outcome`/`artifact_ids`，新增可选
+  `outcome_status`（`done`/`failed`/`interrupted`）、`origin`（`local_dispatch`/
+  `external_sync`/`mcp_report`/`recovery`/`admin_report`）与 `truncated`；Go 三字段与
+  `protocol.RunDoneReport.Truncated` 均 `omitempty`，历史行与旧生产者解码不变。Swift
+  `ReportDoneBody` 三字段可选（缺失解码为 `nil`），`isFailure`/`isExternalSync`/
+  `isTruncated` 与 `MessagePresentation.isFailedReportDone`/`isExternalSyncReportDone`/
+  `isTruncatedReportDone` 提供判定：`origin` 非空时直接决定外部同步（仅缺失/空白才回退
+  `【外部会话同步】` 前缀），`outcome_status` 识别到时决定失败态（缺失/未知才回退
+  `执行失败` 前缀）；`renderedBody` 的外部同步徽标与去前缀以结构化 `origin` 为准。
+- **生产者映射**：
+
+| 生产者 | `outcome_status` | `origin` | `truncated` | 推送类别 |
+|---|---|---|---|---|
+| `ReportExecutionDone`（本机派发成功） | `done` | `local_dispatch` | 经 `run_sink` 传入的原始摘要 > 128 KiB、或核心直接截断 > 128 KiB 摘要、或传入 `Truncated=true` 时为 `true`，否则省略 | `done` |
+| `ReportExecutionFailed`（本机派发失败） | `failed` | `local_dispatch` | 省略 | `failed` |
+| `PublishObservedTurnReport`（外部会话同步） | `done` | `external_sync` | 原始回复 > 128 KiB（`artifactEligible`，无论是否成功生成产物卡）时为 `true`，否则省略 | `external_sync` |
+| `Hub.Recover` 启动恢复补写 | `interrupted` | `recovery` | 省略 | `failed` |
+| MCP `report(kind=done)` | `done` | `mcp_report` | 省略 | `done` |
+| `pigeond admin report --status done` | `done` | `admin_report` | 省略 | `done` |
+| `pigeond admin report --status failed` | `failed` | `admin_report` | 省略 | `failed` |
+
+  文本兼容：失败报告仍以 `执行失败` 开头；外部同步仍保留 `【外部会话同步】\n` 前缀与只读
+  产物说明；启动恢复仍使用原文「服务已重启，上一条在途执行已中断；请核对进度或按需重新
+  派发。」，不迁移历史行。
+
+- **推送类别优先级**（Go `classifyPushOutcome`）：
+
+| 顺序 | 条件 | `PushMetadata.OutcomeStatus` |
+|---:|---|---|
+| 1 | `origin == "external_sync"` | `external_sync` |
+| 2 | `origin` 为空且命中旧外部同步标记（`external_sync` 布尔/字符串、`status`/`kind` 为 `external_sync`、`outcome` 含 `【外部会话同步】` 或 `external_sync`） | `external_sync` |
+| 3 | `outcome_status` 为 `failed` 或 `interrupted` | `failed` |
+| 4 | `outcome_status == "done"` | `done` |
+| 5 | 无结构化状态时回退旧失败启发式（`failed` 布尔、`status` 为 `failed`/`error`、`outcome` 以 `执行失败` 开头） | `failed` |
+| 6 | 其余 | `done` |
+
+- **共享脱敏契约夹具**：`testdata/contracts/report_done_fixtures.json`（schema
+  `pigeon.report_done.contract_fixtures.v1`）由 Go 侧
+  `internal/protocol/contract_fixtures_test.go`、`internal/core/report_done_contract_test.go`
+  与 Swift 侧 `ContractFixturesTests.swift` 共同读取。`new_format` 6 个用例：
+  `local_dispatch_done`、`local_dispatch_failed`、
+  `external_sync_done_truncated`、`recovery_interrupted`、`mcp_report_done`、
+  `admin_report_done`；`legacy_format` 3 个用例：`legacy_done`、`legacy_failed`、
+  `legacy_external_sync`。每个用例含 `body` 与
+  `expect{is_failure,is_external_sync,is_truncated,push_outcome_status}`。夹具只含合成文本
+  与安全引用（如 `art_contract_external_01`），不含真实路径、域名/URL、凭据、邮箱、用户名
+  或货币金额；`truncated` 仅在 `external_sync_done_truncated` 中为 `true`，其余新用例与全部
+  历史用例均省略该键；历史用例的 `body` 只有 `kind`/`outcome`/`artifact_ids`。
+- **边界常量**：
+
+| 夹具常量 | 值 | 源码口径 |
+|---|---:|---|
+| `max_images` | 4 | `internal/core/artifact.go`：单条消息最多 4 张图片（`len(ids) > 4` 拒绝）；Swift 输入栏同样上限 4 |
+| `max_image_bytes` | 10485760（10 MiB） | `core.MaxMissionImageBytes = 10 << 20`；Swift 图片校验同样 `10 << 20` |
+| `max_command_text_bytes` | 32768（32 KiB） | `internal/core/hooks.go` `maxDispatchPromptBytes`、`internal/core/sync.go` `maxPostMessageBytes`、`protocol.MaxHandoffPromptBytes` 均为 `32 << 10` |
+| `max_proposal_count` | 3 | `internal/adapter/proposal.go` `maxDispatchProposalsPerReply = 3`；Swift `dispatchProposals` 同样上限 3 |
+
+- **兼容边界**：结构化字段只增不改，旧客户端忽略未知字段；SQLite schema 仍为
+  `user_version = 6`（15 张业务表），Wave 7 未新增迁移；远程 `/v0/*` 仍恰好 20 条路由，
+  Wave 7 未增删路由。
+
 口径来源：`internal/store/schema.go`、`internal/api/server.go`、`internal/protocol/*`、
 `internal/core/*`、`internal/adapter/*`、`internal/discovery/*`、`internal/observer/*`、
-`internal/telemetry/*`、`internal/quota/*`、`internal/apns/*`、`cmd/pigeond/main.go`、
-`apple/Packages/PigeonKit`、`apple/PigeonApp` 与 `scripts/pigeon-pair.sh`，以及本轮 Go/Swift 验收输出。
+`internal/telemetry/*`、`internal/quota/*`、`internal/apns/*`、`internal/engine/*`、
+`internal/rosqlite/*`、`internal/pollcache/*`、`internal/archguard/*`、`cmd/pigeond/*`、
+`apple/Packages/PigeonKit`、`apple/PigeonApp`、`scripts/pigeon-pair.sh`、
+`testdata/contracts/report_done_fixtures.json` 与
+`docs/wave7-architecture-review/00-summary-and-roadmap.md`，以及本轮 Go/Swift 验收输出。
