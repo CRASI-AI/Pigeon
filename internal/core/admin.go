@@ -319,6 +319,9 @@ func runView(r store.Run) RunView {
 }
 
 func (h *Hub) CreateRun(ctx context.Context, in CreateRunInput) (RunView, error) {
+	if pe := h.failClosedStopped(); pe != nil {
+		return RunView{}, pe
+	}
 	if !protocol.IsSafeRef(in.MissionID, 128) {
 		return RunView{}, protocol.E(protocol.CodeInvalidArgument, "mission_id is required")
 	}
@@ -348,7 +351,7 @@ func (h *Hub) CreateRun(ctx context.Context, in CreateRunInput) (RunView, error)
 		if err != nil {
 			return protocol.E(protocol.CodeUnavailable, "control state unavailable")
 		}
-		if ctrl.Stopped {
+		if ctrl.Stopped || h.failClosed.Load() {
 			return protocol.E(protocol.CodeStopped, "hub is stopped")
 		}
 		mission, err := q.GetMission(ctx, in.MissionID)
@@ -408,6 +411,9 @@ type AttachObserveResult struct {
 // smoke path. It creates one active session generation and returns the only
 // plaintext capability token; only its SHA-256 digest remains in memory.
 func (h *Hub) AttachObserve(ctx context.Context, in AttachObserveInput) (AttachObserveResult, error) {
+	if pe := h.failClosedStopped(); pe != nil {
+		return AttachObserveResult{}, pe
+	}
 	if !protocol.IsSafeRef(in.MissionID, 128) || !protocol.IsSafeRef(in.RunID, 128) || !localSlotRE.MatchString(in.Slot) {
 		return AttachObserveResult{}, protocol.E(protocol.CodeInvalidArgument, "mission_id, run_id and a valid slot are required")
 	}
@@ -462,7 +468,7 @@ func (h *Hub) AttachObserve(ctx context.Context, in AttachObserveInput) (AttachO
 		if err != nil {
 			return protocol.E(protocol.CodeUnavailable, "control state unavailable")
 		}
-		if ctrl.Stopped {
+		if ctrl.Stopped || h.failClosed.Load() {
 			return protocol.E(protocol.CodeStopped, "hub is stopped")
 		}
 		mission, err := q.GetMission(ctx, in.MissionID)

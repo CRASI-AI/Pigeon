@@ -42,12 +42,15 @@ func executionActorID(missionID, slot string) string {
 	return "runner:" + slot + ":" + hex.EncodeToString(sum[:12])
 }
 
-func validateExecutionScope(ctx context.Context, q *store.Queries, missionID, runID string) (store.ControlState, store.Mission, error) {
+func (h *Hub) validateExecutionScope(ctx context.Context, q *store.Queries, missionID, runID string) (store.ControlState, store.Mission, error) {
+	if h.failClosed.Load() {
+		return store.ControlState{}, store.Mission{}, protocol.E(protocol.CodeStopped, "hub is stopped")
+	}
 	ctrl, err := q.GetControl(ctx)
 	if err != nil {
 		return store.ControlState{}, store.Mission{}, protocol.E(protocol.CodeUnavailable, "control state unavailable")
 	}
-	if ctrl.Stopped {
+	if ctrl.Stopped || h.failClosed.Load() {
 		return store.ControlState{}, store.Mission{}, protocol.E(protocol.CodeStopped, "hub is stopped")
 	}
 	m, err := q.GetMission(ctx, missionID)
@@ -119,6 +122,9 @@ func finishExecutionSessionTx(ctx context.Context, q *store.Queries, sessionID, 
 // BeginExecution creates or reactivates one session generation for a
 // background job and marks it running.
 func (h *Hub) BeginExecution(ctx context.Context, job protocol.DispatchJob) (protocol.ExecutionSession, error) {
+	if pe := h.failClosedStopped(); pe != nil {
+		return protocol.ExecutionSession{}, pe
+	}
 	if !protocol.IsSafeRef(job.MissionID, 128) || !protocol.IsSafeRef(job.RunID, 128) ||
 		!localSlotRE.MatchString(job.Slot) || !protocol.ValidWorkspaceKey(job.WorkspaceKey) {
 		return protocol.ExecutionSession{}, protocol.E(protocol.CodeInvalidArgument, "execution job identity is invalid")
@@ -129,7 +135,7 @@ func (h *Hub) BeginExecution(ctx context.Context, job protocol.DispatchJob) (pro
 	actor := executionActorID(job.MissionID, job.Slot)
 	var out protocol.ExecutionSession
 	err := h.st.Write(ctx, func(q *store.Queries) error {
-		ctrl, m, err := validateExecutionScope(ctx, q, job.MissionID, job.RunID)
+		ctrl, m, err := h.validateExecutionScope(ctx, q, job.MissionID, job.RunID)
 		if err != nil {
 			return err
 		}
@@ -149,11 +155,23 @@ func (h *Hub) BeginExecution(ctx context.Context, job protocol.DispatchJob) (pro
 		if op.Epoch != ctrl.Epoch {
 			return protocol.E(protocol.CodeStaleEpoch, "dispatch operation epoch is stale")
 		}
-		if _, err := q.GetWorkspaceBinding(ctx, job.WorkspaceKey); err != nil {
+		bindingRow, err := q.GetWorkspaceBinding(ctx, job.WorkspaceKey)
+		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				return protocol.E(protocol.CodeInvalidArgument, "workspace binding is not configured")
 			}
 			return err
+		}
+		bindingView, pe := workspaceBindingView(bindingRow)
+		if pe != nil {
+			return pe
+		}
+		// P0-04: an execution may only start under the same workspace scope
+		// that was authorized at dispatch/approval time. Reject a rebind before
+		// any session or operation mutation. Legacy jobs without a digest skip
+		// this check.
+		if job.WorkspaceScopeDigest != "" && job.WorkspaceScopeDigest != workspaceScopeDigest(bindingView) {
+			return protocol.E(protocol.CodeStaleGeneration, "workspace binding changed since execution was authorized")
 		}
 		turnID, err := idOrError("trn")
 		if err != nil {
@@ -223,13 +241,22 @@ func (h *Hub) BeginExecution(ctx context.Context, job protocol.DispatchJob) (pro
 		}); err != nil {
 			return err
 		}
-		if err := updateDispatchOperationTx(ctx, q, job.OperationID, "running",
-			map[string]any{"state": "running", "run_id": job.RunID, "session_id": sess.ID}, now); err != nil {
+		// Persist the execution turn and session on the dispatch operation so
+		// final reports and FinishExecution can enforce the same boundary.
+		op.State = "running"
+		op.Rev++
+		op.UpdatedAt = now
+		op.SessionID = sess.ID
+		op.TurnID = turnID
+		op.ResultJSON = string(marshalRaw(map[string]any{
+			"state": "running", "run_id": job.RunID, "session_id": sess.ID, "turn_id": turnID,
+		}))
+		if err := q.SaveOperation(ctx, op); err != nil {
 			return err
 		}
 		out = protocol.ExecutionSession{
 			SessionID: sess.ID, TurnID: turnID, Generation: sess.Generation,
-			ActorID: actor, RunID: job.RunID,
+			ActorID: actor, RunID: job.RunID, Epoch: ctrl.Epoch,
 		}
 		return nil
 	})
@@ -243,6 +270,9 @@ func (h *Hub) BeginExecution(ctx context.Context, job protocol.DispatchJob) (pro
 // SetExecutionSessionNativeRef persists the native session identifier emitted
 // by an external runner so a later dispatch can resume it.
 func (h *Hub) SetExecutionSessionNativeRef(ctx context.Context, sessionID, nativeRef string) error {
+	if pe := h.failClosedStopped(); pe != nil {
+		return pe
+	}
 	if !protocol.IsSafeRef(sessionID, 128) || !protocol.IsSafeRef(nativeRef, 256) {
 		return protocol.E(protocol.CodeInvalidArgument, "session_id and native_ref are required")
 	}
@@ -286,11 +316,63 @@ func (h *Hub) SetExecutionSessionNativeRef(ctx context.Context, sessionID, nativ
 // FinishExecution releases the active logical turn while keeping the session
 // row available as a resumable, idle generation.
 func (h *Hub) FinishExecution(ctx context.Context, finish protocol.ExecutionFinish) error {
+	if pe := h.failClosedStopped(); pe != nil {
+		return pe
+	}
 	if !protocol.IsSafeRef(finish.SessionID, 128) {
 		return protocol.E(protocol.CodeInvalidArgument, "session_id is invalid")
 	}
+	if finish.OperationID != "" && !protocol.IsSafeRef(finish.OperationID, 128) {
+		return protocol.E(protocol.CodeInvalidArgument, "operation_id is invalid")
+	}
+	if finish.TurnID != "" && !protocol.IsSafeRef(finish.TurnID, 128) {
+		return protocol.E(protocol.CodeInvalidArgument, "turn_id is invalid")
+	}
 	err := h.st.Write(ctx, func(q *store.Queries) error {
 		now := h.nowMS()
+		if finish.OperationID != "" {
+			if finish.TurnID == "" {
+				return protocol.E(protocol.CodeInvalidArgument, "turn_id is required when operation_id is provided")
+			}
+			ctrl, cerr := q.GetControl(ctx)
+			if cerr != nil {
+				return protocol.E(protocol.CodeUnavailable, "control state unavailable")
+			}
+			if h.failClosed.Load() {
+				return protocol.E(protocol.CodeStopped, "hub is stopped")
+			}
+			op, oerr := q.GetOperationByID(ctx, finish.OperationID)
+			if errors.Is(oerr, store.ErrNotFound) {
+				return protocol.E(protocol.CodeStaleEpoch, "dispatch operation is not available")
+			}
+			if oerr != nil {
+				return protocol.E(protocol.CodeUnavailable, "dispatch operation unavailable")
+			}
+			if op.Epoch != ctrl.Epoch {
+				return protocol.E(protocol.CodeStaleEpoch, "dispatch operation epoch is stale")
+			}
+			if op.TurnID != finish.TurnID {
+				return protocol.E(protocol.CodeStaleGeneration, "finish turn does not match its execution")
+			}
+			if op.SessionID != "" && op.SessionID != finish.SessionID {
+				return protocol.E(protocol.CodeStaleGeneration, "finish session does not match its execution")
+			}
+			sess, serr := q.GetSession(ctx, finish.SessionID)
+			if errors.Is(serr, store.ErrNotFound) {
+				// Missing session stays an idempotent no-op like the legacy path.
+				return nil
+			}
+			if serr != nil {
+				return serr
+			}
+			if sess.ActiveTurnID == "" {
+				// Already finalized: keep the idempotent no-op contract.
+				return nil
+			}
+			if !sess.Active || sess.ActiveTurnID != finish.TurnID {
+				return protocol.E(protocol.CodeStaleGeneration, "session active turn does not match finish")
+			}
+		}
 		sess, ok, err := finishExecutionSessionTx(ctx, q, finish.SessionID, finish.State, now)
 		if err != nil {
 			return err
@@ -314,6 +396,9 @@ func (h *Hub) FinishExecution(ctx context.Context, finish protocol.ExecutionFini
 // --- Progress, done and failed reports (B10) -------------------------------
 
 func (h *Hub) ReportExecutionProgress(ctx context.Context, report protocol.RunProgressReport) error {
+	if pe := h.failClosedStopped(); pe != nil {
+		return pe
+	}
 	if !protocol.IsSafeRef(report.MissionID, 128) || !protocol.IsSafeRef(report.RunID, 128) ||
 		strings.TrimSpace(report.Text) == "" {
 		return protocol.E(protocol.CodeInvalidArgument, "progress report identity and text are required")
@@ -329,7 +414,7 @@ func (h *Hub) ReportExecutionProgress(ctx context.Context, report protocol.RunPr
 	}
 	var event *store.Event
 	err := h.st.Write(ctx, func(q *store.Queries) error {
-		_, m, err := validateExecutionScope(ctx, q, report.MissionID, report.RunID)
+		_, m, err := h.validateExecutionScope(ctx, q, report.MissionID, report.RunID)
 		if err != nil {
 			return err
 		}
@@ -411,7 +496,59 @@ func (h *Hub) storeExecutionMessageDoneTx(
 	return evt, nil
 }
 
+// validateFinalReportScopeTx enforces the P1-05 execution boundary for final
+// reports. When OperationID is present the operation must exist, belong to the
+// reported run and carry the current control epoch; when the operation also
+// records a turn, the report may not contradict it and the target session must
+// still be active on that exact turn. It returns the validated operation and
+// the effective session id used for cleanup. Legacy reports without an
+// OperationID, and legacy operations without a recorded turn, skip the new
+// checks while keeping their previous behavior.
+func validateFinalReportScopeTx(
+	ctx context.Context, q *store.Queries, ctrlEpoch int64,
+	reportRunID, reportOperationID, reportSessionID, reportTurnID string,
+) (store.Operation, string, *protocol.Error) {
+	effectiveSessionID := reportSessionID
+	if reportOperationID == "" {
+		return store.Operation{}, effectiveSessionID, nil
+	}
+	op, err := q.GetOperationByID(ctx, reportOperationID)
+	if errors.Is(err, store.ErrNotFound) {
+		return store.Operation{}, effectiveSessionID, protocol.E(protocol.CodeStaleEpoch, "dispatch operation is not available")
+	}
+	if err != nil {
+		return store.Operation{}, effectiveSessionID, protocol.E(protocol.CodeUnavailable, "dispatch operation unavailable")
+	}
+	if op.RunID != reportRunID || op.Epoch != ctrlEpoch {
+		return store.Operation{}, effectiveSessionID, protocol.E(protocol.CodeStaleEpoch, "dispatch operation is stale")
+	}
+	if op.TurnID != "" {
+		if reportTurnID != "" && reportTurnID != op.TurnID {
+			return store.Operation{}, effectiveSessionID, protocol.E(protocol.CodeStaleGeneration, "final report turn does not match its execution")
+		}
+		if op.SessionID != "" && reportSessionID != "" && op.SessionID != reportSessionID {
+			return store.Operation{}, effectiveSessionID, protocol.E(protocol.CodeStaleGeneration, "final report session does not match its execution")
+		}
+		sessionID := reportSessionID
+		if sessionID == "" {
+			sessionID = op.SessionID
+		}
+		if sessionID == "" {
+			return store.Operation{}, effectiveSessionID, protocol.E(protocol.CodeStaleGeneration, "final report has no execution session")
+		}
+		sess, serr := q.GetSession(ctx, sessionID)
+		if serr != nil || !sess.Active || sess.ActiveTurnID != op.TurnID {
+			return store.Operation{}, effectiveSessionID, protocol.E(protocol.CodeStaleGeneration, "final report turn is no longer active")
+		}
+		effectiveSessionID = sessionID
+	}
+	return op, effectiveSessionID, nil
+}
+
 func (h *Hub) ReportExecutionDone(ctx context.Context, report protocol.RunDoneReport) error {
+	if pe := h.failClosedStopped(); pe != nil {
+		return pe
+	}
 	if !protocol.IsSafeRef(report.MissionID, 128) || !protocol.IsSafeRef(report.RunID, 128) ||
 		strings.TrimSpace(report.Summary) == "" {
 		return protocol.E(protocol.CodeInvalidArgument, "done report identity and summary are required")
@@ -425,9 +562,14 @@ func (h *Hub) ReportExecutionDone(ctx context.Context, report protocol.RunDoneRe
 	}
 	var evt *store.Event
 	err := h.st.Write(ctx, func(q *store.Queries) error {
-		_, m, err := validateExecutionScope(ctx, q, report.MissionID, report.RunID)
+		ctrl, m, err := h.validateExecutionScope(ctx, q, report.MissionID, report.RunID)
 		if err != nil {
 			return err
+		}
+		_, effectiveSessionID, pe := validateFinalReportScopeTx(ctx, q, ctrl.Epoch,
+			report.RunID, report.OperationID, report.SessionID, report.TurnID)
+		if pe != nil {
+			return pe
 		}
 		for _, id := range report.ArtifactIDs {
 			artifact, ae := q.GetArtifact(ctx, id)
@@ -439,7 +581,7 @@ func (h *Hub) ReportExecutionDone(ctx context.Context, report protocol.RunDoneRe
 			}
 		}
 		now := h.nowMS()
-		e, err := h.storeExecutionMessageDoneTx(ctx, q, m, report.RunID, report.SessionID,
+		e, err := h.storeExecutionMessageDoneTx(ctx, q, m, report.RunID, effectiveSessionID,
 			report.OperationID, author, summary, report.ArtifactIDs,
 			"done", "local_dispatch", truncated, now)
 		if err != nil {
@@ -459,6 +601,9 @@ func (h *Hub) ReportExecutionDone(ctx context.Context, report protocol.RunDoneRe
 }
 
 func (h *Hub) ReportExecutionFailed(ctx context.Context, report protocol.RunFailedReport) error {
+	if pe := h.failClosedStopped(); pe != nil {
+		return pe
+	}
 	if !protocol.IsSafeRef(report.MissionID, 128) || !protocol.IsSafeRef(report.RunID, 128) {
 		return protocol.E(protocol.CodeInvalidArgument, "failure report identity is required")
 	}
@@ -477,12 +622,17 @@ func (h *Hub) ReportExecutionFailed(ctx context.Context, report protocol.RunFail
 	}
 	var evt *store.Event
 	err := h.st.Write(ctx, func(q *store.Queries) error {
-		_, m, err := validateExecutionScope(ctx, q, report.MissionID, report.RunID)
+		ctrl, m, err := h.validateExecutionScope(ctx, q, report.MissionID, report.RunID)
 		if err != nil {
 			return err
 		}
+		_, effectiveSessionID, pe := validateFinalReportScopeTx(ctx, q, ctrl.Epoch,
+			report.RunID, report.OperationID, report.SessionID, report.TurnID)
+		if pe != nil {
+			return pe
+		}
 		now := h.nowMS()
-		e, err := h.storeExecutionMessageDoneTx(ctx, q, m, report.RunID, report.SessionID,
+		e, err := h.storeExecutionMessageDoneTx(ctx, q, m, report.RunID, effectiveSessionID,
 			report.OperationID, author, outcome, []string{},
 			"failed", "local_dispatch", false, now)
 		if err != nil {
@@ -513,6 +663,9 @@ func (h *Hub) ReportExecutionFailed(ctx context.Context, report protocol.RunFail
 // StoreExecutionArtifact writes runner output bytes into the immutable object
 // store and appends a read-only artifact card to the mission chat.
 func (h *Hub) StoreExecutionArtifact(ctx context.Context, in protocol.RunArtifactInput) (string, error) {
+	if pe := h.failClosedStopped(); pe != nil {
+		return "", pe
+	}
 	if !protocol.IsSafeRef(in.MissionID, 128) || !protocol.IsSafeRef(in.RunID, 128) {
 		return "", protocol.E(protocol.CodeInvalidArgument, "artifact identity is invalid")
 	}
@@ -537,7 +690,7 @@ func (h *Hub) StoreExecutionArtifact(ctx context.Context, in protocol.RunArtifac
 	}
 	artifactID := ""
 	err := h.st.Write(ctx, func(q *store.Queries) error {
-		_, m, err := validateExecutionScope(ctx, q, in.MissionID, in.RunID)
+		_, m, err := h.validateExecutionScope(ctx, q, in.MissionID, in.RunID)
 		if err != nil {
 			return err
 		}

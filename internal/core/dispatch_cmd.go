@@ -161,6 +161,9 @@ func dispatchStateFor(permission, prompt string, hasHook bool) string {
 }
 
 func (h *Hub) dispatchCommand(ctx context.Context, deviceID string, cmd protocol.DeviceCommand) (protocol.CommandResponse, error) {
+	if pe := h.failClosedStopped(); pe != nil {
+		return protocol.CommandResponse{}, pe
+	}
 	hash, pe := commandRequestHash(cmd)
 	if pe != nil {
 		return protocol.CommandResponse{}, pe
@@ -238,6 +241,9 @@ func (h *Hub) dispatchCommand(ctx context.Context, deviceID string, cmd protocol
 		if ctrl.Stopped {
 			return protocol.E(protocol.CodeStopped, "hub is stopped")
 		}
+		if h.failClosed.Load() {
+			return protocol.E(protocol.CodeStopped, "hub is stopped")
+		}
 		if r, ok, pe := h.commandReplayTx(ctx, q, principal, cmd, hash); pe != nil {
 			return pe
 		} else if ok {
@@ -267,6 +273,10 @@ func (h *Hub) dispatchCommand(ctx context.Context, deviceID string, cmd protocol
 		}
 		if permission == "elevated_once" && !bindingFound {
 			return protocol.E(protocol.CodeInvalidArgument, "workspace binding is required for elevated_once dispatch")
+		}
+		scopeDigest := workspaceScopeUnbound
+		if bindingFound {
+			scopeDigest = workspaceScopeDigest(binding)
 		}
 		provider := providerOverride
 		if provider == "" {
@@ -312,6 +322,7 @@ func (h *Hub) dispatchCommand(ctx context.Context, deviceID string, cmd protocol
 			ProviderKind: provider, WorkspaceKey: m.WorkspaceKey, Permission: permission,
 			Prompt: prompt, NativeSessionID: cmd.NativeRef, ObjectiveRef: objective,
 			Model: model, ReasoningEffort: effort, AttachmentIDs: append([]string(nil), attachmentIDs...),
+			Epoch: ctrl.Epoch, WorkspaceScopeDigest: scopeDigest,
 		}
 		gateID := ""
 		var gate store.Gate
@@ -328,6 +339,7 @@ func (h *Hub) dispatchCommand(ctx context.Context, deviceID string, cmd protocol
 				"permission_tier": permission, "prompt_digest": protocol.SHA256Hex([]byte(prompt)),
 				"native_ref": cmd.NativeRef, "epoch": ctrl.Epoch, "expires_at": expiresAt,
 				"model": model, "reasoning_effort": effort, "attachment_ids": attachmentIDs,
+				"workspace_scope_digest": scopeDigest,
 			})
 			if se != nil {
 				return se
@@ -370,6 +382,7 @@ func (h *Hub) dispatchCommand(ctx context.Context, deviceID string, cmd protocol
 				"provider_kind": provider, "workspace_key": m.WorkspaceKey,
 				"native_ref": cmd.NativeRef, "prompt": prompt,
 				"model": model, "reasoning_effort": effort, "attachment_ids": attachmentIDs,
+				"workspace_scope_digest": scopeDigest,
 			})),
 			ResultJSON: string(marshalRaw(intentResult)), State: opState, Rev: 1,
 			CreatedAt: now, UpdatedAt: now,
@@ -446,7 +459,6 @@ func (h *Hub) dispatchCommand(ctx context.Context, deviceID string, cmd protocol
 		}
 		out = resp
 		job = &currentJob
-		_ = binding
 		return nil
 	})
 	if err != nil {
@@ -517,6 +529,9 @@ func (h *Hub) dispatchWorkspaceBindingTx(
 // --- Approval decision (B7) ------------------------------------------------
 
 func (h *Hub) decideCommand(ctx context.Context, deviceID string, cmd protocol.DeviceCommand) (protocol.CommandResponse, error) {
+	if pe := h.failClosedStopped(); pe != nil {
+		return protocol.CommandResponse{}, pe
+	}
 	stopped := false
 	if err := h.st.Read(ctx, func(q *store.Queries) error {
 		ctrl, e := q.GetControl(ctx)
@@ -528,7 +543,7 @@ func (h *Hub) decideCommand(ctx context.Context, deviceID string, cmd protocol.D
 	}); err != nil {
 		return protocol.CommandResponse{}, protocol.E(protocol.CodeUnavailable, "control state unavailable")
 	}
-	if stopped {
+	if stopped || h.failClosed.Load() {
 		return protocol.CommandResponse{}, protocol.E(protocol.CodeStopped, "hub is stopped")
 	}
 	principal := "device:" + deviceID
@@ -549,6 +564,14 @@ func (h *Hub) decideCommand(ctx context.Context, deviceID string, cmd protocol.D
 			})
 		}
 	}
+	// Refuse a fresh approval for a dispatch proposal whose pinned workspace
+	// scope no longer matches the current binding before any approval state is
+	// committed. Replays keep returning their cached receipt.
+	if !replay && in.Decision == "approve" {
+		if pe := h.verifyApprovalScopeDigest(ctx, in.GateID); pe != nil {
+			return protocol.CommandResponse{}, pe
+		}
+	}
 	gv, err := h.decideAs(ctx, in, principal)
 	if err != nil {
 		return protocol.CommandResponse{}, err
@@ -565,6 +588,11 @@ func (h *Hub) decideCommand(ctx context.Context, deviceID string, cmd protocol.D
 		if job, ok := parseElevatedDispatchPayload(gate); ok {
 			switch gate.State {
 			case "approved":
+				// The binding may have changed between approval and consumption;
+				// refuse to consume the gate or fire the job if it did.
+				if pe := h.verifyJobWorkspaceScope(ctx, job); pe != nil {
+					return protocol.CommandResponse{}, pe
+				}
 				consumer := job.OperationID
 				if consumer == "" {
 					consumer, _ = idOrError("op")

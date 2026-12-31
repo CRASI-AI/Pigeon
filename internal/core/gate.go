@@ -69,6 +69,9 @@ func (h *Hub) Decide(ctx context.Context, in DecideInput) (GateView, error) {
 // local admin path and paired-device command path share the same state machine
 // but keep separate (principal_id, msg_id) namespaces.
 func (h *Hub) decideAs(ctx context.Context, in DecideInput, principalID string) (GateView, error) {
+	if pe := h.failClosedStopped(); pe != nil {
+		return GateView{}, pe
+	}
 	if in.GateID == "" || in.ExpectedRev < 1 {
 		return GateView{}, protocol.E(protocol.CodeInvalidArgument, "gate_id and expected_rev are required")
 	}
@@ -247,11 +250,17 @@ func (h *Hub) decideAs(ctx context.Context, in DecideInput, principalID string) 
 // called in the same transaction as the consumer's command enqueue in future
 // waves; Wave 1 exposes it to domain tests and the narrow local API only.
 func (h *Hub) ConsumeGate(ctx context.Context, in ConsumeGateInput) (GateView, error) {
+	if pe := h.failClosedStopped(); pe != nil {
+		return GateView{}, pe
+	}
 	if in.GateID == "" || in.ExpectedRev < 1 || strings.TrimSpace(in.ConsumerOpID) == "" {
 		return GateView{}, protocol.E(protocol.CodeInvalidArgument, "gate_id, expected_rev, and consumer_op_id are required")
 	}
 	var out GateView
 	err := h.st.Write(ctx, func(q *store.Queries) error {
+		if h.failClosed.Load() {
+			return protocol.E(protocol.CodeStopped, "hub is stopped")
+		}
 		g, err := q.GetGate(ctx, in.GateID)
 		if errors.Is(err, store.ErrNotFound) {
 			return protocol.E(protocol.CodeNotFound, "gate not found")

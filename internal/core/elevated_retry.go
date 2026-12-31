@@ -103,6 +103,9 @@ func (h *Hub) elevatedRetryRunTx(
 // Nothing is dispatched here: Decide consumes the approved gate once and then
 // fires the preserved retry job exactly once.
 func (h *Hub) ProposeElevatedRetryGate(ctx context.Context, req protocol.ElevatedRetryProposal) (string, error) {
+	if pe := h.failClosedStopped(); pe != nil {
+		return "", pe
+	}
 	req.MissionID = strings.TrimSpace(req.MissionID)
 	req.RunID = strings.TrimSpace(req.RunID)
 	req.OperationID = strings.TrimSpace(req.OperationID)
@@ -143,6 +146,9 @@ func (h *Hub) ProposeElevatedRetryGate(ctx context.Context, req protocol.Elevate
 		if ctrl.Stopped {
 			return protocol.E(protocol.CodeStopped, "hub is stopped")
 		}
+		if h.failClosed.Load() {
+			return protocol.E(protocol.CodeStopped, "hub is stopped")
+		}
 		mission, err := q.GetMission(ctx, req.MissionID)
 		if errors.Is(err, store.ErrNotFound) {
 			return protocol.E(protocol.CodeNotFound, "mission not found")
@@ -153,12 +159,18 @@ func (h *Hub) ProposeElevatedRetryGate(ctx context.Context, req protocol.Elevate
 		if mission.State == "archived" {
 			return protocol.E(protocol.CodeDenied, "mission is archived")
 		}
-		if _, err := q.GetWorkspaceBinding(ctx, mission.WorkspaceKey); err != nil {
+		bindingRow, err := q.GetWorkspaceBinding(ctx, mission.WorkspaceKey)
+		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				return protocol.E(protocol.CodeInvalidArgument, "workspace binding is not configured")
 			}
 			return err
 		}
+		bindingView, bpe := workspaceBindingView(bindingRow)
+		if bpe != nil {
+			return bpe
+		}
+		scopeDigest := workspaceScopeDigest(bindingView)
 		role, err := q.GetRole(ctx, req.Slot)
 		if errors.Is(err, store.ErrNotFound) {
 			return protocol.E(protocol.CodeDenied, "target role is not enabled")
@@ -217,6 +229,7 @@ func (h *Hub) ProposeElevatedRetryGate(ctx context.Context, req protocol.Elevate
 			NativeSessionID: req.NativeSessionID, GateID: newGateID,
 			ObjectiveRef: objective, Model: req.Model, ReasoningEffort: req.ReasoningEffort,
 			AttachmentIDs: append([]string(nil), req.AttachmentIDs...),
+			Epoch:         ctrl.Epoch, WorkspaceScopeDigest: scopeDigest,
 		}
 		subject, se := canonicalSHA(map[string]any{
 			"mission_id": mission.ID, "run_id": runID, "slot": req.Slot,
@@ -226,6 +239,7 @@ func (h *Hub) ProposeElevatedRetryGate(ctx context.Context, req protocol.Elevate
 			"model": job.Model, "reasoning_effort": job.ReasoningEffort,
 			"attachment_ids": job.AttachmentIDs, "source_operation_id": req.OperationID,
 			"epoch": ctrl.Epoch, "expires_at": expiresAt,
+			"workspace_scope_digest": scopeDigest,
 		})
 		if se != nil {
 			return se
@@ -275,7 +289,8 @@ func (h *Hub) ProposeElevatedRetryGate(ctx context.Context, req protocol.Elevate
 				"native_ref": req.NativeSessionID, "prompt": retryPrompt,
 				"model": job.Model, "reasoning_effort": job.ReasoningEffort,
 				"attachment_ids": job.AttachmentIDs, "gate_id": gate.ID,
-				"source_operation_id": req.OperationID,
+				"source_operation_id":    req.OperationID,
+				"workspace_scope_digest": scopeDigest,
 			})),
 			ResultJSON: string(marshalRaw(map[string]any{
 				"run_id": runID, "state": "pending_human", "slot": req.Slot,

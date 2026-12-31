@@ -89,6 +89,13 @@ func (h *Hub) HandleDeviceCommand(ctx context.Context, deviceID string, cmd prot
 	if cmd.ExpectedRev < 0 {
 		return protocol.CommandResponse{}, protocol.E(protocol.CodeInvalidArgument, "expected_rev must be non-negative")
 	}
+	// A fail-closed hub refuses every device command except the rearm that
+	// clears the latch (rearm still enforces its own epoch/rev validation).
+	if cmd.Action != protocol.CommandRearm {
+		if pe := h.failClosedStopped(); pe != nil {
+			return protocol.CommandResponse{}, pe
+		}
+	}
 	active, err := h.DeviceActive(ctx, deviceID)
 	if err != nil {
 		return protocol.CommandResponse{}, protocol.E(protocol.CodeUnavailable, "device state unavailable")
@@ -479,6 +486,7 @@ func (h *Hub) commandRearm(ctx context.Context, deviceID string, cmd protocol.De
 	}
 	principal := "device:" + deviceID
 	var out protocol.CommandResponse
+	replay := false
 	err := h.st.Write(ctx, func(q *store.Queries) error {
 		ctrl, err := q.GetControl(ctx)
 		if err != nil {
@@ -488,6 +496,7 @@ func (h *Hub) commandRearm(ctx context.Context, deviceID string, cmd protocol.De
 			return pe
 		} else if ok {
 			out = r
+			replay = true
 			return nil
 		}
 		if ctrl.Rev != cmd.ExpectedRev {
@@ -525,7 +534,11 @@ func (h *Hub) commandRearm(ctx context.Context, deviceID string, cmd protocol.De
 	if err != nil {
 		return protocol.CommandResponse{}, err
 	}
-	h.failClosed.Store(false)
+	// Only a fresh (non-replay) rearm that committed may clear the fail-closed
+	// latch. Replaying an old rearm receipt must never re-enable execution.
+	if !replay {
+		h.failClosed.Store(false)
+	}
 	h.notify.Broadcast()
 	return out, nil
 }
