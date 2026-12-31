@@ -1,6 +1,6 @@
 # Pigeon 当前系统权威现状（schema v6）
 
-> 口径日期：**2026-12-31** · 分支 `wave7/7e-protocol-and-docs` · Wave 7e 收口。
+> 口径日期：**2026-12-31** · 分支 `develop` / `main` · Wave 7 收口。
 > 本文逐项对照当前源码，是当前系统现状的**单一权威入口**。
 > 历史设计定稿 [architecture-baseline-v1.md](architecture-baseline-v1.md) 仍有价值，但其中
 > 命令集、路由数、schema 版本与部分 Wave 4 衔接项已被后续波次取代，**冲突时以本文为准**。
