@@ -64,7 +64,7 @@ struct MessageRowDisplayModel: Equatable, Identifiable {
     ) -> MessageRowDisplayModel {
         let author = HumanPresentation.authorDisplay(
             for: message,
-            sessions: Array(sessionsByID.values),
+            sessionsByID: sessionsByID,
             roles: roles
         )
         let renderedBody = MessagePresentation.renderedBody(for: message)

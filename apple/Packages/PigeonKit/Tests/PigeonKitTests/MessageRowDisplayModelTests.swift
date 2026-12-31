@@ -373,6 +373,47 @@ final class MessageRowDisplayModelTests: XCTestCase {
         }
     }
 
+    /// The indexed author lookup (`sessionsByID:`) must resolve exactly like
+    /// the legacy mission-filtered session array for every author shape:
+    /// active/inactive sessions, cross-mission sessions, human messages,
+    /// device dispatches and role-table fallbacks.
+    func testAuthorDisplayDictionaryLookupMatchesLegacyMissionFilteredArray() {
+        let legacySessions = mixedSessions.filter { session in
+            session.missionID == alphaMissionID
+        }
+        let index = sessionsIndex(mixedSessions)
+        for message in mixedMessages {
+            let legacy = HumanPresentation.authorDisplay(
+                for: message, sessions: legacySessions, roles: roles
+            )
+            let indexed = HumanPresentation.authorDisplay(
+                for: message, sessionsByID: index, roles: roles
+            )
+            XCTAssertEqual(indexed.name, legacy.name, message.id)
+            XCTAssertEqual(indexed.slot, legacy.slot, message.id)
+            XCTAssertEqual(indexed.isHuman, legacy.isHuman, message.id)
+        }
+    }
+
+    /// P2-04 source guard: row model construction must resolve the author
+    /// through the mission-scoped `sessionsByID` dictionary instead of
+    /// flattening it back into an array on every row render.
+    func testMessageRowDisplayModelUsesDictionaryLookupWithoutLegacyArrayConversion() throws {
+        let packageRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // PigeonKitTests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // PigeonKit
+        let row = try String(
+            contentsOf: packageRoot.appendingPathComponent(
+                "Sources/PigeonKit/UI/MessageRowView.swift"
+            ),
+            encoding: .utf8
+        )
+        XCTAssertFalse(row.contains("Array(sessionsByID.values)"))
+        XCTAssertTrue(row.contains("sessionsByID: sessionsByID"))
+        XCTAssertTrue(row.contains("HumanPresentation.authorDisplay("))
+    }
+
     func testHumanMessageIgnoresRoleTableAndSessionForAuthor() {
         let human = makeMessage(
             id: "msg_human_role", authorID: "executor",
