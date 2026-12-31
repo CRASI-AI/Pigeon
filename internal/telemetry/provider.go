@@ -80,9 +80,8 @@ func extractSessionUUID(value string) string {
 }
 
 type sessionRefQuery struct {
-	raw      string
-	uuid     string
-	shortRef string
+	raw  string
+	uuid string
 }
 
 func normalizeSessionQuery(sessionID string) sessionRefQuery {
@@ -92,7 +91,6 @@ func normalizeSessionQuery(sessionID string) sessionRefQuery {
 	}
 	return sessionRefQuery{
 		raw: raw, uuid: extractSessionUUID(raw),
-		shortRef: strings.ToLower(shortUUIDRef(raw)),
 	}
 }
 
@@ -109,9 +107,11 @@ func sessionCandidateIdentity(text string) string {
 
 // candidateMatchesSession reports whether one candidate name refers to the
 // requested session reference. A complete UUID (or a reference embedding one)
-// matches only the exact UUID identity; shorter references keep prefix/name
-// matching. Callers should filter a whole candidate set with
-// filterSessionCandidates so an ambiguous short reference is rejected.
+// matches only the exact UUID identity; a short reference only matches either
+// the exact normalized name or a prefix of a candidate's UUID identity. Plain
+// non-UUID references never match by substring or suffix. Callers should
+// filter a whole candidate set with filterSessionCandidates so an ambiguous
+// short UUID prefix is rejected.
 func candidateMatchesSession(text, sessionID string) bool {
 	return sessionCandidateMatches(text, normalizeSessionQuery(sessionID))
 }
@@ -128,26 +128,50 @@ func sessionCandidateMatches(text string, query sessionRefQuery) bool {
 	if candidate == query.raw {
 		return true
 	}
-	return sessionCandidateLooseMatch(candidate, candidateUUID, query)
+	return sessionCandidateLooseMatch(candidateUUID, query)
 }
 
-func sessionCandidateLooseMatch(candidate, candidateUUID string, query sessionRefQuery) bool {
-	if candidateUUID != "" && strings.HasPrefix(candidateUUID, query.raw) {
-		return true
+// isUUIDPrefix reports whether raw is a valid short prefix of a canonical
+// 8-4-4-4-12 UUID. raw is expected to be normalized (lowercase, path-free and
+// suffix-free). A full 36-character UUID is handled by exact identity matching
+// before loose matching and therefore is not a "short" prefix here.
+func isUUIDPrefix(raw string) bool {
+	if len(raw) < 8 || len(raw) > 35 {
+		return false
 	}
-	if strings.Contains(candidate, query.raw) {
-		return true
+	for i, r := range raw {
+		switch i {
+		case 8, 13, 18, 23:
+			if r != '-' {
+				return false
+			}
+		default:
+			if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f')) {
+				return false
+			}
+		}
 	}
-	return query.shortRef != "" && len(query.shortRef) >= 6 && query.shortRef != query.raw &&
-		strings.Contains(candidate, query.shortRef)
+	return true
+}
+
+// sessionCandidateLooseMatch only keeps the UUID identity-prefix path, and
+// only when the query is itself a valid UUID short prefix (8..35 characters
+// with canonical hyphen positions). Arbitrary strings such as "1", "abc" or
+// "session-custom-1" are never treated as UUID prefixes. Non-UUID references
+// are handled solely by exact normalized-name equality above, so a name like
+// "session-custom-1" can never be attributed the telemetry of
+// "session-custom-10" or of a UUID sharing its trailing characters.
+func sessionCandidateLooseMatch(candidateUUID string, query sessionRefQuery) bool {
+	return candidateUUID != "" && isUUIDPrefix(query.raw) && strings.HasPrefix(candidateUUID, query.raw)
 }
 
 // filterSessionCandidates narrows candidates to those referring to sessionID
 // and enforces reference uniqueness:
 //   - a complete UUID requires an exact UUID identity match;
-//   - a non-UUID reference prefers exact normalized-name matches, then falls
-//     back to prefix/name matches, and keeps candidates only when every match
-//     resolves to exactly one session identity;
+//   - a non-UUID reference matches only the exact normalized name; a short
+//     UUID prefix falls back to UUID identity-prefix matches;
+//   - candidates are kept only when every match resolves to exactly one
+//     session identity;
 //   - multiple files or roots for the same identity are all retained in their
 //     existing mtime order.
 //
@@ -181,7 +205,7 @@ func filterSessionCandidates(candidates []candidateFile, sessionID string, candi
 			exact = append(exact, matchedCandidate{file: candidate, identity: identity})
 			continue
 		}
-		if sessionCandidateLooseMatch(normalized, candidateUUID, query) {
+		if sessionCandidateLooseMatch(candidateUUID, query) {
 			loose = append(loose, matchedCandidate{file: candidate, identity: identity})
 		}
 	}
