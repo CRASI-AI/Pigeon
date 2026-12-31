@@ -606,10 +606,15 @@ func (h *Hub) consumeHandoffDispatch(ctx context.Context, approved store.Gate) (
 			"provider_kind": payload.TargetProvider, "workspace_key": mission.WorkspaceKey,
 			"gate_id": gate.ID, "dispatch_kind": handoffDispatchKind,
 		}
+		// This dispatch operation is a fresh execution target, not the source
+		// MCP turn. Keep the source session/turn only on the gate and proposal
+		// records; the execution boundary is written by BeginExecution. Filling
+		// it here would let a pre-BeginExecution failure report finalize the
+		// still-active source turn or be rejected after that turn ended.
 		if err := q.InsertOperation(ctx, store.Operation{
 			ID: opID, PrincipalID: handoffProposalPrincipal, MsgID: "handoff-approved:" + gate.ID,
 			RequestHash: gate.SubjectHash, Kind: "dispatch", RunID: runID,
-			SessionID: gate.OwnerSession, TurnID: gate.TurnID, Epoch: ctrl.Epoch,
+			Epoch: ctrl.Epoch,
 			PayloadJSON: string(marshalRaw(map[string]any{
 				"slot": payload.TargetSlot, "objective_ref": objective,
 				"permission_tier": permission, "provider_kind": payload.TargetProvider,

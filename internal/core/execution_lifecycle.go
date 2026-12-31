@@ -351,6 +351,9 @@ func (h *Hub) FinishExecution(ctx context.Context, finish protocol.ExecutionFini
 			if op.Epoch != ctrl.Epoch {
 				return protocol.E(protocol.CodeStaleEpoch, "dispatch operation epoch is stale")
 			}
+			if !operationExecutionStarted(op) {
+				return protocol.E(protocol.CodeStaleEpoch, "dispatch operation has not started")
+			}
 			if op.TurnID != finish.TurnID {
 				return protocol.E(protocol.CodeStaleGeneration, "finish turn does not match its execution")
 			}
@@ -496,17 +499,33 @@ func (h *Hub) storeExecutionMessageDoneTx(
 	return evt, nil
 }
 
+// operationExecutionStarted reports whether a dispatch operation has left the
+// pre-execution states. Only queued/dispatched/pending_human operations may
+// predate BeginExecution; a legacy handoff operation in one of those states can
+// still carry the source gate's session/turn, which is not an execution
+// boundary.
+func operationExecutionStarted(op store.Operation) bool {
+	switch op.State {
+	case "queued", "dispatched", "pending_human":
+		return false
+	default:
+		return true
+	}
+}
+
 // validateFinalReportScopeTx enforces the P1-05 execution boundary for final
 // reports. When OperationID is present the operation must exist, belong to the
 // reported run and carry the current control epoch; when the operation also
 // records a turn, the report may not contradict it and the target session must
-// still be active on that exact turn. It returns the validated operation and
-// the effective session id used for cleanup. Legacy reports without an
-// OperationID, and legacy operations without a recorded turn, skip the new
-// checks while keeping their previous behavior.
+// still be active on that exact turn. A successful report additionally requires
+// a running execution, and a failed report never rewrites an already terminal
+// operation. It returns the validated operation and the effective session id
+// used for cleanup. Legacy reports without an OperationID, and legacy
+// operations without a recorded turn, skip the new checks while keeping their
+// previous behavior.
 func validateFinalReportScopeTx(
 	ctx context.Context, q *store.Queries, ctrlEpoch int64,
-	reportRunID, reportOperationID, reportSessionID, reportTurnID string,
+	reportRunID, reportOperationID, reportSessionID, reportTurnID string, isSuccess bool,
 ) (store.Operation, string, *protocol.Error) {
 	effectiveSessionID := reportSessionID
 	if reportOperationID == "" {
@@ -522,7 +541,13 @@ func validateFinalReportScopeTx(
 	if op.RunID != reportRunID || op.Epoch != ctrlEpoch {
 		return store.Operation{}, effectiveSessionID, protocol.E(protocol.CodeStaleEpoch, "dispatch operation is stale")
 	}
-	if op.TurnID != "" {
+	if isSuccess && op.State != "running" {
+		return store.Operation{}, effectiveSessionID, protocol.E(protocol.CodeStaleGeneration, "success report requires a running execution")
+	}
+	if !isSuccess && (op.State == "completed" || op.State == "failed") {
+		return store.Operation{}, effectiveSessionID, protocol.E(protocol.CodeStaleGeneration, "execution already has a terminal report")
+	}
+	if op.TurnID != "" && operationExecutionStarted(op) {
 		if reportTurnID != "" && reportTurnID != op.TurnID {
 			return store.Operation{}, effectiveSessionID, protocol.E(protocol.CodeStaleGeneration, "final report turn does not match its execution")
 		}
@@ -567,7 +592,7 @@ func (h *Hub) ReportExecutionDone(ctx context.Context, report protocol.RunDoneRe
 			return err
 		}
 		_, effectiveSessionID, pe := validateFinalReportScopeTx(ctx, q, ctrl.Epoch,
-			report.RunID, report.OperationID, report.SessionID, report.TurnID)
+			report.RunID, report.OperationID, report.SessionID, report.TurnID, true)
 		if pe != nil {
 			return pe
 		}
@@ -627,7 +652,7 @@ func (h *Hub) ReportExecutionFailed(ctx context.Context, report protocol.RunFail
 			return err
 		}
 		_, effectiveSessionID, pe := validateFinalReportScopeTx(ctx, q, ctrl.Epoch,
-			report.RunID, report.OperationID, report.SessionID, report.TurnID)
+			report.RunID, report.OperationID, report.SessionID, report.TurnID, false)
 		if pe != nil {
 			return pe
 		}
