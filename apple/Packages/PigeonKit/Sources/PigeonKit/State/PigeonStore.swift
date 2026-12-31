@@ -1790,16 +1790,8 @@ public final class PigeonStore: ObservableObject {
         let key = (providerKind ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !key.isEmpty else { return nil }
         if let direct = engineCatalog[key] { return direct }
-        switch key {
-        case "dsf", "deepseek", "deepseek-flash":
-            return engineCatalog["dsh"]
-        case "m4", "minimax", "minimax-code":
-            return engineCatalog["mcode"]
-        case "antigravity":
-            return engineCatalog["agy"]
-        default:
-            return nil
-        }
+        guard let spec = EngineRegistry.lookup(key) else { return nil }
+        return engineCatalog[spec.id]
     }
 
     /// Upload one image attachment for a mission and return its metadata

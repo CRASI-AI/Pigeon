@@ -260,19 +260,11 @@ public enum HumanPresentation {
     }
 
     public static func quotaProviderDisplayName(_ provider: String) -> String {
-        let value = trimmed(provider)
-        switch value.lowercased() {
-        case "agy", "antigravity":
-            return "Antigravity"
-        case "codex":
-            return "Codex"
-        case "dsf", "dsh", "deepseek", "deepseek-flash":
-            return "DSF"
-        case "m4", "mcode", "minimax", "minimax-code":
-            return "MiniMax"
-        default:
-            return value.isEmpty ? "未知引擎" : value
+        if let spec = EngineRegistry.lookup(provider) {
+            return spec.displayName
         }
+        let value = trimmed(provider)
+        return value.isEmpty ? "未知引擎" : value
     }
 
     // MARK: - Workspace and dispatch presentation

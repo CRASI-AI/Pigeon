@@ -431,31 +431,36 @@ public extension EngineCatalogEntry {
                 options: [], readOnlyHint: "当前引擎沿用默认推理配置"
             )
         }
-        if let selected = selectedModelID?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           !selected.isEmpty,
-           let model = models.first(where: { option in option.id == selected }) {
-            if let efforts = model.efforts {
-                if efforts.isEmpty {
-                    return RoleEffortAvailability(
-                        options: [], readOnlyHint: "所选模型不提供单独推理程度"
-                    )
-                }
-                return RoleEffortAvailability(options: efforts, readOnlyHint: nil)
-            }
-            if provider.lowercased() == "agy", model.defaultEffort == nil {
-                return RoleEffortAvailability(
-                    options: [], readOnlyHint: "所选模型不提供单独推理程度"
-                )
-            }
+        let selected = selectedModelID?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let model = selected.isEmpty
+            ? nil
+            : models.first(where: { option in option.id == selected })
+        let options = EngineRegistry.effortOptions(
+            provider: provider,
+            model: model,
+            defaultEfforts: defaultEfforts
+        )
+        guard options.isEmpty else {
+            return RoleEffortAvailability(options: options, readOnlyHint: nil)
         }
-        let defaults = defaultEfforts ?? []
-        if defaults.isEmpty {
-            return RoleEffortAvailability(
-                options: [], readOnlyHint: "当前引擎沿用默认推理配置"
-            )
-        }
-        return RoleEffortAvailability(options: defaults, readOnlyHint: nil)
+        // The registry owns the Go `omitempty` quirk. To explain why no
+        // choices remain, ask it whether a non-empty engine fallback would
+        // still be suppressed by the selected model: only an explicit empty
+        // `efforts` list (or the agy omitted-efforts case) does that.
+        let modelSuppressesEfforts = model.map { selectedModel in
+            EngineRegistry.effortOptions(
+                provider: provider,
+                model: selectedModel,
+                defaultEfforts: ["__pigeon_engine_default_probe__"]
+            ).isEmpty
+        } ?? false
+        return RoleEffortAvailability(
+            options: [],
+            readOnlyHint: modelSuppressesEfforts
+                ? "所选模型不提供单独推理程度"
+                : "当前引擎沿用默认推理配置"
+        )
     }
 }
 
@@ -788,13 +793,10 @@ public struct DiscoveredProject: Codable, Equatable, Sendable, Identifiable {
     }
 
     public static func providerLabel(_ provider: String) -> String {
-        switch provider.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-        case "agy": return "Antigravity"
-        case "codex": return "Codex"
-        case "dsh": return "DSF"
-        case "mcode": return "MiniMax"
-        default: return provider
+        if let spec = EngineRegistry.lookup(provider) {
+            return spec.displayName
         }
+        return provider
     }
 
     /// Lightweight source badges such as ["Antigravity", "Codex"].

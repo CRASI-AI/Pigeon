@@ -2,29 +2,11 @@ import Foundation
 import Combine
 import SwiftUI
 
-private struct RoleEngineOption: Identifiable {
-    let value: String
-    let label: String
-    var id: String { value }
-}
-
-private let roleEngineOptions: [RoleEngineOption] = [
-    RoleEngineOption(value: "agy", label: "Antigravity"),
-    RoleEngineOption(value: "codex", label: "Codex"),
-    RoleEngineOption(value: "dsf", label: "DSF"),
-    RoleEngineOption(value: "m4", label: "MiniMax"),
-    RoleEngineOption(value: "", label: "不绑定引擎"),
-]
-
-private func roleEngineLabel(_ kind: String?) -> String {
-    let value = (kind ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+func roleEngineLabel(_ kind: String?) -> String {
+    let value = EngineRegistry.normalize(kind)
     if value.isEmpty { return "不绑定引擎" }
-    let known: Set<String> = [
-        "agy", "antigravity", "codex", "dsf", "dsh", "deepseek", "deepseek-flash",
-        "m4", "mcode", "minimax", "minimax-code",
-    ]
-    if known.contains(value) {
-        return HumanPresentation.quotaProviderDisplayName(value)
+    if let spec = EngineRegistry.lookup(value) {
+        return spec.displayName
     }
     return "\(value)（自定义引擎）"
 }
@@ -437,7 +419,14 @@ private struct RoleEditorSheet: View {
         let token = original?.colorToken ?? "blue"
         let normalizedToken = RoleTone(rawValue: token) == nil ? "blue" : token
         let kind = original?.providerKind ?? ""
-        let normalizedKind = kind.lowercased() == "none" ? "" : kind
+        let normalizedKind: String
+        if kind.lowercased() == "none" {
+            normalizedKind = ""
+        } else if EngineRegistry.isKnown(kind) {
+            normalizedKind = EngineRegistry.normalize(kind)
+        } else {
+            normalizedKind = kind
+        }
         let permission = original?.defaultPermission ?? ""
         let validPermissions = ["", "readonly", "workspace", "elevated_once"]
         let normalizedPermission = validPermissions.contains(permission) ? permission : ""
@@ -517,9 +506,10 @@ private struct RoleEditorSheet: View {
     }
 
     private var providerOptions: [RoleEngineOption] {
-        var options = roleEngineOptions
+        var options = EngineRegistry.roleOptions
         let current = providerKind.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !current.isEmpty, !options.contains(where: { option in option.value == current }) {
+        if !current.isEmpty, !EngineRegistry.isKnown(current),
+           !options.contains(where: { option in option.value == current }) {
             options.append(RoleEngineOption(value: current, label: "\(current)（自定义引擎）"))
         }
         return options

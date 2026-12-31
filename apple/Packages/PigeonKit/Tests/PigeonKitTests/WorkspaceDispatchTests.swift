@@ -899,6 +899,7 @@ final class WorkspaceDispatchTests: XCTestCase {
     func testComposerRoutingEngineReadiness() {
         let ready = [
             "codex", "agy", "antigravity", "dsh", "dsf", "mcode", "m4",
+            "minimax", "minimax-code", "deepseek", "deepseek-flash",
             " Codex ", "ANTIGRAVITY", "DSH", "DsF", " MCode ", "M4",
         ]
         for provider in ready {
@@ -909,7 +910,7 @@ final class WorkspaceDispatchTests: XCTestCase {
             XCTAssertTrue(ComposerRouting.isExecutionEngineReady(provider))
         }
         let unavailable: [String?] = [
-            "minimax", "mystery", "", "   ", "unknown", nil,
+            "mystery", "", "   ", "unknown", nil,
         ]
         for provider in unavailable {
             XCTAssertFalse(
