@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"pigeon/internal/engine"
 	"pigeon/internal/protocol"
 )
 
@@ -221,16 +222,7 @@ func NewManager(hub Hub, opts ManagerOptions) *Manager {
 }
 
 func normalizeProviderKind(kind string) string {
-	switch value := strings.ToLower(strings.TrimSpace(kind)); value {
-	case "dsf":
-		return "dsh"
-	case "m4":
-		return "mcode"
-	case "antigravity":
-		return "agy"
-	default:
-		return value
-	}
+	return engine.Normalize(kind)
 }
 
 // Register makes one runner available for dispatch. Registering the same
@@ -784,27 +776,14 @@ func protocolFailure(err error, fallbackCode, fallbackMessage string) (string, s
 
 func unsupportedEngineMessage(kind string) string {
 	normalized := normalizeProviderKind(kind)
-	display := normalized
-	switch normalized {
-	case "dsh":
-		display = "DSF"
-	case "mcode":
-		display = "MiniMax"
-	case "codex":
-		display = "Codex"
-	case "agy":
-		display = "Antigravity"
-	case "":
+	if normalized == "" {
 		return "尚未配置执行引擎，请先为角色绑定引擎"
-	default:
-		display = strings.TrimSpace(kind)
 	}
-	switch normalized {
-	case "dsh", "mcode":
-		return fmt.Sprintf("%s 执行器尚未接入：该引擎将在 Wave 4b-2 接入执行器", display)
-	default:
-		return fmt.Sprintf("%s 执行器尚未接入，请先检查角色引擎配置", display)
+	display := strings.TrimSpace(kind)
+	if spec, ok := engine.Lookup(normalized); ok {
+		display = spec.DisplayName
 	}
+	return fmt.Sprintf("%s 执行器尚未接入，请先检查角色引擎配置", display)
 }
 
 func (m *Manager) renewLease(

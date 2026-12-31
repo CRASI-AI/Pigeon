@@ -28,7 +28,7 @@ type MiniMaxOptions struct {
 	AuthFile   string
 	Endpoint   string
 	Timeout    time.Duration
-	HTTPClient protocol.QuotaHTTPClient
+	HTTPClient QuotaHTTPClient
 }
 
 // MiniMaxProvider reads the local MiniMax Code OAuth record and asks the
@@ -38,7 +38,7 @@ type MiniMaxProvider struct {
 	authFile   string
 	endpoint   string
 	timeout    time.Duration
-	httpClient protocol.QuotaHTTPClient
+	httpClient QuotaHTTPClient
 }
 
 func NewMiniMaxProvider(opts MiniMaxOptions) *MiniMaxProvider {
@@ -97,12 +97,12 @@ func (p *MiniMaxProvider) Snapshot(ctx context.Context) protocol.QuotaSnapshot {
 	cctx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
 	var payload miniMaxRemainsResponse
-	status, err := protocol.FetchQuotaJSON(cctx, p.httpClient, endpoint, accessToken, &payload)
+	status, err := FetchQuotaJSON(cctx, p.httpClient, endpoint, accessToken, &payload)
 	if err != nil {
 		switch {
 		case errors.Is(cctx.Err(), context.DeadlineExceeded), errors.Is(err, context.DeadlineExceeded):
 			base.Note = "minimax coding plan request timed out"
-		case errors.Is(err, protocol.ErrQuotaInvalidJSON):
+		case errors.Is(err, ErrQuotaInvalidJSON):
 			base.Note = "minimax coding plan response was not valid JSON"
 		default:
 			base.Note = "minimax coding plan request failed"

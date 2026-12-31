@@ -1,13 +1,7 @@
 import SwiftUI
 
-private func canonicalBindEngine(_ raw: String?) -> String {
-    let value = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    switch value {
-    case "dsf", "dsh": return "dsh"
-    case "m4", "mcode": return "mcode"
-    case "antigravity": return "agy"
-    default: return value
-    }
+func canonicalBindEngine(_ raw: String?) -> String {
+    EngineRegistry.normalize(raw)
 }
 
 private func bindEngineDisplayName(_ raw: String?) -> String {
@@ -16,15 +10,13 @@ private func bindEngineDisplayName(_ raw: String?) -> String {
     return HumanPresentation.quotaProviderDisplayName(value)
 }
 
-private func bindEngineToolName(_ raw: String?) -> String {
-    switch canonicalBindEngine(raw) {
-    case "agy": return "Antigravity CLI"
-    case "codex": return "Codex CLI"
-    case "dsh": return "DSF (dsh)"
-    case "mcode": return "MiniMax (mcode)"
-    case "": return "未绑定引擎"
-    default: return bindEngineDisplayName(raw)
+func bindEngineToolName(_ raw: String?) -> String {
+    let normalized = canonicalBindEngine(raw)
+    if normalized.isEmpty { return "未绑定引擎" }
+    if let spec = EngineRegistry.lookup(normalized) {
+        return spec.toolName
     }
+    return bindEngineDisplayName(raw)
 }
 
 private func shortNativeSessionID(_ raw: String?) -> String {

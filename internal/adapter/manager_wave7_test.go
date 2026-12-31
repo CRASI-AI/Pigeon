@@ -431,3 +431,71 @@ func TestManagerResolvesAntigravityAliasToAgyRunner(t *testing.T) {
 		t.Fatalf("unsupported antigravity failure = %+v", missing.failed[0])
 	}
 }
+
+// --- Wave 7b: shared engine registry aliases --------------------------------
+
+func TestManagerResolvesAllRegistryAliases(t *testing.T) {
+	hub := newFakeHub(baseBinding(t))
+	manager := NewManager(hub, ManagerOptions{ProgressEvery: time.Hour})
+	agy := NewAgyRunner("agy")
+	codex := NewCodexRunner("codex")
+	dsh := NewDSHRunner("dsh")
+	mcode := NewMCodeRunner("mcode")
+	manager.Register(agy)
+	manager.Register(codex)
+	manager.Register(dsh)
+	manager.Register(mcode)
+
+	cases := []struct {
+		kind string
+		want Runner
+	}{
+		{"agy", agy}, {"antigravity", agy}, {"Antigravity", agy}, {" ANTIGRAVITY ", agy},
+		{"codex", codex}, {" Codex ", codex},
+		{"dsh", dsh}, {"dsf", dsh}, {"DSF", dsh}, {"deepseek", dsh}, {"deepseek-flash", dsh},
+		{" DeepSeek-Flash ", dsh},
+		{"mcode", mcode}, {"m4", mcode}, {"M4", mcode}, {"minimax", mcode},
+		{"minimax-code", mcode}, {" MiniMax-Code ", mcode},
+	}
+	for _, tc := range cases {
+		got, ok := manager.runner(tc.kind)
+		if !ok || got != tc.want {
+			t.Fatalf("manager.runner(%q) = %v ok=%v, want registered runner", tc.kind, got, ok)
+		}
+	}
+	if got, ok := manager.runner("unknown-engine"); ok || got != nil {
+		t.Fatalf("manager.runner(unknown-engine) = %v ok=%v, want no runner", got, ok)
+	}
+}
+
+func TestUnsupportedEngineMessageUsesRegistryDisplayName(t *testing.T) {
+	cases := []struct {
+		kind string
+		want string
+	}{
+		{"", "尚未配置执行引擎，请先为角色绑定引擎"},
+		{"   ", "尚未配置执行引擎，请先为角色绑定引擎"},
+		{"agy", "Antigravity 执行器尚未接入，请先检查角色引擎配置"},
+		{"antigravity", "Antigravity 执行器尚未接入，请先检查角色引擎配置"},
+		{"codex", "Codex 执行器尚未接入，请先检查角色引擎配置"},
+		{"dsh", "DSF 执行器尚未接入，请先检查角色引擎配置"},
+		{"dsf", "DSF 执行器尚未接入，请先检查角色引擎配置"},
+		{"deepseek", "DSF 执行器尚未接入，请先检查角色引擎配置"},
+		{"deepseek-flash", "DSF 执行器尚未接入，请先检查角色引擎配置"},
+		{"mcode", "MiniMax 执行器尚未接入，请先检查角色引擎配置"},
+		{"m4", "MiniMax 执行器尚未接入，请先检查角色引擎配置"},
+		{"minimax", "MiniMax 执行器尚未接入，请先检查角色引擎配置"},
+		{"minimax-code", "MiniMax 执行器尚未接入，请先检查角色引擎配置"},
+		{"custom-engine", "custom-engine 执行器尚未接入，请先检查角色引擎配置"},
+		{"  custom-engine  ", "custom-engine 执行器尚未接入，请先检查角色引擎配置"},
+	}
+	for _, tc := range cases {
+		got := unsupportedEngineMessage(tc.kind)
+		if got != tc.want {
+			t.Errorf("unsupportedEngineMessage(%q) = %q, want %q", tc.kind, got, tc.want)
+		}
+		if strings.Contains(got, "Wave 4b-2") {
+			t.Errorf("unsupportedEngineMessage(%q) still mentions the obsolete Wave 4b-2 claim: %q", tc.kind, got)
+		}
+	}
+}

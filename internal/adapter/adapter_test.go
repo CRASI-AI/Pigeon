@@ -2269,7 +2269,8 @@ func TestManagerReportsUnsupportedEngineIntoChat(t *testing.T) {
 	hub.mu.Lock()
 	defer hub.mu.Unlock()
 	if hub.failed[0].Code != "ENGINE_NOT_READY" ||
-		!strings.Contains(hub.failed[0].Message, "该引擎将在 Wave 4b-2 接入执行器") {
+		!strings.Contains(hub.failed[0].Message, "DSF 执行器尚未接入") ||
+		strings.Contains(hub.failed[0].Message, "Wave 4b-2") {
 		t.Fatalf("failure report = %+v", hub.failed[0])
 	}
 }

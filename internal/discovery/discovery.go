@@ -25,6 +25,7 @@ import (
 
 	_ "modernc.org/sqlite"
 
+	"pigeon/internal/engine"
 	"pigeon/internal/protocol"
 )
 
@@ -1027,15 +1028,41 @@ func newWorkspaceMatcher(binding protocol.WorkspaceBinding) workspaceMatcher {
 		roots = append(roots, canonical)
 	}
 	hints := make(map[string]string, len(binding.ProviderHints))
-	for k, v := range binding.ProviderHints {
-		hints[strings.ToLower(strings.TrimSpace(k))] = strings.TrimSpace(v)
+	keys := make([]string, 0, len(binding.ProviderHints))
+	for k := range binding.ProviderHints {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		v := binding.ProviderHints[k]
+		key := strings.ToLower(strings.TrimSpace(k))
+		canonical := engine.Normalize(key)
+		if canonical == "" {
+			continue
+		}
+		value := strings.TrimSpace(v)
+		existing, exists := hints[canonical]
+		if key == canonical {
+			// A canonical hint key always wins unless it is empty and an alias
+			// already supplied a value.
+			if existing == "" || value != "" {
+				hints[canonical] = value
+			}
+			continue
+		}
+		// Alias keys collapse onto the canonical ID. Deterministic key order
+		// makes conflicting aliases reproducible; a non-empty value wins over
+		// an empty one.
+		if !exists || (existing == "" && value != "") {
+			hints[canonical] = value
+		}
 	}
 	return workspaceMatcher{roots: roots, hints: hints}
 }
 
 func (m workspaceMatcher) hint(keys ...string) string {
 	for _, key := range keys {
-		if value := strings.TrimSpace(m.hints[strings.ToLower(key)]); value != "" {
+		if value := strings.TrimSpace(m.hints[engine.Normalize(key)]); value != "" {
 			return value
 		}
 	}
@@ -1965,7 +1992,7 @@ func (s *Scanner) discoverMCode(ctx context.Context, match workspaceMatcher) []p
 		mod time.Time
 	}
 	items := make([]item, 0)
-	hint := match.hint("mcode", "m4")
+	hint := match.hint("mcode")
 	for rows.Next() {
 		if ctx.Err() != nil {
 			break

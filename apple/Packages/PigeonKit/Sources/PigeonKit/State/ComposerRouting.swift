@@ -46,18 +46,11 @@ enum ComposerRouting {
     static let engineNotReadyCapsuleHint =
         "该角色引擎暂未接入执行器"
 
-    /// Codex, Antigravity, DSF/DSH and MiniMax/MCode all have downlink
-    /// executors. Unknown or missing engines stay disabled.
+    /// Readiness comes from the shared engine registry: any canonical engine
+    /// or legacy alias whose spec can execute is ready. Unknown or missing
+    /// engines stay disabled.
     static func isExecutionEngineReady(_ providerKind: String?) -> Bool {
-        let value = (providerKind ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        switch value {
-        case "codex", "agy", "antigravity", "dsh", "dsf", "mcode", "m4":
-            return true
-        default:
-            return false
-        }
+        EngineRegistry.isExecutionReady(providerKind)
     }
 
     /// Resolve an explicit leading @mention before falling back to the target

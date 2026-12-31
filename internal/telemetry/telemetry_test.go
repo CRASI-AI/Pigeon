@@ -959,3 +959,77 @@ func TestSessionRefNormalizationHandlesUppercaseSuffixes(t *testing.T) {
 		t.Fatalf("uppercase-suffixed candidate filter = %+v, want only %q", got, candidates[0].path)
 	}
 }
+
+func TestCanonicalTelemetryProviderUnifiesAllEngineAliases(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{"agy", "agy"},
+		{"antigravity", "agy"},
+		{" ANTIGRAVITY ", "agy"},
+		{"codex", "codex"},
+		{" Codex ", "codex"},
+		{"dsh", "dsh"},
+		{"dsf", "dsh"},
+		{"deepseek", "dsh"},
+		{"deepseek-flash", "dsh"},
+		{" DeepSeek-Flash ", "dsh"},
+		{"mcode", "mcode"},
+		{"m4", "mcode"},
+		{"minimax", "mcode"},
+		{"minimax-code", "mcode"},
+		{" MiniMax-Code ", "mcode"},
+		{"unknown-engine", "unknown-engine"},
+		{"  Unknown-Engine  ", "unknown-engine"},
+		{"", ""},
+		{"   ", ""},
+	}
+	for _, tc := range cases {
+		if got := canonicalTelemetryProvider(tc.raw); got != tc.want {
+			t.Errorf("canonicalTelemetryProvider(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+}
+
+func TestAggregatorSnapshotForSessionUnifiesEngineAliases(t *testing.T) {
+	agyProvider := &scopedTelemetryFixture{}
+	dshProvider := &scopedTelemetryFixture{}
+	mcodeProvider := &scopedTelemetryFixture{}
+	agg := NewAggregator([]Entry{
+		{Slot: "orchestrator", ProviderName: "agy", Provider: agyProvider},
+		{Slot: "executor", ProviderName: "dsh", Provider: dshProvider},
+		{Slot: "mapper", ProviderName: "mcode", Provider: mcodeProvider},
+	}, AggregatorOptions{Timeout: time.Second, TTL: time.Minute, RefreshEvery: time.Hour})
+	cases := []struct {
+		provider string
+		wantSlot string
+		wantProv *scopedTelemetryFixture
+	}{
+		{"antigravity", "orchestrator", agyProvider},
+		{"dsf", "executor", dshProvider},
+		{"deepseek", "executor", dshProvider},
+		{"deepseek-flash", "executor", dshProvider},
+		{"m4", "mapper", mcodeProvider},
+		{"minimax", "mapper", mcodeProvider},
+		{"minimax-code", "mapper", mcodeProvider},
+	}
+	for _, tc := range cases {
+		before := tc.wantProv.calls
+		snap, ok := agg.SnapshotForSession(context.Background(), tc.provider, "session-alias")
+		if !ok {
+			t.Errorf("SnapshotForSession(%q) did not resolve to a canonical entry", tc.provider)
+			continue
+		}
+		if snap.Slot != tc.wantSlot {
+			t.Errorf("SnapshotForSession(%q) slot = %q, want %q", tc.provider, snap.Slot, tc.wantSlot)
+		}
+		if tc.wantProv.calls != before+1 {
+			t.Errorf("SnapshotForSession(%q) calls = %d, want %d", tc.provider, tc.wantProv.calls, before+1)
+		}
+	}
+	if agyProvider.calls != 1 || dshProvider.calls != 3 || mcodeProvider.calls != 3 {
+		t.Fatalf("scoped provider calls = agy:%d dsh:%d mcode:%d, want 1/3/3",
+			agyProvider.calls, dshProvider.calls, mcodeProvider.calls)
+	}
+}
