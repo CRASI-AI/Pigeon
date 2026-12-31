@@ -196,18 +196,17 @@ External execution binary overrides: --codex-bin, --agy-bin, --dsh-bin and
 		obs.Wait()
 	}
 	defer stopObserver()
-	reloadCtx, triggerReload := context.WithCancel(context.Background())
-	defer triggerReload()
+	// Both admin reload and signal-driven exit request the same in-flight drain
+	// through this coordinator. Reload keeps the 400ms response grace; the
+	// signal path drains without adding delay before transport shutdown.
+	shutdownCoord := newShutdownCoordinator(runnerManager, 400*time.Millisecond)
 	srv, err := uds.ListenWithLock(abs, lock, hub, logger)
 	if err != nil {
 		_ = st.Close()
 		return err
 	}
 	srv.SetReloadHandler(func(context.Context) (any, error) {
-		active, already := runnerManager.RequestDrain(func() {
-			time.Sleep(400 * time.Millisecond)
-			triggerReload()
-		})
+		active, already := shutdownCoord.RequestReload()
 		return protocol.AdminReloadResult{
 			Scheduled: true, AlreadyScheduled: already, ActiveRuns: active,
 		}, nil
@@ -216,9 +215,10 @@ External execution binary overrides: --codex-bin, --agy-bin, --dsh-bin and
 	logger.Printf("serving socket=%s db=%s epoch=%d stopped=%v recovered=%+v", srv.SocketPath(), st.Path(), ctrl.Epoch, ctrl.Stopped, recovery)
 
 	var (
-		apiSrv    *api.Server
-		apiDone   chan struct{}
-		quotaStop context.CancelFunc
+		apiSrv      *api.Server
+		apiDone     chan struct{}
+		quotaStop   context.CancelFunc
+		roleRefresh *roleRefreshCoalescer
 	)
 	if *httpAddr != "" {
 		qctx, qcancel := context.WithCancel(context.Background())
@@ -240,7 +240,7 @@ External execution binary overrides: --codex-bin, --agy-bin, --dsh-bin and
 			telemetry.AggregatorOptions{},
 		)
 		telAgg.Start(qctx)
-		hub.SetRolesChangedHook(func() {
+		roleRefresh = newRoleRefreshCoalescer(func() {
 			current, err := hub.ListRoles(context.Background())
 			if err != nil {
 				logger.Printf("reload roles for quota: %v", err)
@@ -249,11 +249,17 @@ External execution binary overrides: --codex-bin, --agy-bin, --dsh-bin and
 			agg.Reconfigure(buildQuotaEntriesFromRoles(current, *agyProxy, *codexSessionsDir))
 			telAgg.Reconfigure(buildTelemetryEntriesFromRoles(current, *agyBrainDir, *codexSessionsDir, *dshSessionsDir, *mcodeSessionsDir, *mcodeConfigFile))
 		})
+		// The Hub fires role-change hooks from per-trigger goroutines. Trigger
+		// only records work and returns immediately; the coalescer serializes
+		// rebuilds so a slow callback cannot overwrite newer roles, and a burst
+		// of upsert_role/delete_role events collapses to one follow-up pass.
+		hub.SetRolesChangedHook(func() { roleRefresh.Trigger() })
 		apiSrv, err = api.Listen(*httpAddr, hub, api.Options{
 			Quota: agg, Telemetry: telAgg, Discovery: scanner, Catalog: catalogProvider,
 			Observer: obs, Logger: logger,
 		})
 		if err != nil {
+			roleRefresh.Close()
 			qcancel()
 			_ = srv.Close()
 			_ = st.Close()
@@ -288,6 +294,9 @@ External execution binary overrides: --codex-bin, --agy-bin, --dsh-bin and
 			},
 		})
 		if aerr != nil {
+			if roleRefresh != nil {
+				roleRefresh.Close()
+			}
 			if quotaStop != nil {
 				quotaStop()
 			}
@@ -310,26 +319,27 @@ External execution binary overrides: --codex-bin, --agy-bin, --dsh-bin and
 	shutdownDone := make(chan struct{})
 	go func() {
 		defer close(shutdownDone)
-		select {
-		case <-sigCtx.Done():
-		case <-reloadCtx.Done():
-		}
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-		defer cancel()
-		if apiSrv != nil {
-			if err := apiSrv.Shutdown(shutdownCtx); err != nil {
-				logger.Printf("http api shutdown: %v", err)
+		runShutdown(sigCtx, shutdownCoord, func(shutdownCtx context.Context) {
+			if apiSrv != nil {
+				if err := apiSrv.Shutdown(shutdownCtx); err != nil {
+					logger.Printf("http api shutdown: %v", err)
+				}
 			}
-		}
-		if err := srv.Shutdown(shutdownCtx); err != nil {
-			logger.Printf("shutdown: %v", err)
-		}
+			if err := srv.Shutdown(shutdownCtx); err != nil {
+				logger.Printf("shutdown: %v", err)
+			}
+		})
 	}()
 	serveErr := srv.Serve()
+	// An early Serve return must still unblock the shutdown goroutine: stop
+	// cancels sigCtx, which routes the exit through the same drain path.
 	stop()
 	<-shutdownDone
 	if apiDone != nil {
 		<-apiDone
+	}
+	if roleRefresh != nil {
+		roleRefresh.Close()
 	}
 	if quotaStop != nil {
 		quotaStop()
