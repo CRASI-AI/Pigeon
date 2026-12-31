@@ -1,0 +1,150 @@
+{
+  "schema": "pigeon.report_done.contract_fixtures.v1",
+  "max_images": 4,
+  "max_image_bytes": 10485760,
+  "max_command_text_bytes": 32768,
+  "max_proposal_count": 3,
+  "new_format": [
+    {
+      "id": "local_dispatch_done",
+      "body": {
+        "kind": "done",
+        "outcome": "任务已完成，产物已归档到任务记录。",
+        "artifact_ids": ["art_contract_local_01"],
+        "outcome_status": "done",
+        "origin": "local_dispatch"
+      },
+      "expect": {
+        "is_failure": false,
+        "is_external_sync": false,
+        "is_truncated": false,
+        "push_outcome_status": "done"
+      }
+    },
+    {
+      "id": "local_dispatch_failed",
+      "body": {
+        "kind": "done",
+        "outcome": "执行失败：任务执行未完成，请核对任务进度后重试。",
+        "artifact_ids": [],
+        "outcome_status": "failed",
+        "origin": "local_dispatch"
+      },
+      "expect": {
+        "is_failure": true,
+        "is_external_sync": false,
+        "is_truncated": false,
+        "push_outcome_status": "failed"
+      }
+    },
+    {
+      "id": "external_sync_done_truncated",
+      "body": {
+        "kind": "done",
+        "outcome": "【外部会话同步】\n已完成外部会话同步；只读产物已登记，详情请在任务产物中查看。",
+        "artifact_ids": ["art_contract_external_01"],
+        "outcome_status": "done",
+        "origin": "external_sync",
+        "truncated": true
+      },
+      "expect": {
+        "is_failure": false,
+        "is_external_sync": true,
+        "is_truncated": true,
+        "push_outcome_status": "external_sync"
+      }
+    },
+    {
+      "id": "recovery_interrupted",
+      "body": {
+        "kind": "done",
+        "outcome": "服务已重启，上一条在途执行已中断；请核对进度或按需重新派发。",
+        "artifact_ids": [],
+        "outcome_status": "interrupted",
+        "origin": "recovery"
+      },
+      "expect": {
+        "is_failure": true,
+        "is_external_sync": false,
+        "is_truncated": false,
+        "push_outcome_status": "failed"
+      }
+    },
+    {
+      "id": "mcp_report_done",
+      "body": {
+        "kind": "done",
+        "outcome": "MCP 上报：任务已完成，结果已记录。",
+        "artifact_ids": [],
+        "outcome_status": "done",
+        "origin": "mcp_report"
+      },
+      "expect": {
+        "is_failure": false,
+        "is_external_sync": false,
+        "is_truncated": false,
+        "push_outcome_status": "done"
+      }
+    },
+    {
+      "id": "admin_report_done",
+      "body": {
+        "kind": "done",
+        "outcome": "管理端上报：任务已完成，结果已记录。",
+        "artifact_ids": [],
+        "outcome_status": "done",
+        "origin": "admin_report"
+      },
+      "expect": {
+        "is_failure": false,
+        "is_external_sync": false,
+        "is_truncated": false,
+        "push_outcome_status": "done"
+      }
+    }
+  ],
+  "legacy_format": [
+    {
+      "id": "legacy_done",
+      "body": {
+        "kind": "done",
+        "outcome": "任务已完成，产物已归档到任务记录。",
+        "artifact_ids": ["art_contract_legacy_01"]
+      },
+      "expect": {
+        "is_failure": false,
+        "is_external_sync": false,
+        "is_truncated": false,
+        "push_outcome_status": "done"
+      }
+    },
+    {
+      "id": "legacy_failed",
+      "body": {
+        "kind": "done",
+        "outcome": "执行失败：任务执行未完成，请核对任务进度后重试。",
+        "artifact_ids": []
+      },
+      "expect": {
+        "is_failure": true,
+        "is_external_sync": false,
+        "is_truncated": false,
+        "push_outcome_status": "failed"
+      }
+    },
+    {
+      "id": "legacy_external_sync",
+      "body": {
+        "kind": "done",
+        "outcome": "【外部会话同步】\n已完成外部会话同步，只读产物已登记。",
+        "artifact_ids": ["art_contract_legacy_external_01"]
+      },
+      "expect": {
+        "is_failure": false,
+        "is_external_sync": true,
+        "is_truncated": false,
+        "push_outcome_status": "external_sync"
+      }
+    }
+  ]
+}

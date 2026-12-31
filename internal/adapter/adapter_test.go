@@ -2593,6 +2593,9 @@ func TestManagerLeasesRenewsReleasesAndWritesLongOutputArtifact(t *testing.T) {
 	if len(report.ArtifactIDs) != 2 {
 		t.Fatalf("artifact ids = %v, want explicit + long-output artifacts", report.ArtifactIDs)
 	}
+	if !report.Truncated {
+		t.Fatal("long output run must set RunDoneReport.Truncated")
+	}
 	if len(hub.artifacts) != 2 || string(hub.artifacts[1].Data) != longSummary ||
 		hub.artifacts[1].MediaType != "text/markdown" ||
 		hub.artifacts[1].Name != executionOutputArtifactName {
@@ -2646,6 +2649,9 @@ func TestManagerInlinesMediumReplyWithoutArtifact(t *testing.T) {
 	}
 	if len(report.ArtifactIDs) != 0 || len(hub.artifacts) != 0 {
 		t.Fatalf("medium reply artifacts = ids:%+v stored:%+v, want none", report.ArtifactIDs, hub.artifacts)
+	}
+	if report.Truncated {
+		t.Fatal("medium reply run must not set RunDoneReport.Truncated")
 	}
 	if strings.Contains(report.Summary, "全文见只读产物卡") {
 		t.Fatal("medium reply was unexpectedly marked as artifact overflow")
