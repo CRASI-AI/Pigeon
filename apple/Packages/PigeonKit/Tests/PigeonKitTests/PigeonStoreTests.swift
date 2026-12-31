@@ -1743,6 +1743,410 @@ final class PigeonStoreTests: XCTestCase {
         continuation.finish()
         store.unpairLocal()
     }
+
+    // MARK: Wave 7d refresh arbitration (store wiring)
+
+    /// Two concurrent `refreshMissionMessages` calls coalesce onto one fetch.
+    /// The second demand arrives while the first fetch is suspended, so the
+    /// first completion must NOT clear pending; the completion loop must issue
+    /// a follow-up fetch whose response becomes the final history.
+    func testConcurrentRefreshMissionMessagesCoalescesAndKeepsPendingForFollowUp() async throws {
+        let http = FakeHTTPTransport()
+        http.snapshotHandler = { Fixtures.snapshot() }
+        let suspended = SuspendedFetch<MessageList>()
+        var suspendRefreshes = false
+        http.messagesHandler = { _, _ in
+            if suspendRefreshes {
+                return try await suspended.fetch()
+            }
+            return Fixtures.emptyMessageList()
+        }
+        http.eventsHandler = { after, _ in Fixtures.emptyEvents(after: after) }
+        http.quotasHandler = { Fixtures.emptyQuotaList() }
+        let ws = FakeWSStreaming()
+        let (stream, continuation) = AsyncThrowingStream<PigeonWSFrame, Error>.makeStream()
+        continuation.yield(helloFrame())
+        ws.queued = [stream]
+        let store = PigeonStore(
+            http: http, ws: ws,
+            tokenStore: InMemoryTokenStore(initial: "token-concurrent-refresh"),
+            profileStore: InMemoryProfileStore(baseURL: baseURL, device: device())
+        )
+
+        await store.restore()
+        let loaded = await waitFor {
+            store.connectionState == .online && store.hasLoadedMessages(for: "mis_alpha")
+        }
+        XCTAssertTrue(loaded)
+        XCTAssertEqual(http.messageCalls, 1)
+        suspendRefreshes = true
+
+        let firstHistory = Fixtures.decode(MessageList.self, """
+        {"v":"0.1","stream_id":"stream-alpha","mission_id":"mis_alpha","limit":100,
+         "high_water":43,"has_more":false,
+         "messages":[
+           {"id":"msg_refresh_first","mission_id":"mis_alpha","author_id":"actor-executor",
+            "kind":"report.progress","body":{"kind":"progress","phase":"build","text":"first"},
+            "created_at":"2026-12-25T08:00:20Z"}
+         ]}
+        """)
+        let secondHistory = Fixtures.decode(MessageList.self, """
+        {"v":"0.1","stream_id":"stream-alpha","mission_id":"mis_alpha","limit":100,
+         "high_water":43,"has_more":false,
+         "messages":[
+           {"id":"msg_refresh_first","mission_id":"mis_alpha","author_id":"actor-executor",
+            "kind":"report.progress","body":{"kind":"progress","phase":"build","text":"first"},
+            "created_at":"2026-12-25T08:00:20Z"},
+           {"id":"msg_refresh_second","mission_id":"mis_alpha","author_id":"actor-executor",
+            "kind":"report.progress","body":{"kind":"progress","phase":"review","text":"second"},
+            "created_at":"2026-12-25T08:00:21Z"}
+         ]}
+        """)
+
+        let firstRefresh = Task { await store.refreshMissionMessages(missionID: "mis_alpha") }
+        let secondRefresh = Task { await store.refreshMissionMessages(missionID: "mis_alpha") }
+
+        let firstSuspended = await waitFor {
+            suspended.pendingCount == 1 && http.messageCalls == 2
+        }
+        XCTAssertTrue(firstSuspended)
+        // The second refresh coalesces onto the in-flight request: no parallel
+        // fetch is started while the first read is suspended.
+        try await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertEqual(http.messageCalls, 2)
+        XCTAssertEqual(suspended.pendingCount, 1)
+
+        suspended.resumeNext(with: firstHistory)
+        // The first response applied, but the newer demand keeps pending set so
+        // a follow-up fetch must start.
+        let followUpStarted = await waitFor {
+            suspended.pendingCount == 1 && http.messageCalls == 3
+        }
+        XCTAssertTrue(
+            followUpStarted,
+            "pending was mis-cleared after the first completion; calls=\(http.messageCalls)"
+        )
+        XCTAssertTrue(store.messages(for: "mis_alpha").contains { $0.id == "msg_refresh_first" })
+        XCTAssertFalse(store.messages(for: "mis_alpha").contains { $0.id == "msg_refresh_second" })
+
+        suspended.resumeNext(with: secondHistory)
+        await firstRefresh.value
+        await secondRefresh.value
+        let settled = await waitFor {
+            store.messages(for: "mis_alpha").map(\.id) == ["msg_refresh_first", "msg_refresh_second"] &&
+                !store.isLoadingMessages(for: "mis_alpha")
+        }
+        XCTAssertTrue(settled)
+        XCTAssertEqual(http.messageCalls, 3)
+        XCTAssertTrue(store.hasLoadedMessages(for: "mis_alpha"))
+
+        continuation.finish()
+        store.unpairLocal()
+    }
+
+    /// A message refresh response that arrives after unpair/reset must be
+    /// rejected as stale and must never repopulate the cleared store.
+    func testLateMessageResponseAfterUnpairIsRejected() async throws {
+        let http = FakeHTTPTransport()
+        http.snapshotHandler = { Fixtures.snapshot() }
+        let suspended = SuspendedFetch<MessageList>()
+        var suspendRefreshes = false
+        http.messagesHandler = { _, _ in
+            if suspendRefreshes {
+                return try await suspended.fetch()
+            }
+            return Fixtures.emptyMessageList()
+        }
+        http.eventsHandler = { after, _ in Fixtures.emptyEvents(after: after) }
+        http.quotasHandler = { Fixtures.emptyQuotaList() }
+        let ws = FakeWSStreaming()
+        let (stream, continuation) = AsyncThrowingStream<PigeonWSFrame, Error>.makeStream()
+        continuation.yield(helloFrame())
+        ws.queued = [stream]
+        let store = PigeonStore(
+            http: http, ws: ws,
+            tokenStore: InMemoryTokenStore(initial: "token-late-refresh"),
+            profileStore: InMemoryProfileStore(baseURL: baseURL, device: device())
+        )
+
+        await store.restore()
+        let loaded = await waitFor {
+            store.connectionState == .online && store.hasLoadedMessages(for: "mis_alpha")
+        }
+        XCTAssertTrue(loaded)
+        suspendRefreshes = true
+
+        let refresh = Task { await store.refreshMissionMessages(missionID: "mis_alpha") }
+        let inFlight = await waitFor { suspended.pendingCount == 1 && http.messageCalls == 2 }
+        XCTAssertTrue(inFlight)
+
+        // Unpairing resets the refresh arbiter and the sync generation while
+        // the old HTTP read is still suspended.
+        store.unpairLocal()
+        XCTAssertEqual(store.connectionState, .unpaired)
+        XCTAssertNil(store.state.control)
+
+        let lateHistory = Fixtures.decode(MessageList.self, """
+        {"v":"0.1","stream_id":"stream-alpha","mission_id":"mis_alpha","limit":100,
+         "high_water":43,"has_more":false,
+         "messages":[
+           {"id":"msg_late","mission_id":"mis_alpha","author_id":"actor-executor",
+            "kind":"report.progress","body":{"kind":"progress","phase":"build","text":"late"},
+            "created_at":"2026-12-25T08:00:20Z"}
+         ]}
+        """)
+        suspended.resumeNext(with: lateHistory)
+        await refresh.value
+        try await Task.sleep(nanoseconds: 100_000_000)
+
+        XCTAssertTrue(
+            store.messages(for: "mis_alpha").isEmpty,
+            "late response from before unpair must be dropped"
+        )
+        XCTAssertTrue(store.state.messagesByMission.isEmpty)
+        XCTAssertFalse(store.hasLoadedMessages(for: "mis_alpha"))
+        XCTAssertFalse(store.isLoadingMessages(for: "mis_alpha"))
+        XCTAssertEqual(http.messageCalls, 2)
+
+        continuation.finish()
+    }
+
+    /// A snapshot refresh demand registered (by a WS event) while a STALE_REV
+    /// direct snapshot load is suspended must coalesce behind the in-flight
+    /// load, survive its older completion, and trigger a follow-up fetch whose
+    /// response becomes the final state. The older snapshot never wins.
+    func testSnapshotRefreshRequestedDuringDirectLoadGetsFollowUpAndLatestSnapshotWins() async throws {
+        var oldSnapshot = Fixtures.snapshot()
+        oldSnapshot.roles = [makeRole(displayName: "旧名", rev: 1)]
+        let newerSnapshot: PigeonSnapshot = {
+            var snapshot = Fixtures.decode(
+                PigeonSnapshot.self,
+                Fixtures.snapshotJSON.replacingOccurrences(
+                    of: "\"high_water\": 42", with: "\"high_water\": 43"
+                )
+            )
+            snapshot.roles = [makeRole(displayName: "新名", rev: 2)]
+            return snapshot
+        }()
+        let suspended = SuspendedFetch<PigeonSnapshot>()
+        var suspendSnapshots = false
+        let http = FakeHTTPTransport()
+        http.snapshotHandler = {
+            if suspendSnapshots {
+                return try await suspended.fetch()
+            }
+            return Fixtures.snapshot()
+        }
+        http.messagesHandler = { _, _ in Fixtures.emptyMessageList() }
+        http.eventsHandler = { after, _ in Fixtures.emptyEvents(after: after) }
+        http.quotasHandler = { Fixtures.emptyQuotaList() }
+        http.commandHandler = { command in
+            XCTAssertEqual(command.action, CommandAction.decide)
+            throw PigeonClientError.http(
+                status: 409, code: "STALE_REV", message: "gate revision is stale"
+            )
+        }
+        let ws = FakeWSStreaming()
+        let (stream, continuation) = AsyncThrowingStream<PigeonWSFrame, Error>.makeStream()
+        continuation.yield(helloFrame())
+        ws.queued = [stream]
+        let store = PigeonStore(
+            http: http, ws: ws,
+            tokenStore: InMemoryTokenStore(initial: "token-snapshot-followup"),
+            profileStore: InMemoryProfileStore(baseURL: baseURL, device: device())
+        )
+
+        await store.restore()
+        let online = await waitFor { store.connectionState == .online }
+        XCTAssertTrue(online)
+        XCTAssertEqual(http.snapshotCalls, 1)
+        XCTAssertTrue(store.roles.isEmpty)
+
+        suspendSnapshots = true
+        let decided = await store.decide(gateID: "gate_1", decision: .approve)
+        XCTAssertFalse(decided)
+        let directLoadInFlight = await waitFor {
+            http.snapshotCalls == 2 && suspended.pendingCount == 1
+        }
+        XCTAssertTrue(directLoadInFlight)
+
+        // A WS event asks for a snapshot refresh while the STALE_REV direct
+        // load is still suspended.
+        let gateChanged = Fixtures.wsFrame("""
+        {"type":"events","v":"0.1","stream_id":"stream-alpha","after":42,"high_water":43,
+         "events":[
+           {"seq":43,"mission_id":"mis_alpha","kind":"gate.changed","entity_ref":"gate_1","entity_rev":3,
+            "projection":{"gate_id":"gate_1","mission_id":"mis_alpha","run_id":"run_1","kind":"plan",
+             "state":"invalidated","rev":3,"blocked":false,"subject":"subject-alpha",
+             "expires_at":"2026-12-26T08:00:00Z","question":"Approve plan?","options":["yes","no"],
+             "proposal_ref":"art_alpha","reason":"Plan gate","decision":"","reply_text":"","selected_option":""},
+            "at":"2026-12-25T08:00:10Z"}
+         ]}
+        """)
+        continuation.yield(gateChanged)
+        let eventApplied = await waitFor {
+            store.state.gates["gate_1"]?.state == "invalidated" && store.state.highWater == 43
+        }
+        XCTAssertTrue(eventApplied)
+        XCTAssertEqual(store.state.cursor, 43)
+        try await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertEqual(
+            http.snapshotCalls, 2,
+            "refresh demand must coalesce behind the in-flight direct load"
+        )
+
+        // The older suspended direct load completes; it applies once, then the
+        // coordinator forces a follow-up refresh for the newer demand.
+        suspended.resumeNext(with: oldSnapshot)
+        let followUp = await waitFor {
+            http.snapshotCalls == 3 && suspended.pendingCount == 1
+        }
+        XCTAssertTrue(followUp, "pending snapshot demand was mis-cleared")
+        XCTAssertEqual(store.roles.first?.displayName, "旧名")
+        XCTAssertEqual(store.roles.first?.rev, 1)
+
+        suspended.resumeNext(with: newerSnapshot)
+        let latest = await waitFor {
+            store.roles.first?.displayName == "新名" && store.roles.first?.rev == 2
+        }
+        XCTAssertTrue(latest)
+        // The follow-up snapshot never moves the applied event cursor.
+        XCTAssertEqual(store.state.cursor, 43)
+        XCTAssertEqual(store.state.highWater, 43)
+        // Let refreshAuthoritativeState finish its message load and settle.
+        let settled = await waitFor {
+            http.messageCalls == 2 && store.connectionState == .online
+        }
+        XCTAssertTrue(settled)
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(http.snapshotCalls, 3, "no extra snapshot fetch after pending drained")
+        XCTAssertEqual(store.roles.first?.displayName, "新名")
+
+        continuation.finish()
+        store.unpairLocal()
+    }
+
+    /// Wave 7d B-1: `reconnectNow` bumps the sync generation while the first
+    /// bootstrap's snapshot read is suspended. The new generation must
+    /// supersede the old in-flight slot and hydrate normally; the old response
+    /// arriving later must never overwrite the new state.
+    func testReconnectDuringSuspendedBootstrapSupersedesOldSnapshotAndHydrates() async throws {
+        var oldSnapshot = Fixtures.snapshot()   // high_water 42, no roles
+        oldSnapshot.roles = [makeRole(displayName: "旧名", rev: 1)]
+        var freshSnapshot = Fixtures.decode(
+            PigeonSnapshot.self,
+            Fixtures.snapshotJSON.replacingOccurrences(
+                of: "\"high_water\": 42", with: "\"high_water\": 44"
+            )
+        )
+        freshSnapshot.roles = [makeRole(displayName: "新名", rev: 2)]
+
+        let suspended = SuspendedFetch<PigeonSnapshot>()
+        var snapshotAttempt = 0
+        let http = FakeHTTPTransport()
+        http.snapshotHandler = {
+            snapshotAttempt += 1
+            if snapshotAttempt == 1 {
+                return try await suspended.fetch()
+            }
+            return freshSnapshot
+        }
+        http.messagesHandler = { _, _ in Fixtures.emptyMessageList() }
+        http.eventsHandler = { after, _ in Fixtures.emptyEvents(after: after, highWater: 44) }
+        http.quotasHandler = { Fixtures.emptyQuotaList() }
+        let ws = FakeWSStreaming()
+        let (stream, continuation) = AsyncThrowingStream<PigeonWSFrame, Error>.makeStream()
+        continuation.yield(.hello(WSHelloFrame(
+            type: "hello", v: "0.1", streamID: "stream-alpha", after: 44, highWater: 44
+        )))
+        ws.queued = [stream]
+        let store = PigeonStore(
+            http: http, ws: ws,
+            tokenStore: InMemoryTokenStore(initial: "token-bootstrap-reconnect"),
+            profileStore: InMemoryProfileStore(baseURL: baseURL, device: device())
+        )
+
+        await store.restore()
+        let firstBootstrapSuspended = await waitFor {
+            suspended.pendingCount == 1 && http.snapshotCalls == 1
+        }
+        XCTAssertTrue(firstBootstrapSuspended)
+        XCTAssertNil(store.state.control)
+        XCTAssertTrue(store.isBootstrapping)
+
+        // Network recovery / manual retry bumps the sync generation while the
+        // first bootstrap's snapshot read is still suspended.
+        await store.reconnectNow(resetTransport: true)
+        let hydrated = await waitFor {
+            store.state.control != nil && store.state.highWater == 44 &&
+                store.roles.first?.displayName == "新名" &&
+                store.connectionState == .online
+        }
+        XCTAssertTrue(
+            hydrated,
+            "new-generation bootstrap did not hydrate: control=\(String(describing: store.state.control)) " +
+                "online=\(store.connectionState) calls=\(http.snapshotCalls) " +
+                "error=\(store.lastErrorMessage ?? "nil")"
+        )
+        XCTAssertEqual(http.snapshotCalls, 2)
+        XCTAssertFalse(store.isBootstrapping)
+        XCTAssertTrue(store.hasLoadedMessages(for: "mis_alpha"))
+        XCTAssertEqual(store.state.cursor, 44)
+        XCTAssertEqual(ws.requestedAfter, [44], "WS must open at the new snapshot's cursor")
+
+        // The old suspended bootstrap response finally arrives with different
+        // data; it must be rejected and never overwrite the new state.
+        suspended.resumeNext(with: oldSnapshot)
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertEqual(store.state.control?.streamID, "stream-alpha")
+        XCTAssertEqual(store.state.highWater, 44)
+        XCTAssertEqual(store.state.cursor, 44)
+        XCTAssertEqual(store.roles.first?.displayName, "新名")
+        XCTAssertEqual(store.roles.first?.rev, 2)
+        XCTAssertEqual(store.connectionState, .online)
+        XCTAssertEqual(http.snapshotCalls, 2, "old generation must not trigger a refetch")
+        XCTAssertEqual(http.messageCalls, 1)
+        XCTAssertTrue(suspended.pendingCount == 0)
+
+        continuation.finish()
+        store.unpairLocal()
+    }
+}
+
+
+/// Lets a test handler suspend an HTTP fetch and resume it explicitly with a
+/// chosen response, so in-flight refresh coalescing/ordering is deterministic.
+private final class SuspendedFetch<Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuations: [CheckedContinuation<Value, Error>] = []
+
+    var pendingCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return continuations.count
+    }
+
+    func fetch() async throws -> Value {
+        try await withCheckedThrowingContinuation { continuation in
+            lock.lock()
+            continuations.append(continuation)
+            lock.unlock()
+        }
+    }
+
+    func resumeNext(with value: Value) {
+        lock.lock()
+        let continuation = continuations.isEmpty ? nil : continuations.removeFirst()
+        lock.unlock()
+        continuation?.resume(returning: value)
+    }
+
+    func failNext(with error: Error) {
+        lock.lock()
+        let continuation = continuations.isEmpty ? nil : continuations.removeFirst()
+        lock.unlock()
+        continuation?.resume(throwing: error)
+    }
 }
 
 
