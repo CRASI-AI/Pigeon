@@ -27,56 +27,128 @@ extension PendingChatImage {
 /// Owns the identity of the one composer submission allowed to write
 /// `composerSubmitting` / `composerError` after an `await`. It is a reference
 /// type so an in-flight task created at tap time observes a later mission
-/// switch/reset even though it captured the composer view value from an
-/// earlier render.
+/// switch, pairing change or reset even though it captured the composer view
+/// value from an earlier render.
 final class ComposerSubmissionTracker {
     struct Token: Equatable, Sendable {
         let submissionID: String
         let missionID: String
+        /// Pairing identity captured at tap time. A submission can only settle
+        /// while the tracker's current and active pairing epochs still equal
+        /// this value, so an unpair/re-pair mid-flight cannot let an old task
+        /// touch the new pairing's composer state.
+        let pairingEpoch: UInt64
+
+        init(submissionID: String, missionID: String, pairingEpoch: UInt64 = 0) {
+            self.submissionID = submissionID
+            self.missionID = missionID
+            self.pairingEpoch = pairingEpoch
+        }
+    }
+
+    /// Identity of one asynchronous image-import batch (photo picker, file
+    /// importer or drop). Captured when the selection starts; bytes that
+    /// arrive after the composer moved to another mission, lifecycle
+    /// generation or pairing are dropped instead of appended.
+    struct ImportToken: Equatable, Sendable {
+        let missionID: String
+        let composerGeneration: UInt64
+        let pairingEpoch: UInt64
     }
 
     private(set) var activeSubmissionID: String?
     private(set) var activeMissionID: String?
+    private(set) var activePairingEpoch: UInt64?
     private(set) var currentMissionID: String
+    private(set) var currentPairingEpoch: UInt64
+    /// Bumped whenever the composer's context changes: mission switch,
+    /// composer reset or pairing change. A -> B -> A therefore still produces
+    /// a different generation, so a late import from the first visit to A
+    /// cannot land in the reset composer.
+    private(set) var composerGeneration: UInt64 = 0
 
-    init(currentMissionID: String = "") {
+    init(currentMissionID: String = "", currentPairingEpoch: UInt64 = 0) {
         self.currentMissionID = currentMissionID
+        self.currentPairingEpoch = currentPairingEpoch
     }
 
     /// Records the mission the composer is showing now. A change invalidates
-    /// any in-flight submission from the previous mission.
+    /// any in-flight submission and pending import from the previous mission.
     func updateCurrentMission(_ missionID: String) {
         guard currentMissionID != missionID else { return }
         currentMissionID = missionID
+        composerGeneration &+= 1
+        invalidateActiveSubmission()
+    }
+
+    /// Tracks the pairing the composer belongs to now. A change invalidates
+    /// any in-flight submission and pending import from the old pairing.
+    func updateCurrentPairingEpoch(_ epoch: UInt64) {
+        guard currentPairingEpoch != epoch else { return }
+        currentPairingEpoch = epoch
+        composerGeneration &+= 1
         invalidateActiveSubmission()
     }
 
     /// Marks a new submission as active and returns the token its async task
     /// must present before settling composer state.
     @discardableResult
-    func begin(submissionID: String, missionID: String) -> Token {
+    func begin(
+        submissionID: String,
+        missionID: String,
+        pairingEpoch: UInt64 = 0
+    ) -> Token {
+        if currentMissionID != missionID || currentPairingEpoch != pairingEpoch {
+            composerGeneration &+= 1
+        }
         currentMissionID = missionID
+        currentPairingEpoch = pairingEpoch
         activeSubmissionID = submissionID
         activeMissionID = missionID
-        return Token(submissionID: submissionID, missionID: missionID)
+        activePairingEpoch = pairingEpoch
+        return Token(
+            submissionID: submissionID,
+            missionID: missionID,
+            pairingEpoch: pairingEpoch
+        )
     }
 
     /// Whether a completion for `token` is still allowed to clear
     /// `composerSubmitting` or set `composerError`: its submission must still
-    /// be active and the composer must still be on the token's mission.
+    /// be active, the composer must still be on the token's mission and both
+    /// the active and current pairing epochs must equal the token's epoch.
     func isCurrent(_ token: Token) -> Bool {
-        isCurrent(submissionID: token.submissionID, missionID: token.missionID)
+        isCurrent(
+            submissionID: token.submissionID,
+            missionID: token.missionID,
+            pairingEpoch: token.pairingEpoch
+        )
     }
 
     func isCurrent(submissionID: String, missionID: String) -> Bool {
+        isCurrent(
+            submissionID: submissionID,
+            missionID: missionID,
+            pairingEpoch: currentPairingEpoch
+        )
+    }
+
+    func isCurrent(
+        submissionID: String,
+        missionID: String,
+        pairingEpoch: UInt64
+    ) -> Bool {
         activeSubmissionID == submissionID
             && activeMissionID == missionID
             && currentMissionID == missionID
+            && activePairingEpoch == pairingEpoch
+            && currentPairingEpoch == pairingEpoch
     }
 
     /// One-shot settlement guard. Returns true only for the current
-    /// submission on the current mission and clears the active token; a stale
-    /// completion returns false and never touches newer state.
+    /// submission on the current mission under the current pairing epoch and
+    /// clears the active token; a stale completion returns false and never
+    /// touches newer state.
     @discardableResult
     func settle(_ token: Token) -> Bool {
         guard isCurrent(token) else { return false }
@@ -90,15 +162,48 @@ final class ComposerSubmissionTracker {
         currentMissionID == missionID
     }
 
+    /// Captures the composer identity for one async image-import batch.
+    func beginImport(missionID: String, pairingEpoch: UInt64) -> ImportToken {
+        ImportToken(
+            missionID: missionID,
+            composerGeneration: composerGeneration,
+            pairingEpoch: pairingEpoch
+        )
+    }
+
+    /// Whether bytes from `token` may still land in the composer. A late
+    /// result after A -> B -> A fails on generation even though the mission
+    /// ID matches again; a pairing change fails on epoch; a reset fails on
+    /// generation.
+    func isCurrentImport(_ token: ImportToken) -> Bool {
+        isCurrentImport(token, currentStorePairingEpoch: currentPairingEpoch)
+    }
+
+    /// Strict variant for the view: the store's live pairing epoch must also
+    /// match the origin, so an import fails closed even before the tracker's
+    /// asynchronous `.onChange` sync has run.
+    func isCurrentImport(
+        _ token: ImportToken,
+        currentStorePairingEpoch: UInt64
+    ) -> Bool {
+        token.missionID == currentMissionID
+            && token.composerGeneration == composerGeneration
+            && token.pairingEpoch == currentPairingEpoch
+            && currentPairingEpoch == currentStorePairingEpoch
+    }
+
     /// Invalidates the active submission while staying on the current mission
-    /// (composer reset). Stale tasks can no longer settle.
+    /// (composer reset). Stale tasks can no longer settle and pending image
+    /// imports are dropped.
     func reset() {
+        composerGeneration &+= 1
         invalidateActiveSubmission()
     }
 
     private func invalidateActiveSubmission() {
         activeSubmissionID = nil
         activeMissionID = nil
+        activePairingEpoch = nil
     }
 }
 
@@ -137,6 +242,34 @@ enum ComposerDraftMutation {
         revisions.noteDraftChanged()
     }
 
+    /// Explicit user intent (quick-forward / re-fill): always writes the value
+    /// and always bumps the draft revision, even when the text is identical.
+    /// Without the bump, an in-flight submission that froze the same text
+    /// would still match the revision and clear the newly intended draft on
+    /// success.
+    static func replaceDraft(
+        _ newValue: String,
+        draft: inout String,
+        revisions: inout ComposerRevisionState
+    ) {
+        draft = newValue
+        revisions.noteDraftChanged()
+    }
+
+    /// Resets the composer's draft/image context atomically. The explicit
+    /// draft entry advances the revision even when the draft was already
+    /// empty, so a pre-reset submission can never claim the reset composer.
+    static func resetContext(
+        draft: inout String,
+        pendingImages: inout [PendingChatImage],
+        revisions: inout ComposerRevisionState,
+        tracker: ComposerSubmissionTracker
+    ) {
+        replaceDraft("", draft: &draft, revisions: &revisions)
+        clearImages(&pendingImages, revisions: &revisions)
+        tracker.reset()
+    }
+
     /// Clears pending images and always bumps the image revision, matching the
     /// composer's former `clearPendingImages` behavior.
     static func clearImages(
@@ -145,6 +278,78 @@ enum ComposerDraftMutation {
     ) {
         pendingImages = []
         revisions.noteImagesChanged()
+    }
+}
+
+/// Deterministic orchestration of one role-targeted submission's async steps.
+/// The view injects the real store calls; tests inject fakes and can move the
+/// pairing epoch while an upload is suspended to prove the loop stops before
+/// the next upload/dispatch and never reads an upload error for a stale epoch.
+@MainActor
+enum ComposerRoleSubmissionRunner {
+    enum Outcome: Equatable {
+        case sent
+        case dispatchFailed
+        case uploadFailed(String)
+        case unavailable
+        case stale
+    }
+
+    /// Live submission guard: the token must still carry the store's current
+    /// pairing epoch and the tracker must still consider it active. The view
+    /// calls this before starting a command and after every `await`.
+    static func isLive(
+        token: ComposerSubmissionTracker.Token,
+        tracker: ComposerSubmissionTracker,
+        currentPairingEpoch: UInt64
+    ) -> Bool {
+        token.pairingEpoch == currentPairingEpoch && tracker.isCurrent(token)
+    }
+
+    static func run(
+        intent: ComposerIntent,
+        token: ComposerSubmissionTracker.Token,
+        tracker: ComposerSubmissionTracker,
+        currentPairingEpoch: () -> UInt64,
+        upload: (ComposerImageAttachment) async -> String?,
+        uploadErrorMessage: () -> String,
+        dispatch: (ComposerDispatchPlan) async -> Bool
+    ) async -> Outcome {
+        var attachmentIDs: [String] = []
+        for image in intent.images {
+            guard isLive(
+                token: token,
+                tracker: tracker,
+                currentPairingEpoch: currentPairingEpoch()
+            ) else { return .stale }
+            let uploadedID = await upload(image)
+            guard isLive(
+                token: token,
+                tracker: tracker,
+                currentPairingEpoch: currentPairingEpoch()
+            ) else { return .stale }
+            guard let uploadedID else {
+                // Epoch and token are still live, so this is a real upload
+                // failure the user should see.
+                return .uploadFailed(uploadErrorMessage())
+            }
+            attachmentIDs.append(uploadedID)
+        }
+        guard isLive(
+            token: token,
+            tracker: tracker,
+            currentPairingEpoch: currentPairingEpoch()
+        ) else { return .stale }
+        guard let plan = intent.dispatchPlan(attachmentIDs: attachmentIDs) else {
+            return .unavailable
+        }
+        let ok = await dispatch(plan)
+        guard isLive(
+            token: token,
+            tracker: tracker,
+            currentPairingEpoch: currentPairingEpoch()
+        ) else { return .stale }
+        return ok ? .sent : .dispatchFailed
     }
 }
 
@@ -181,6 +386,10 @@ struct MissionComposerView: View {
     #elseif os(macOS)
     @State private var showingImageFileImporter = false
     #endif
+    /// Origin identity captured when the photo picker / file importer is
+    /// presented. The async result may only land while the composer is still
+    /// on that mission, generation and pairing.
+    @State private var pendingPickerImportToken: ComposerSubmissionTracker.ImportToken?
 
     var body: some View {
         composer
@@ -191,6 +400,7 @@ struct MissionComposerView: View {
     }
 
     private func resetPickerPresentation() {
+        pendingPickerImportToken = nil
         #if os(iOS)
         selectedPhotoItems = []
         showingPhotoPicker = false
@@ -735,11 +945,25 @@ struct MissionComposerView: View {
     }
 
     private func beginImageSelection() {
+        pendingPickerImportToken = submissionTracker.beginImport(
+            missionID: missionID,
+            pairingEpoch: store.pairingEpoch
+        )
         #if os(iOS)
         showingPhotoPicker = true
         #elseif os(macOS)
         showingImageFileImporter = true
         #endif
+    }
+
+    /// Landing guard for an async image-import batch. Besides the tracker's
+    /// mission/generation/epoch checks, the live store pairing epoch must
+    /// still equal the origin epoch, so a stale batch fails closed even before
+    /// the page-level `.onChange(of: store.pairingEpoch)` sync runs.
+    private func isCurrentImport(_ token: ComposerSubmissionTracker.ImportToken) -> Bool {
+        submissionTracker.isCurrentImport(
+            token, currentStorePairingEpoch: store.pairingEpoch
+        )
     }
 
     private func appendPendingImage(_ raw: Data) {
@@ -801,22 +1025,22 @@ struct MissionComposerView: View {
     #if os(iOS)
     private func loadPickedPhotoItems(_ items: [PhotosPickerItem]) {
         guard !items.isEmpty else { return }
+        guard let importToken = pendingPickerImportToken else { return }
         let batch = Array(items.prefix(remainingImageSlots))
-        let originMissionID = missionID
         selectedPhotoItems = []
         Task { @MainActor in
             for item in batch {
-                guard submissionTracker.isCurrentMission(originMissionID) else { return }
+                guard isCurrentImport(importToken) else { return }
                 do {
                     if let data = try await item.loadTransferable(type: Data.self) {
-                        guard submissionTracker.isCurrentMission(originMissionID) else { return }
+                        guard isCurrentImport(importToken) else { return }
                         appendPendingImage(data)
                     } else {
-                        guard submissionTracker.isCurrentMission(originMissionID) else { return }
+                        guard isCurrentImport(importToken) else { return }
                         composerError = "无法读取所选图片"
                     }
                 } catch {
-                    guard submissionTracker.isCurrentMission(originMissionID) else { return }
+                    guard isCurrentImport(importToken) else { return }
                     composerError = "无法读取所选图片"
                 }
             }
@@ -824,20 +1048,26 @@ struct MissionComposerView: View {
     }
     #elseif os(macOS)
     private func loadImportedImageFiles(_ result: Result<[URL], Error>) {
+        guard let importToken = pendingPickerImportToken else { return }
         switch result {
         case .success(let urls):
             for url in urls.prefix(remainingImageSlots) {
+                guard isCurrentImport(importToken) else { return }
                 let scoped = url.startAccessingSecurityScopedResource()
                 defer {
                     if scoped { url.stopAccessingSecurityScopedResource() }
                 }
                 do {
-                    appendPendingImage(try Data(contentsOf: url))
+                    let data = try Data(contentsOf: url)
+                    guard isCurrentImport(importToken) else { return }
+                    appendPendingImage(data)
                 } catch {
+                    guard isCurrentImport(importToken) else { return }
                     composerError = "无法读取所选图片"
                 }
             }
         case .failure(let error):
+            guard isCurrentImport(importToken) else { return }
             composerError = "无法读取所选图片：\(error.localizedDescription)"
         }
     }
@@ -845,7 +1075,10 @@ struct MissionComposerView: View {
     private func handleDroppedImageProviders(_ providers: [NSItemProvider]) -> Bool {
         let batch = Array(providers.prefix(remainingImageSlots))
         guard !batch.isEmpty else { return false }
-        let originMissionID = missionID
+        let importToken = submissionTracker.beginImport(
+            missionID: missionID,
+            pairingEpoch: store.pairingEpoch
+        )
         for provider in batch {
             if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
                 _ = provider.loadDataRepresentation(
@@ -853,7 +1086,7 @@ struct MissionComposerView: View {
                 ) { data, _ in
                     guard let data else { return }
                     Task { @MainActor in
-                        guard submissionTracker.isCurrentMission(originMissionID) else { return }
+                        guard isCurrentImport(importToken) else { return }
                         appendPendingImage(data)
                     }
                 }
@@ -865,7 +1098,7 @@ struct MissionComposerView: View {
                           let url = URL(dataRepresentation: data, relativeTo: nil),
                           let imageData = try? Data(contentsOf: url) else { return }
                     Task { @MainActor in
-                        guard submissionTracker.isCurrentMission(originMissionID) else { return }
+                        guard isCurrentImport(importToken) else { return }
                         appendPendingImage(imageData)
                     }
                 }
@@ -1165,6 +1398,17 @@ struct MissionComposerView: View {
             )
     }
 
+    /// Live guard for the note-only send path, shared with the role runner:
+    /// the token must still carry the store's pairing epoch and remain the
+    /// tracker's active submission.
+    private func isLiveSubmission(_ token: ComposerSubmissionTracker.Token) -> Bool {
+        ComposerRoleSubmissionRunner.isLive(
+            token: token,
+            tracker: submissionTracker,
+            currentPairingEpoch: store.pairingEpoch
+        )
+    }
+
     private func sendComposer() {
         guard !isArchived else { return }
         composerError = nil
@@ -1209,14 +1453,22 @@ struct MissionComposerView: View {
                 imageRevision: revisions.imageRevision
             )
             let token = submissionTracker.begin(
-                submissionID: intent.submissionID, missionID: missionID
+                submissionID: intent.submissionID,
+                missionID: missionID,
+                pairingEpoch: store.pairingEpoch
             )
             composerSubmitting = true
             Task {
+                guard isLiveSubmission(token) else { return }
                 let ok = await store.postMessage(
                     missionID: intent.missionID,
-                    text: intent.prompt
+                    text: intent.prompt,
+                    expectedPairingEpoch: token.pairingEpoch
                 )
+                // A pairing change or a reset invalidates the token: the old
+                // task exits silently and never writes submitting/error or
+                // cleans up the new context.
+                guard isLiveSubmission(token) else { return }
                 guard submissionTracker.settle(token) else { return }
                 composerSubmitting = false
                 applyComposerCleanup(
@@ -1259,51 +1511,64 @@ struct MissionComposerView: View {
                 imageRevision: revisions.imageRevision
             )
             let token = submissionTracker.begin(
-                submissionID: intent.submissionID, missionID: missionID
+                submissionID: intent.submissionID,
+                missionID: missionID,
+                pairingEpoch: store.pairingEpoch
             )
             composerSubmitting = true
             Task {
-                var attachmentIDs: [String] = []
-                for image in intent.images {
-                    guard submissionTracker.isCurrent(token) else { return }
-                    guard let uploaded = await store.uploadAttachment(
-                        missionID: intent.missionID,
-                        mediaType: image.mediaType,
-                        data: image.data
-                    ) else {
-                        guard submissionTracker.settle(token) else { return }
-                        composerSubmitting = false
-                        composerError = store.lastCommandErrorMessage ?? "图片上传失败"
-                        return
+                let outcome = await ComposerRoleSubmissionRunner.run(
+                    intent: intent,
+                    token: token,
+                    tracker: submissionTracker,
+                    currentPairingEpoch: { store.pairingEpoch },
+                    upload: { image in
+                        guard let uploaded = await store.uploadAttachment(
+                            missionID: intent.missionID,
+                            mediaType: image.mediaType,
+                            data: image.data,
+                            expectedPairingEpoch: token.pairingEpoch
+                        ) else { return nil }
+                        return uploaded.id
+                    },
+                    uploadErrorMessage: {
+                        store.lastCommandErrorMessage ?? "图片上传失败"
+                    },
+                    dispatch: { plan in
+                        await store.dispatchTask(
+                            missionID: plan.missionID,
+                            slot: plan.slot,
+                            providerKind: plan.providerKind,
+                            permission: plan.permission,
+                            prompt: plan.prompt,
+                            nativeSessionID: plan.nativeSessionID,
+                            model: plan.model,
+                            reasoningEffort: plan.reasoningEffort,
+                            attachmentIDs: plan.attachmentIDs,
+                            expectedPairingEpoch: token.pairingEpoch
+                        )
                     }
-                    attachmentIDs.append(uploaded.id)
-                }
-                guard submissionTracker.isCurrent(token) else { return }
-                guard let plan = intent.dispatchPlan(attachmentIDs: attachmentIDs) else {
-                    guard submissionTracker.settle(token) else { return }
-                    composerSubmitting = false
-                    return
-                }
-                let ok = await store.dispatchTask(
-                    missionID: plan.missionID,
-                    slot: plan.slot,
-                    providerKind: plan.providerKind,
-                    permission: plan.permission,
-                    prompt: plan.prompt,
-                    nativeSessionID: plan.nativeSessionID,
-                    model: plan.model,
-                    reasoningEffort: plan.reasoningEffort,
-                    attachmentIDs: plan.attachmentIDs
                 )
+                // A pairing change or a reset invalidates the token: the old
+                // task exits silently and never writes submitting/error or
+                // cleans up the new context.
+                guard outcome != .stale else { return }
                 guard submissionTracker.settle(token) else { return }
                 composerSubmitting = false
-                applyComposerCleanup(
-                    intent.cleanupDecision(
-                        succeeded: ok,
-                        currentDraftRevision: revisions.draftRevision,
-                        currentImageRevision: revisions.imageRevision
+                switch outcome {
+                case .uploadFailed(let message):
+                    composerError = message
+                case .sent, .dispatchFailed:
+                    applyComposerCleanup(
+                        intent.cleanupDecision(
+                            succeeded: outcome == .sent,
+                            currentDraftRevision: revisions.draftRevision,
+                            currentImageRevision: revisions.imageRevision
+                        )
                     )
-                )
+                case .unavailable, .stale:
+                    break
+                }
             }
         }
     }

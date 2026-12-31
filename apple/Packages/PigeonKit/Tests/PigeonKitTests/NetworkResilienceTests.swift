@@ -481,6 +481,421 @@ final class NetworkResilienceTests: XCTestCase {
         first.continuation.finish()
         second.continuation.finish()
     }
+
+    // MARK: P0-06 read/control transport isolation and P0-05 HTTP epoch
+
+    private let quotaJSON = """
+    {"v":"0.1","generated_at":"2026-12-25T08:00:00Z","quotas":[]}
+    """
+
+    private let stopJSON = """
+    {"v":"0.1","status":"ok","stream_id":"stream-alpha","epoch":3,"stopped":true,"rev":8}
+    """
+
+    private func makeIsolatedHTTPClient(
+        handler: @escaping StubSuspendableHandler
+    ) -> (
+        client: PigeonHTTPClient, readSession: URLSession,
+        controlSession: URLSession, host: String
+    ) {
+        let host = "isolation-\(UUID().uuidString.lowercased()).invalid"
+        StubURLProtocolRegistry.shared.registerSuspendable(host: host, handler: handler)
+        let readConfiguration = URLSessionConfiguration.ephemeral
+        readConfiguration.protocolClasses = [StubURLProtocol.self]
+        let controlConfiguration = URLSessionConfiguration.ephemeral
+        controlConfiguration.protocolClasses = [StubURLProtocol.self]
+        let readSession = URLSession(configuration: readConfiguration)
+        let controlSession = URLSession(configuration: controlConfiguration)
+        let client = PigeonHTTPClient(
+            baseURL: URL(string: "http://\(host)"),
+            bearerToken: "test-token",
+            session: readSession,
+            controlSession: controlSession,
+            retryDelaysNanoseconds: [1_000_000, 1_000_000]
+        )
+        return (client, readSession, controlSession, host)
+    }
+
+    /// An idempotent GET retry must stay on the same read session: it must not
+    /// reset/cancel an in-flight read (snapshot) or an in-flight control stop.
+    func testHTTPGetRetryNeverResetsReadSessionOrCancelsInFlightControlStop() async throws {
+        let lock = NSLock()
+        var quotaAttempts = 0
+        let configured = makeIsolatedHTTPClient { request, _ in
+            switch request.path {
+            case "/v0/stop", "/v0/snapshot":
+                return .suspend
+            case "/v0/quotas":
+                lock.lock()
+                quotaAttempts += 1
+                let attempt = quotaAttempts
+                lock.unlock()
+                if attempt == 1 { throw URLError(.networkConnectionLost) }
+                return .respond(status: 200, data: Data(self.quotaJSON.utf8))
+            default:
+                return .respond(status: 200, data: Data("{}".utf8))
+            }
+        }
+        defer {
+            configured.readSession.invalidateAndCancel()
+            configured.controlSession.invalidateAndCancel()
+            StubURLProtocolRegistry.shared.remove(host: configured.host)
+        }
+
+        let stopTask = Task { try await configured.client.stop(reason: "hold", msgID: "stop_hold") }
+        let stopSuspended = await waitFor {
+            StubURLProtocolRegistry.shared.pendingCount(host: configured.host, path: "/v0/stop") == 1
+        }
+        XCTAssertTrue(stopSuspended)
+
+        let snapshotTask = Task { try await configured.client.snapshot() }
+        let snapshotSuspended = await waitFor {
+            StubURLProtocolRegistry.shared.pendingCount(host: configured.host, path: "/v0/snapshot") == 1
+        }
+        XCTAssertTrue(snapshotSuspended)
+
+        let quotaTask = Task { try await configured.client.quotas() }
+        let quotas = try await quotaTask.value
+        XCTAssertTrue(quotas.quotas.isEmpty)
+        let quotaRetried = await waitFor { quotaAttempts == 2 }
+        XCTAssertTrue(quotaRetried)
+
+        // The GET retry did not reset the read session (the in-flight
+        // snapshot would have been cancelled) and never touched the control
+        // session (the stop would have been cancelled).
+        XCTAssertEqual(
+            StubURLProtocolRegistry.shared.pendingCount(host: configured.host, path: "/v0/snapshot"), 1,
+            "idempotent GET retry must not reset the read session"
+        )
+        XCTAssertEqual(
+            StubURLProtocolRegistry.shared.pendingCount(host: configured.host, path: "/v0/stop"), 1,
+            "idempotent GET retry must not touch the control session"
+        )
+
+        XCTAssertTrue(StubURLProtocolRegistry.shared.resume(
+            host: configured.host, path: "/v0/stop",
+            status: 200, data: Data(stopJSON.utf8)
+        ))
+        let stopResponse = try await stopTask.value
+        XCTAssertEqual(stopResponse.status, "ok")
+        XCTAssertTrue(stopResponse.stopped)
+        XCTAssertTrue(StubURLProtocolRegistry.shared.resume(
+            host: configured.host, path: "/v0/snapshot",
+            status: 200, data: Data(Fixtures.snapshotJSON.utf8)
+        ))
+        let snapshot = try await snapshotTask.value
+        XCTAssertEqual(snapshot.streamID, "stream-alpha")
+
+        let recorded = StubURLProtocolRegistry.shared.requests(host: configured.host)
+        XCTAssertEqual(recorded.filter { request in request.path == "/v0/quotas" }.count, 2)
+        XCTAssertEqual(recorded.filter { request in request.path == "/v0/stop" }.count, 1)
+        XCTAssertEqual(recorded.filter { request in request.path == "/v0/snapshot" }.count, 1)
+    }
+
+    /// `resetConnections()` rebuilds/cancels only the read session. A held
+    /// snapshot fails with CancellationError while a held stop on the control
+    /// session survives and completes normally.
+    func testResetConnectionsCancelsReadRequestsWithoutTouchingControlStop() async throws {
+        let configured = makeIsolatedHTTPClient { request, _ in
+            switch request.path {
+            case "/v0/stop", "/v0/snapshot":
+                return .suspend
+            case "/v0/quotas":
+                return .respond(status: 200, data: Data(self.quotaJSON.utf8))
+            default:
+                return .respond(status: 200, data: Data("{}".utf8))
+            }
+        }
+        defer {
+            configured.readSession.invalidateAndCancel()
+            configured.controlSession.invalidateAndCancel()
+            StubURLProtocolRegistry.shared.remove(host: configured.host)
+        }
+
+        let stopTask = Task { try await configured.client.stop(reason: "hold", msgID: "stop_hold") }
+        let stopSuspended = await waitFor {
+            StubURLProtocolRegistry.shared.pendingCount(host: configured.host, path: "/v0/stop") == 1
+        }
+        XCTAssertTrue(stopSuspended)
+
+        let snapshotTask = Task { try await configured.client.snapshot() }
+        let snapshotSuspended = await waitFor {
+            StubURLProtocolRegistry.shared.pendingCount(host: configured.host, path: "/v0/snapshot") == 1
+        }
+        XCTAssertTrue(snapshotSuspended)
+
+        configured.client.resetConnections()
+
+        do {
+            _ = try await snapshotTask.value
+            XCTFail("the read session must be cancelled by resetConnections")
+        } catch is CancellationError {
+            // Expected: only the read request was cancelled.
+        } catch {
+            XCTFail("expected CancellationError for read request, got \(error)")
+        }
+        await waitFor(1) {
+            StubURLProtocolRegistry.shared.pendingCount(host: configured.host, path: "/v0/snapshot") == 0
+        }
+        XCTAssertEqual(
+            StubURLProtocolRegistry.shared.pendingCount(host: configured.host, path: "/v0/stop"), 1,
+            "resetConnections must never touch the control stop"
+        )
+
+        XCTAssertTrue(StubURLProtocolRegistry.shared.resume(
+            host: configured.host, path: "/v0/stop",
+            status: 200, data: Data(stopJSON.utf8)
+        ))
+        let stopResponse = try await stopTask.value
+        XCTAssertEqual(stopResponse.status, "ok")
+
+        // The rebuilt read session still uses the injected URLProtocol config.
+        let quotas = try await configured.client.quotas()
+        XCTAssertTrue(quotas.quotas.isEmpty)
+        let snapshotRequests = StubURLProtocolRegistry.shared.requests(host: configured.host)
+            .filter { request in request.path == "/v0/snapshot" }
+        XCTAssertEqual(snapshotRequests.count, 1, "cancelled read must not retry")
+    }
+
+    /// `setPairingEpoch` is monotonic and fails every in-flight request from
+    /// the old epoch fast with `.pairingEpochChanged` (never a stale 401 or a
+    /// plain CancellationError). New-epoch requests work normally.
+    func testSetPairingEpochIsMonotonicAndRejectsStaleInFlightRequests() async throws {
+        let lock = NSLock()
+        var snapshotAttempts = 0
+        var commandAttempts = 0
+        let configured = makeIsolatedHTTPClient { request, _ in
+            switch request.path {
+            case "/v0/snapshot":
+                lock.lock()
+                snapshotAttempts += 1
+                let attempt = snapshotAttempts
+                lock.unlock()
+                if attempt == 1 { return .suspend }
+                return .respond(status: 200, data: Data(Fixtures.snapshotJSON.utf8))
+            case "/v0/commands":
+                lock.lock()
+                commandAttempts += 1
+                let attempt = commandAttempts
+                lock.unlock()
+                if attempt == 1 { return .suspend }
+                return .respond(
+                    status: 200, data: Data("{\"v\":\"0.1\",\"status\":\"ok\"}".utf8)
+                )
+            case "/v0/quotas":
+                return .respond(status: 200, data: Data(self.quotaJSON.utf8))
+            default:
+                return .respond(status: 200, data: Data("{}".utf8))
+            }
+        }
+        defer {
+            configured.readSession.invalidateAndCancel()
+            configured.controlSession.invalidateAndCancel()
+            StubURLProtocolRegistry.shared.remove(host: configured.host)
+        }
+
+        XCTAssertEqual(configured.client.pairingEpoch, 0)
+        let snapshotTask = Task { try await configured.client.snapshot() }
+        let stopTask = Task {
+            try await configured.client.command(DeviceCommand(
+                msgID: "cmd_epoch_hold", action: CommandAction.post, expectedRev: 5,
+                missionID: "mis_alpha", text: "old epoch"
+            ))
+        }
+        let bothSuspended = await waitFor {
+            StubURLProtocolRegistry.shared.pendingCount(host: configured.host, path: "/v0/snapshot") == 1 &&
+                StubURLProtocolRegistry.shared.pendingCount(host: configured.host, path: "/v0/commands") == 1
+        }
+        XCTAssertTrue(bothSuspended)
+
+        configured.client.setPairingEpoch(5)
+        XCTAssertEqual(configured.client.pairingEpoch, 5)
+
+        do {
+            _ = try await snapshotTask.value
+            XCTFail("stale read request must fail")
+        } catch let error as PigeonClientError {
+            XCTAssertTrue(
+                error.isPairingEpochChanged,
+                "stale read must map to pairingEpochChanged, got \(error)"
+            )
+        } catch {
+            XCTFail("expected pairingEpochChanged for read, got \(error)")
+        }
+        do {
+            _ = try await stopTask.value
+            XCTFail("stale command must fail")
+        } catch let error as PigeonClientError {
+            XCTAssertTrue(
+                error.isPairingEpochChanged,
+                "stale command must map to pairingEpochChanged, got \(error)"
+            )
+        } catch {
+            XCTFail("expected pairingEpochChanged for command, got \(error)")
+        }
+
+        // Non-increasing epochs are ignored.
+        configured.client.setPairingEpoch(3)
+        XCTAssertEqual(configured.client.pairingEpoch, 5)
+        configured.client.setPairingEpoch(5)
+        XCTAssertEqual(configured.client.pairingEpoch, 5)
+
+        // Requests for the new epoch use the rebuilt sessions normally.
+        let quotas = try await configured.client.quotas()
+        XCTAssertTrue(quotas.quotas.isEmpty)
+        let snapshot = try await configured.client.snapshot()
+        XCTAssertEqual(snapshot.streamID, "stream-alpha")
+        let response = try await configured.client.command(DeviceCommand(
+            msgID: "cmd_epoch_fresh", action: CommandAction.post, expectedRev: 5,
+            missionID: "mis_alpha", text: "new epoch"
+        ))
+        XCTAssertEqual(response.status, "ok")
+
+        configured.client.setPairingEpoch(6)
+        XCTAssertEqual(configured.client.pairingEpoch, 6)
+    }
+
+    /// End-to-end P0-05: a real PigeonHTTPClient + PigeonStore request for
+    /// pairing A that is suspended when the user repairs to server B must be
+    /// invalidated; a late 401 from A can never clear B's credentials or state.
+    func testStoreRepairingIsolatesSuspendedHTTPRequestFromNewServer() async throws {
+        let hostA = "pairing-a-\(UUID().uuidString.lowercased()).invalid"
+        let hostB = "pairing-b-\(UUID().uuidString.lowercased()).invalid"
+        let bSnapshotJSON = Fixtures.snapshotJSON
+            .replacingOccurrences(of: "stream-alpha", with: "stream-beta")
+            .replacingOccurrences(of: "mis_alpha", with: "mis_beta")
+            .replacingOccurrences(of: "\"high_water\": 42", with: "\"high_water\": 7")
+            .replacingOccurrences(of: "Alpha mission", with: "B mission")
+        let bMessagesJSON = """
+        {"v":"0.1","stream_id":"stream-beta","mission_id":"mis_beta","limit":100,
+         "high_water":7,"has_more":false,"messages":[]}
+        """
+        let bEventsJSON = """
+        {"v":"0.1","stream_id":"stream-beta","after":7,"high_water":7,
+         "has_more":false,"events":[]}
+        """
+        let pairJSON = """
+        {"v":"0.1","device":{"id":"dev_b","name":"B mac","platform":"macos","active":true},
+         "token":"pair-token-b"}
+        """
+        StubURLProtocolRegistry.shared.registerSuspendable(host: hostA) { request, _ in
+            if request.path == "/v0/snapshot" { return .suspend }
+            return .respond(status: 200, data: Data("{\"v\":\"0.1\"}".utf8))
+        }
+        StubURLProtocolRegistry.shared.registerSuspendable(host: hostB) { request, _ in
+            switch (request.method, request.path) {
+            case ("POST", "/v0/pair/complete"):
+                return .respond(status: 200, data: Data(pairJSON.utf8))
+            case ("GET", "/v0/snapshot"):
+                return .respond(status: 200, data: Data(bSnapshotJSON.utf8))
+            case ("GET", "/v0/missions/mis_beta/messages"):
+                return .respond(status: 200, data: Data(bMessagesJSON.utf8))
+            case ("GET", "/v0/events"):
+                return .respond(status: 200, data: Data(bEventsJSON.utf8))
+            case ("GET", "/v0/quotas"):
+                return .respond(status: 200, data: Data(self.quotaJSON.utf8))
+            case ("GET", "/v0/telemetry"):
+                return .respond(
+                    status: 200,
+                    data: Data("{\"v\":\"0.1\",\"generated_at\":\"\",\"telemetry\":[]}".utf8)
+                )
+            case ("GET", "/v0/engines/catalog"):
+                return .respond(
+                    status: 200,
+                    data: Data("{\"v\":\"0.1\",\"generated_at\":\"\",\"engines\":[]}".utf8)
+                )
+            default:
+                return .respond(
+                    status: 200,
+                    data: Data("{\"v\":\"0.1\",\"generated_at\":\"\",\"projects\":[]}".utf8)
+                )
+            }
+        }
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [StubURLProtocol.self]
+        let readSession = URLSession(configuration: configuration)
+        let controlConfiguration = URLSessionConfiguration.ephemeral
+        controlConfiguration.protocolClasses = [StubURLProtocol.self]
+        let controlSession = URLSession(configuration: controlConfiguration)
+        let client = PigeonHTTPClient(
+            session: readSession,
+            controlSession: controlSession,
+            retryDelaysNanoseconds: [1_000_000]
+        )
+        let ws = RecordingWSStreaming()
+        let (stream, continuation) = AsyncThrowingStream<PigeonWSFrame, Error>.makeStream()
+        continuation.yield(.hello(WSHelloFrame(
+            type: "hello", v: "0.1", streamID: "stream-beta", after: 7, highWater: 7
+        )))
+        ws.queued = [stream]
+        let tokens = InMemoryTokenStore(initial: "token-a")
+        let profiles = InMemoryProfileStore(
+            baseURL: URL(string: "http://\(hostA)")!, device: deviceFixture()
+        )
+        let store = PigeonStore(
+            http: client, ws: ws, tokenStore: tokens, profileStore: profiles
+        )
+        defer {
+            StubURLProtocolRegistry.shared.remove(host: hostA)
+            StubURLProtocolRegistry.shared.remove(host: hostB)
+            readSession.invalidateAndCancel()
+            controlSession.invalidateAndCancel()
+        }
+
+        await store.restore()
+        let aSuspended = await waitFor {
+            StubURLProtocolRegistry.shared.pendingCount(host: hostA, path: "/v0/snapshot") == 1 &&
+                store.pairingEpoch == 1 && client.pairingEpoch == 1
+        }
+        XCTAssertTrue(aSuspended)
+        let epochA = store.pairingEpoch
+
+        store.unpairLocal()
+        XCTAssertEqual(store.pairingEpoch, 2)
+        let paired = await store.pair(
+            serverURL: "http://\(hostB)", code: "code-b", deviceName: "B mac", platform: "macos"
+        )
+        XCTAssertTrue(paired)
+        let bOnline = await waitFor {
+            store.connectionState == .online && tokens.load() == "pair-token-b"
+        }
+        XCTAssertTrue(
+            bOnline,
+            "pairing B did not hydrate: state=\(store.connectionState) " +
+                "error=\(store.lastErrorMessage ?? "nil") " +
+                "discovered=\(store.discoveredProjectsError ?? "nil")"
+        )
+        XCTAssertGreaterThan(store.pairingEpoch, epochA)
+        XCTAssertEqual(store.pairingEpoch, 3)
+        XCTAssertEqual(store.serverURL?.absoluteString, "http://\(hostB)")
+        XCTAssertEqual(client.bearerToken, "pair-token-b")
+        XCTAssertEqual(client.baseURL?.absoluteString, "http://\(hostB)")
+        XCTAssertEqual(store.state.streamID, "stream-beta")
+        XCTAssertEqual(store.missions.map(\.id), ["mis_beta"])
+        XCTAssertEqual(store.missions.first?.title, "B mission")
+        XCTAssertNil(store.lastErrorMessage)
+
+        // The old pairing's HTTP session was invalidated when the epoch
+        // advanced, so a late 401 for pairing A cannot even be delivered.
+        let deliveredLate401 = StubURLProtocolRegistry.shared.resume(
+            host: hostA, path: "/v0/snapshot", status: 401,
+            data: Data("{\"error\":{\"code\":\"UNAUTHENTICATED\",\"message\":\"revoked\"}}".utf8)
+        )
+        XCTAssertFalse(
+            deliveredLate401,
+            "request from the old pairing should have been invalidated with its session"
+        )
+        try await Task.sleep(nanoseconds: 150_000_000)
+        XCTAssertEqual(tokens.load(), "pair-token-b")
+        XCTAssertEqual(client.bearerToken, "pair-token-b")
+        XCTAssertNotNil(store.state.control)
+        XCTAssertEqual(store.connectionState, .online)
+        XCTAssertEqual(store.missions.map(\.id), ["mis_beta"])
+        XCTAssertNil(store.lastErrorMessage)
+
+        continuation.finish()
+        store.unpairLocal()
+    }
 }
 
 // MARK: - HTTP URLProtocol test doubles
@@ -496,32 +911,137 @@ private struct CapturedHTTPRequest {
 
 private typealias StubHTTPHandler = (CapturedHTTPRequest, Int) throws -> (Int, Data)
 
+private enum StubHTTPOutcome {
+    case respond(status: Int, data: Data)
+    case fail(Error)
+    case suspend
+}
+
+private typealias StubSuspendableHandler = (CapturedHTTPRequest, Int) throws -> StubHTTPOutcome
+
+private final class StubPendingResponse: @unchecked Sendable {
+    private let lock = NSLock()
+    private var responder: ((StubHTTPOutcome) -> Void)?
+
+    init(responder: @escaping (StubHTTPOutcome) -> Void) {
+        self.responder = responder
+    }
+
+    func resume(_ outcome: StubHTTPOutcome) {
+        lock.lock()
+        let current = responder
+        responder = nil
+        lock.unlock()
+        current?(outcome)
+    }
+}
+
 private final class StubURLProtocolRegistry: @unchecked Sendable {
     static let shared = StubURLProtocolRegistry()
 
     private let lock = NSLock()
     private var handlers: [String: StubHTTPHandler] = [:]
+    private var suspendableHandlers: [String: StubSuspendableHandler] = [:]
     private var attempts: [String: Int] = [:]
     private var recorded: [String: [CapturedHTTPRequest]] = [:]
+    private var pending: [String: [String: [UUID: StubPendingResponse]]] = [:]
+    private var pendingOrder: [String: [String: [UUID]]] = [:]
 
     func register(host: String, handler: @escaping StubHTTPHandler) {
         lock.lock()
         handlers[host] = handler
+        suspendableHandlers.removeValue(forKey: host)
         attempts[host] = 0
         recorded[host] = []
+        pending.removeValue(forKey: host)
+        pendingOrder.removeValue(forKey: host)
         lock.unlock()
     }
 
-    func handle(_ request: CapturedHTTPRequest) throws -> (Int, Data) {
+    func registerSuspendable(host: String, handler: @escaping StubSuspendableHandler) {
+        lock.lock()
+        suspendableHandlers[host] = handler
+        handlers.removeValue(forKey: host)
+        attempts[host] = 0
+        recorded[host] = []
+        pending.removeValue(forKey: host)
+        pendingOrder.removeValue(forKey: host)
+        lock.unlock()
+    }
+
+    func handle(_ request: CapturedHTTPRequest) throws -> StubHTTPOutcome {
         guard let host = request.url.host else { throw URLError(.badURL) }
         lock.lock()
         let nextAttempt = (attempts[host] ?? 0) + 1
         attempts[host] = nextAttempt
         recorded[host, default: []].append(request)
-        let handler = handlers[host]
+        let simple = handlers[host]
+        let suspendable = suspendableHandlers[host]
         lock.unlock()
-        guard let handler else { throw URLError(.badURL) }
-        return try handler(request, nextAttempt)
+        if let suspendable {
+            return try suspendable(request, nextAttempt)
+        }
+        guard let simple else { throw URLError(.badURL) }
+        let (status, data) = try simple(request, nextAttempt)
+        return .respond(status: status, data: data)
+    }
+
+    func activate(
+        host: String, path: String, responder: @escaping (StubHTTPOutcome) -> Void
+    ) -> UUID {
+        let token = UUID()
+        let pendingResponse = StubPendingResponse(responder: responder)
+        lock.lock()
+        var byPath = pending[host] ?? [:]
+        var byToken = byPath[path] ?? [:]
+        byToken[token] = pendingResponse
+        byPath[path] = byToken
+        pending[host] = byPath
+        var orderByPath = pendingOrder[host] ?? [:]
+        var order = orderByPath[path] ?? []
+        order.append(token)
+        orderByPath[path] = order
+        pendingOrder[host] = orderByPath
+        lock.unlock()
+        return token
+    }
+
+    func cancelPending(host: String, path: String, token: UUID) {
+        lock.lock()
+        pending[host]?[path]?.removeValue(forKey: token)
+        pendingOrder[host]?[path]?.removeAll { item in item == token }
+        lock.unlock()
+    }
+
+    func pendingCount(host: String, path: String) -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return pending[host]?[path]?.count ?? 0
+    }
+
+    @discardableResult
+    func resume(host: String, path: String, status: Int, data: Data) -> Bool {
+        resume(host: host, path: path, outcome: .respond(status: status, data: data))
+    }
+
+    @discardableResult
+    func resume(host: String, path: String, error: Error) -> Bool {
+        resume(host: host, path: path, outcome: .fail(error))
+    }
+
+    private func resume(host: String, path: String, outcome: StubHTTPOutcome) -> Bool {
+        lock.lock()
+        var order = pendingOrder[host]?[path] ?? []
+        var selected: StubPendingResponse?
+        while !order.isEmpty, selected == nil {
+            let token = order.removeFirst()
+            selected = pending[host]?[path]?.removeValue(forKey: token)
+        }
+        pendingOrder[host]?[path] = order
+        lock.unlock()
+        guard let selected else { return false }
+        selected.resume(outcome)
+        return true
     }
 
     func requests(host: String) -> [CapturedHTTPRequest] {
@@ -534,8 +1054,11 @@ private final class StubURLProtocolRegistry: @unchecked Sendable {
     func remove(host: String) {
         lock.lock()
         handlers.removeValue(forKey: host)
+        suspendableHandlers.removeValue(forKey: host)
         attempts.removeValue(forKey: host)
         recorded.removeValue(forKey: host)
+        pending.removeValue(forKey: host)
+        pendingOrder.removeValue(forKey: host)
         lock.unlock()
     }
 }
@@ -545,9 +1068,19 @@ private final class StubURLProtocol: URLProtocol {
 
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
 
+    private let stateLock = NSLock()
+    private var cancelled = false
+    private var pendingToken: UUID?
+    private var pendingHost: String?
+    private var pendingPath: String?
+
     override func startLoading() {
         guard let url = request.url else {
-            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            deliver(.fail(URLError(.badURL)))
+            return
+        }
+        guard let host = url.host else {
+            deliver(.fail(URLError(.badURL)))
             return
         }
         let captured = CapturedHTTPRequest(
@@ -557,24 +1090,68 @@ private final class StubURLProtocol: URLProtocol {
             authorization: request.value(forHTTPHeaderField: "Authorization")
         )
         do {
-            let (status, data) = try StubURLProtocolRegistry.shared.handle(captured)
-            guard let response = HTTPURLResponse(
+            let outcome = try StubURLProtocolRegistry.shared.handle(captured)
+            switch outcome {
+            case .respond, .fail:
+                deliver(outcome)
+            case .suspend:
+                let token = StubURLProtocolRegistry.shared.activate(
+                    host: host, path: url.path
+                ) { [weak self] resumed in
+                    self?.deliver(resumed)
+                }
+                stateLock.lock()
+                pendingToken = token
+                pendingHost = host
+                pendingPath = url.path
+                stateLock.unlock()
+            }
+        } catch {
+            deliver(.fail(error))
+        }
+    }
+
+    override func stopLoading() {
+        stateLock.lock()
+        cancelled = true
+        let token = pendingToken
+        let host = pendingHost
+        let path = pendingPath
+        pendingToken = nil
+        stateLock.unlock()
+        if let token, let host, let path {
+            StubURLProtocolRegistry.shared.cancelPending(
+                host: host, path: path, token: token
+            )
+        }
+    }
+
+    private func deliver(_ outcome: StubHTTPOutcome) {
+        stateLock.lock()
+        let isCancelled = cancelled
+        let url = request.url
+        stateLock.unlock()
+        guard !isCancelled else { return }
+        switch outcome {
+        case .respond(let status, let data):
+            guard let url, let response = HTTPURLResponse(
                 url: url,
                 statusCode: status,
                 httpVersion: "HTTP/1.1",
                 headerFields: ["Content-Type": "application/json"]
             ) else {
-                throw URLError(.badServerResponse)
+                client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+                return
             }
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             client?.urlProtocol(self, didLoad: data)
             client?.urlProtocolDidFinishLoading(self)
-        } catch {
+        case .fail(let error):
             client?.urlProtocol(self, didFailWithError: error)
+        case .suspend:
+            break
         }
     }
-
-    override func stopLoading() {}
 
     private static func body(of request: URLRequest) -> Data? {
         if let body = request.httpBody { return body }

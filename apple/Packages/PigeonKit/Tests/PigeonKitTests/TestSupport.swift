@@ -132,6 +132,7 @@ final class FakeHTTPTransport: PigeonHTTPTransport {
     var messageCalls = 0
     var commandCalls: [DeviceCommand] = []
     var stopCalls = 0
+    var pairingEpochs: [UInt64] = []
 
     var snapshotHandler: (() async throws -> PigeonSnapshot)?
     var eventsHandler: ((Int64, Int) async throws -> EventsBatch)?
@@ -148,6 +149,13 @@ final class FakeHTTPTransport: PigeonHTTPTransport {
     var stopHandler: ((String, String) async throws -> StopResponse)?
     var pairHandler: ((String, String, String) async throws -> PairCompleteResponse)?
     var artifactHandler: ((String, Int?) async throws -> ArtifactPreview)?
+    var uploadHandler: ((String, String, Data) async throws -> UploadedAttachment)?
+    var apnsUpdates: [String] = []
+    var apnsHandler: ((String) async throws -> Void)?
+
+    func setPairingEpoch(_ epoch: UInt64) {
+        pairingEpochs.append(epoch)
+    }
 
     func snapshot() async throws -> PigeonSnapshot {
         snapshotCalls += 1
@@ -229,6 +237,18 @@ final class FakeHTTPTransport: PigeonHTTPTransport {
     func pairComplete(code: String, name: String, platform: String) async throws -> PairCompleteResponse {
         guard let pairHandler else { throw Failure.unimplemented("pair") }
         return try await pairHandler(code, name, platform)
+    }
+
+    func uploadMissionAttachment(
+        missionID: String, mediaType: String, data: Data
+    ) async throws -> UploadedAttachment {
+        guard let uploadHandler else { throw Failure.unimplemented("upload") }
+        return try await uploadHandler(missionID, mediaType, data)
+    }
+
+    func updateAPNSToken(_ token: String) async throws {
+        apnsUpdates.append(token)
+        if let apnsHandler { try await apnsHandler(token) }
     }
 }
 

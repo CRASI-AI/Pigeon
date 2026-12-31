@@ -620,4 +620,115 @@ final class EngineRegistryTests: XCTestCase {
             )
         }
     }
+
+    func testEffortResolutionReturnsStructuredOutcomes() {
+        let omitted = EngineModelOption(
+            id: "independent", displayName: "Independent",
+            defaultEffort: nil, efforts: nil
+        )
+        let explicitEmpty = EngineModelOption(
+            id: "empty", displayName: "Empty", defaultEffort: nil, efforts: []
+        )
+        let explicit = EngineModelOption(
+            id: "listed", displayName: "Listed",
+            defaultEffort: "medium", efforts: ["low", "medium", "high"]
+        )
+        let agyListed = EngineModelOption(
+            id: "listed", displayName: "Listed", defaultEffort: "high", efforts: nil
+        )
+        let generic = EngineModelOption(
+            id: "generic", displayName: "Generic", defaultEffort: nil, efforts: nil
+        )
+
+        // Explicit model efforts always win, empty means the model has no
+        // separate effort control, and other engines keep the engine defaults.
+        XCTAssertEqual(
+            EngineRegistry.effortResolution(
+                provider: "agy", model: explicit, defaultEfforts: ["low", "high"]
+            ),
+            .options(["low", "medium", "high"])
+        )
+        for provider in ["agy", "codex", "mcode", "m4"] {
+            XCTAssertEqual(
+                EngineRegistry.effortResolution(
+                    provider: provider, model: explicitEmpty, defaultEfforts: ["low", "high"]
+                ),
+                .modelDoesNotSupportEffort,
+                "provider \(provider)"
+            )
+        }
+
+        // The agy omitempty case: omitted efforts + omitted default effort
+        // means the model offers no separate reasoning choices.
+        for provider in ["agy", "antigravity", " AGY ", "Antigravity"] {
+            XCTAssertEqual(
+                EngineRegistry.effortResolution(
+                    provider: provider, model: omitted, defaultEfforts: ["low", "high"]
+                ),
+                .modelDoesNotSupportEffort,
+                "provider \(provider)"
+            )
+            XCTAssertEqual(
+                EngineRegistry.effortResolution(
+                    provider: provider, model: omitted, defaultEfforts: nil
+                ),
+                .modelDoesNotSupportEffort,
+                "provider \(provider)"
+            )
+        }
+        XCTAssertEqual(
+            EngineRegistry.effortResolution(
+                provider: "agy", model: agyListed, defaultEfforts: ["low", "high"]
+            ),
+            .options(["low", "high"]),
+            "an agy model with a default effort keeps engine defaults"
+        )
+
+        // Other providers fall back to engine defaults, or explicitly report
+        // that the engine default is in effect when none are advertised.
+        for provider in ["codex", "dsh", "mcode", "m4", "minimax", "dsf"] {
+            XCTAssertEqual(
+                EngineRegistry.effortResolution(
+                    provider: provider, model: generic, defaultEfforts: ["low", "high"]
+                ),
+                .options(["low", "high"]),
+                "provider \(provider)"
+            )
+            XCTAssertEqual(
+                EngineRegistry.effortResolution(
+                    provider: provider, model: generic, defaultEfforts: nil
+                ),
+                .useEngineDefault,
+                "provider \(provider)"
+            )
+            XCTAssertEqual(
+                EngineRegistry.effortResolution(
+                    provider: provider, model: generic, defaultEfforts: []
+                ),
+                .useEngineDefault,
+                "provider \(provider)"
+            )
+        }
+
+        // No selected model: engine defaults when present, otherwise the
+        // engine default is in effect.
+        XCTAssertEqual(
+            EngineRegistry.effortResolution(
+                provider: "codex", model: nil, defaultEfforts: ["low"]
+            ),
+            .options(["low"])
+        )
+        XCTAssertEqual(
+            EngineRegistry.effortResolution(
+                provider: "codex", model: nil, defaultEfforts: nil
+            ),
+            .useEngineDefault
+        )
+        XCTAssertEqual(
+            EngineRegistry.effortResolution(
+                provider: "agy", model: nil, defaultEfforts: []
+            ),
+            .useEngineDefault
+        )
+    }
 }

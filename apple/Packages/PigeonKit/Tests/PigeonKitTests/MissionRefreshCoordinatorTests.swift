@@ -59,6 +59,90 @@ final class MissionRefreshCoordinatorTests: XCTestCase {
         XCTAssertEqual(secondSnapshot!.streamID, "stream-beta")
     }
 
+    // MARK: P1-07 same-generation freshness
+
+    func testStaleSnapshotByAppliedCursorIsRejectedAndKeepsPending() {
+        var coordinator = MissionRefreshCoordinator()
+        coordinator.requestSnapshotRefresh()
+        let request = coordinator.beginSnapshotRefresh(
+            generation: generation, streamID: stream
+        )!
+
+        // The same generation's WS has already applied seq 101 while this
+        // snapshot only carries highWater 100. It must not apply and must not
+        // clear the pending refresh demand; the in-flight slot is freed so the
+        // caller can refetch.
+        let stale = coordinator.completeSnapshot(
+            request, responseStreamID: stream, generation: generation, streamID: stream,
+            snapshotHighWater: 100, appliedCursor: 101, appliedHighWater: 101
+        )
+        XCTAssertEqual(stale, .stale)
+        XCTAssertTrue(coordinator.pendingSnapshot)
+        XCTAssertNil(coordinator.inFlightSnapshot)
+        XCTAssertEqual(coordinator.lastAppliedSnapshotSequence, 0)
+
+        let retry = coordinator.beginSnapshotRefresh(
+            generation: generation, streamID: stream
+        )
+        XCTAssertNotNil(retry)
+        XCTAssertGreaterThan(retry!.sequence, request.sequence)
+        let applied = coordinator.completeSnapshot(
+            retry!, responseStreamID: stream, generation: generation, streamID: stream,
+            snapshotHighWater: 101, appliedCursor: 101, appliedHighWater: 101
+        )
+        XCTAssertEqual(applied, .apply(clearPending: true))
+        XCTAssertFalse(coordinator.pendingSnapshot)
+        XCTAssertEqual(coordinator.lastAppliedSnapshotSequence, retry!.sequence)
+    }
+
+    func testStaleSnapshotByAppliedHighWaterIsRejected() {
+        var coordinator = MissionRefreshCoordinator()
+        coordinator.requestSnapshotRefresh()
+        let request = coordinator.beginSnapshotRefresh(
+            generation: generation, streamID: stream
+        )!
+        // Even before the cursor reaches the snapshot's highWater, a snapshot
+        // older than the accepted highWater cannot be applied.
+        let verdict = coordinator.completeSnapshot(
+            request, responseStreamID: stream, generation: generation, streamID: stream,
+            snapshotHighWater: 100, appliedCursor: 90, appliedHighWater: 101
+        )
+        XCTAssertEqual(verdict, .stale)
+        XCTAssertTrue(coordinator.pendingSnapshot)
+        XCTAssertNil(coordinator.inFlightSnapshot)
+        XCTAssertEqual(coordinator.lastAppliedSnapshotSequence, 0)
+    }
+
+    func testEqualHighWaterSnapshotStillAppliesAndStreamResetWinsOverFreshness() {
+        var coordinator = MissionRefreshCoordinator()
+        coordinator.requestSnapshotRefresh()
+        let equal = coordinator.beginSnapshotRefresh(
+            generation: generation, streamID: stream
+        )!
+        XCTAssertEqual(
+            coordinator.completeSnapshot(
+                equal, responseStreamID: stream, generation: generation, streamID: stream,
+                snapshotHighWater: 101, appliedCursor: 101, appliedHighWater: 101
+            ),
+            .apply(clearPending: true)
+        )
+
+        // A new stream may legitimately restart its highWater below the old
+        // cursor; stream mismatch must be reported as a reset, not stale.
+        coordinator.requestSnapshotRefresh()
+        let request = coordinator.beginSnapshotRefresh(
+            generation: generation, streamID: stream
+        )!
+        XCTAssertEqual(
+            coordinator.completeSnapshot(
+                request, responseStreamID: "stream-beta",
+                generation: generation, streamID: stream,
+                snapshotHighWater: 5, appliedCursor: 101, appliedHighWater: 101
+            ),
+            .streamReset
+        )
+    }
+
     func testSnapshotRefreshDuringInFlightKeepsPendingUntilLatestDemandCompletes() {
         var coordinator = MissionRefreshCoordinator()
         coordinator.requestSnapshotRefresh()

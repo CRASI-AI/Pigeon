@@ -34,6 +34,19 @@ struct RoleEngineOption: Identifiable, Equatable, Sendable {
 /// the reasoning-effort fallback rules. Engine order is deterministic:
 /// `agy`, `codex`, `dsh`, `mcode`.
 enum EngineRegistry {
+    /// Structured reasoning-effort resolution. Callers can explain the exact
+    /// outcome instead of reverse-engineering it from an empty option list.
+    enum EffortResolution: Equatable, Sendable {
+        /// The model or engine advertises concrete reasoning choices.
+        case options([String])
+        /// No choices are advertised; the engine default remains in effect.
+        case useEngineDefault
+        /// The selected model explicitly carries no separate effort control.
+        case modelDoesNotSupportEffort
+        /// The engine itself has no reasoning-effort capability.
+        case unsupported
+    }
+
     /// The four engines in frozen order. `EngineSpec` is a value type, so
     /// callers cannot mutate the shared registry.
     static let all: [EngineSpec] = [
@@ -160,7 +173,7 @@ enum EngineRegistry {
         lookup(raw)?.canExecute ?? false
     }
 
-    /// Resolve the reasoning-effort choices for one engine/model combination.
+    /// Resolve one engine/model combination into a structured effort outcome.
     ///
     /// This is the only place that encodes the Go `omitempty` quirk: an
     /// independent agy model carries an explicit empty `efforts` slice in Go,
@@ -169,14 +182,42 @@ enum EngineRegistry {
     /// the omitted and the explicit-empty forms mean "this model offers no
     /// separate reasoning choices", even when the engine advertises defaults.
     /// Aliases such as `antigravity` are canonicalized through `normalize`.
+    static func effortResolution(
+        provider: String,
+        model: EngineModelOption?,
+        defaultEfforts: [String]?
+    ) -> EffortResolution {
+        if let model {
+            if let efforts = model.efforts {
+                return efforts.isEmpty ? .modelDoesNotSupportEffort : .options(efforts)
+            }
+            if normalize(provider) == "agy", model.defaultEffort == nil {
+                return .modelDoesNotSupportEffort
+            }
+        }
+        let defaults = defaultEfforts ?? []
+        return defaults.isEmpty ? .useEngineDefault : .options(defaults)
+    }
+
+    /// Resolve the reasoning-effort choices for one engine/model combination.
+    /// `effortOptions` is the legacy list shape, delegated to
+    /// `effortResolution` so both views can never disagree.
     static func effortOptions(
         provider: String,
         model: EngineModelOption?,
         defaultEfforts: [String]?
     ) -> [String] {
-        guard let model else { return defaultEfforts ?? [] }
-        if let efforts = model.efforts { return efforts }
-        if normalize(provider) == "agy", model.defaultEffort == nil { return [] }
-        return defaultEfforts ?? []
+        switch effortResolution(
+            provider: provider, model: model, defaultEfforts: defaultEfforts
+        ) {
+        case .options(let options):
+            return options
+        case .useEngineDefault, .modelDoesNotSupportEffort, .unsupported:
+            return []
+        }
     }
 }
+
+/// Convenience alias so callers can name the structured result without
+/// reaching through the registry namespace.
+typealias EffortResolution = EngineRegistry.EffortResolution

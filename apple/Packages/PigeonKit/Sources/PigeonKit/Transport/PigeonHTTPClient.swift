@@ -10,9 +10,18 @@ public enum PigeonClientError: Error, Equatable, Sendable, LocalizedError {
     case http(status: Int, code: String?, message: String?)
     case commandFailed(code: String, message: String, retryable: Bool)
     case offline
+    /// The pairing this request was issued for is no longer current. Callers
+    /// must silently discard the result: it belongs to an old server or an old
+    /// bearer token and must never touch the new pairing's state.
+    case pairingEpochChanged
 
     public var isUnauthorized: Bool {
         if case .unauthorized = self { return true }
+        return false
+    }
+
+    public var isPairingEpochChanged: Bool {
+        if case .pairingEpochChanged = self { return true }
         return false
     }
 
@@ -38,6 +47,8 @@ public enum PigeonClientError: Error, Equatable, Sendable, LocalizedError {
             return "\(code)：\(message)"
         case .offline:
             return "当前离线"
+        case .pairingEpochChanged:
+            return "配对已变更，旧请求已丢弃"
         }
     }
 }
@@ -48,6 +59,9 @@ public protocol PigeonHTTPTransport: AnyObject {
     var baseURL: URL? { get set }
     var bearerToken: String? { get set }
 
+    /// Advance the client-side pairing identity. Transports that do not model
+    /// pairing epochs inherit a no-op.
+    func setPairingEpoch(_ epoch: UInt64)
     func resetConnections()
     func snapshot() async throws -> PigeonSnapshot
     func events(after: Int64, limit: Int) async throws -> EventsBatch
@@ -74,6 +88,8 @@ public protocol PigeonHTTPTransport: AnyObject {
 }
 
 public extension PigeonHTTPTransport {
+    func setPairingEpoch(_ epoch: UInt64) {}
+
     func resetConnections() {}
 
     /// Test transports that do not model local telemetry inherit an empty
@@ -173,39 +189,118 @@ public extension PigeonHTTPTransport {
 /// * Non-2xx bodies are mapped to the frozen protocol Error shape; any 401 is
 ///   surfaced as `.unauthorized` so PigeonStore can clear the Keychain token.
 public final class PigeonHTTPClient: PigeonHTTPTransport {
-    public var baseURL: URL?
-    public var bearerToken: String?
-
-    private let sessionLock = NSLock()
-    private var session: URLSession
-    private let managesSession: Bool
+    private let stateLock = NSLock()
+    private var _baseURL: URL?
+    private var _bearerToken: String?
+    private var _pairingEpoch: UInt64 = 0
+    private var _readSession: URLSession
+    private var _controlSession: URLSession
+    private let managesReadSession: Bool
+    private let managesControlSession: Bool
     private let retryDelaysNanoseconds: [UInt64]
+
+    public var baseURL: URL? {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return _baseURL
+        }
+        set {
+            stateLock.lock()
+            _baseURL = newValue
+            stateLock.unlock()
+        }
+    }
+
+    public var bearerToken: String? {
+        get {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return _bearerToken
+        }
+        set {
+            stateLock.lock()
+            _bearerToken = newValue
+            stateLock.unlock()
+        }
+    }
+
+    /// Current pairing identity. Strictly monotonic; non-increasing updates are
+    /// ignored so a late caller can never rewind the transport's epoch.
+    public var pairingEpoch: UInt64 {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _pairingEpoch
+    }
+
+    /// Internal alias for the transport's active pairing identity.
+    var activeEpoch: UInt64 { pairingEpoch }
 
     public init(
         baseURL: URL? = nil,
         bearerToken: String? = nil,
         session: URLSession? = nil,
+        controlSession: URLSession? = nil,
         retryDelaysNanoseconds: [UInt64] = [400_000_000, 1_200_000_000]
     ) {
-        self.baseURL = baseURL
-        self.bearerToken = bearerToken
+        self._baseURL = baseURL
+        self._bearerToken = bearerToken
         self.retryDelaysNanoseconds = retryDelaysNanoseconds
         if let session {
-            self.session = session
-            self.managesSession = false
+            self._readSession = session
+            self.managesReadSession = false
         } else {
-            self.session = Self.makeSession()
-            self.managesSession = true
+            self._readSession = Self.makeSession()
+            self.managesReadSession = true
+        }
+        if let controlSession {
+            self._controlSession = controlSession
+            self.managesControlSession = false
+        } else if let session {
+            // Callers that inject one test session source-compatibly get a
+            // separate control session built from the same configuration
+            // (same URLProtocol stubs) so control and read stay isolated.
+            self._controlSession = URLSession(configuration: session.configuration)
+            self.managesControlSession = false
+        } else {
+            self._controlSession = Self.makeSession()
+            self.managesControlSession = true
         }
     }
 
+    /// Rebuilds and cancels only the read session. An in-flight control
+    /// command (`command`, `stop`) shares nothing with it and keeps running.
     public func resetConnections() {
-        guard managesSession else { return }
-        sessionLock.lock()
-        let previous = session
-        session = Self.makeSession()
-        sessionLock.unlock()
+        stateLock.lock()
+        let previous = _readSession
+        _readSession = managesReadSession
+            ? Self.makeSession()
+            : URLSession(configuration: previous.configuration)
+        stateLock.unlock()
         previous.invalidateAndCancel()
+    }
+
+    /// A larger epoch is a new pairing. Both transport sessions are rebuilt
+    /// and the old ones invalidated so every request from the previous pairing
+    /// fails fast instead of leaking its budget/state into the new pairing.
+    public func setPairingEpoch(_ epoch: UInt64) {
+        stateLock.lock()
+        guard epoch > _pairingEpoch else {
+            stateLock.unlock()
+            return
+        }
+        _pairingEpoch = epoch
+        let previousRead = _readSession
+        let previousControl = _controlSession
+        _readSession = managesReadSession
+            ? Self.makeSession()
+            : URLSession(configuration: previousRead.configuration)
+        _controlSession = managesControlSession
+            ? Self.makeSession()
+            : URLSession(configuration: previousControl.configuration)
+        stateLock.unlock()
+        previousRead.invalidateAndCancel()
+        previousControl.invalidateAndCancel()
     }
 
     private static func makeSession() -> URLSession {
@@ -220,13 +315,6 @@ public final class PigeonHTTPClient: PigeonHTTPTransport {
         configuration.timeoutIntervalForResource = 30
         configuration.waitsForConnectivity = false
         return URLSession(configuration: configuration)
-    }
-
-    private func currentSession() -> URLSession {
-        sessionLock.lock()
-        let current = session
-        sessionLock.unlock()
-        return current
     }
 
     public func snapshot() async throws -> PigeonSnapshot {
@@ -342,7 +430,7 @@ public final class PigeonHTTPClient: PigeonHTTPTransport {
         let body = try JSONEncoder().encode(command)
         let response: CommandResponse = try await send(
             method: "POST", path: "/v0/commands", bodyData: body,
-            authenticated: true, idempotent: true
+            authenticated: true, idempotent: true, control: true
         )
         if response.status == "ok" || response.status == "pending" || response.status == "queued" {
             return response
@@ -369,7 +457,7 @@ public final class PigeonHTTPClient: PigeonHTTPTransport {
         let body = try JSONEncoder().encode(StopRequest(reason: reason, msgID: msgID))
         let response: StopResponse = try await send(
             method: "POST", path: "/v0/stop", bodyData: body,
-            authenticated: true, idempotent: true
+            authenticated: true, idempotent: true, control: true
         )
         guard response.status == "ok" else {
             throw PigeonClientError.http(status: 200, code: response.status, message: "stop rejected")
@@ -441,12 +529,12 @@ public final class PigeonHTTPClient: PigeonHTTPTransport {
     private func send<T: Decodable>(
         method: String, path: String, query: [URLQueryItem] = [],
         bodyData: Data?, contentType: String? = nil, authenticated: Bool,
-        idempotent: Bool
+        idempotent: Bool, control: Bool = false
     ) async throws -> T {
         let data = try await perform(
             method: method, path: path, query: query, bodyData: bodyData,
             contentType: contentType, authenticated: authenticated,
-            idempotent: idempotent
+            idempotent: idempotent, control: control
         )
         do {
             return try JSONDecoder().decode(T.self, from: data)
@@ -455,12 +543,47 @@ public final class PigeonHTTPClient: PigeonHTTPTransport {
         }
     }
 
+    /// Snapshot of everything a single request belongs to. The epoch, base URL,
+    /// bearer token and URLSession are captured together at entry so a pairing
+    /// change mid-flight can only ever invalidate this request, never redirect
+    /// it to the new server.
+    private struct RequestContext {
+        let epoch: UInt64
+        let baseURL: URL?
+        let bearerToken: String?
+        let session: URLSession
+    }
+
+    private func makeRequestContext(control: Bool) -> RequestContext {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return RequestContext(
+            epoch: _pairingEpoch,
+            baseURL: _baseURL,
+            bearerToken: _bearerToken,
+            session: control ? _controlSession : _readSession
+        )
+    }
+
+    private func currentEpoch() -> UInt64 {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _pairingEpoch
+    }
+
+    private func ensureEpochCurrent(_ epoch: UInt64) throws {
+        guard epoch == currentEpoch() else {
+            throw PigeonClientError.pairingEpochChanged
+        }
+    }
+
     private func perform(
         method: String, path: String, query: [URLQueryItem] = [],
         bodyData: Data?, contentType: String?, authenticated: Bool,
-        idempotent: Bool
+        idempotent: Bool, control: Bool = false
     ) async throws -> Data {
-        guard let baseURL else {
+        let context = makeRequestContext(control: control)
+        guard let baseURL = context.baseURL else {
             throw PigeonClientError.invalidConfiguration("服务端地址尚未设置")
         }
         guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
@@ -482,7 +605,7 @@ public final class PigeonHTTPClient: PigeonHTTPTransport {
             )
         }
         if authenticated {
-            guard let token = bearerToken, !token.isEmpty else {
+            guard let token = context.bearerToken, !token.isEmpty else {
                 throw PigeonClientError.unauthorized(code: "UNAUTHENTICATED", message: "缺少设备 Bearer Token")
             }
             request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -491,14 +614,19 @@ public final class PigeonHTTPClient: PigeonHTTPTransport {
         let retryDelays = Array(retryDelaysNanoseconds.prefix(2))
         var attempt = 0
         while true {
+            try ensureEpochCurrent(context.epoch)
             do {
-                let (data, response) = try await currentSession().data(for: request)
+                let (data, response) = try await context.session.data(for: request)
+                try ensureEpochCurrent(context.epoch)
                 return try Self.validated(data: data, response: response)
             } catch is CancellationError {
+                try ensureEpochCurrent(context.epoch)
                 throw CancellationError()
             } catch let error as URLError where error.code == .cancelled {
+                try ensureEpochCurrent(context.epoch)
                 throw CancellationError()
             } catch let error as URLError {
+                try ensureEpochCurrent(context.epoch)
                 guard idempotent,
                       Self.isTransientURLError(error.code),
                       attempt < retryDelays.count else {
@@ -506,15 +634,18 @@ public final class PigeonHTTPClient: PigeonHTTPTransport {
                 }
                 let delay = retryDelays[attempt]
                 attempt += 1
-                resetConnections()
                 do {
                     try await Task.sleep(nanoseconds: delay)
                 } catch {
                     throw CancellationError()
                 }
+                try ensureEpochCurrent(context.epoch)
             } catch let error as PigeonClientError {
+                if error.isPairingEpochChanged { throw error }
+                try ensureEpochCurrent(context.epoch)
                 throw error
             } catch {
+                try ensureEpochCurrent(context.epoch)
                 throw PigeonClientError.transport(error.localizedDescription)
             }
         }

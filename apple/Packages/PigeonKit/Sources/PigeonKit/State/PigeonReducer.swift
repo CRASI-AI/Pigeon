@@ -57,12 +57,24 @@ public enum PigeonReducer {
         }
         let freshStream = state.streamID.isEmpty
         state.streamID = snapshot.streamID
-        state.highWater = snapshot.highWater
-        state.control = snapshot.control
-        state.missions = snapshot.missions
+        state.highWater = max(state.highWater, snapshot.highWater)
+        if let currentControl = state.control {
+            if Self.isAtLeastAsNew(
+                epoch: snapshot.control.epoch, rev: snapshot.control.rev, than: currentControl
+            ) {
+                state.control = snapshot.control
+            }
+        } else {
+            state.control = snapshot.control
+        }
+        state.missions = mergeMissions(existing: state.missions, incoming: snapshot.missions)
         state.sessions = snapshot.sessions
-        state.roles = sortedRoles(snapshot.roles)
-        state.workspaceBindings = sortedWorkspaceBindings(snapshot.workspaceBindings)
+        state.roles = sortedRoles(mergeRoles(existing: state.roles, incoming: snapshot.roles))
+        state.workspaceBindings = sortedWorkspaceBindings(
+            mergeWorkspaceBindings(
+                existing: state.workspaceBindings, incoming: snapshot.workspaceBindings
+            )
+        )
         for gate in snapshot.gates {
             upsertGate(gate, into: &state)
         }
@@ -242,7 +254,7 @@ public enum PigeonReducer {
                 apply(archivedMission: MissionSnapshot(
                     id: current.id, title: current.title, workspaceKey: current.workspaceKey,
                     templateRef: current.templateRef, ledgerRev: current.ledgerRev, state: "archived",
-                    rev: max(event.entityRev, current.rev + 1), createdAt: current.createdAt,
+                    rev: max(current.rev, event.entityRev), createdAt: current.createdAt,
                     updatedAt: event.at
                 ), to: &state)
             }
@@ -350,6 +362,10 @@ public enum PigeonReducer {
         let epoch = projection["epoch"]?.int64Value ?? current.epoch
         let rev = projection["rev"]?.int64Value ?? current.rev
         let stopped = projection["stopped"]?.boolValue ?? (kind == "control.stopped")
+        if let existing = state.control,
+           !isAtLeastAsNew(epoch: epoch, rev: rev, than: existing) {
+            return
+        }
         state.control = SnapshotControl(streamID: current.streamID, epoch: epoch, stopped: stopped, rev: rev)
     }
 
@@ -365,6 +381,7 @@ public enum PigeonReducer {
 
     public static func apply(createdMission mission: MissionSnapshot, to state: inout PigeonState) {
         if let index = state.missions.firstIndex(where: { candidate in candidate.id == mission.id }) {
+            guard mission.rev >= state.missions[index].rev else { return }
             state.missions[index] = mission
         } else {
             state.missions.append(mission)
@@ -430,14 +447,18 @@ public enum PigeonReducer {
     /// the next command does not race the event-driven snapshot refresh.
     public static func apply(detachedSession result: SessionDetachedResult, to state: inout PigeonState) {
         guard !result.missionID.isEmpty else { return }
-        state.sessions.removeAll { existing in
-            existing.missionID == result.missionID &&
-                existing.slot == result.slot && existing.active
-        }
+        // Check the authoritative mission revision before any side effect: a
+        // late receipt from an older bind generation must not retire the newer
+        // active session or advance the revision.
         guard let index = state.missions.firstIndex(where: { mission in
             mission.id == result.missionID
         }) else { return }
         let current = state.missions[index]
+        guard result.rev >= current.rev else { return }
+        state.sessions.removeAll { existing in
+            existing.missionID == result.missionID &&
+                existing.slot == result.slot && existing.active
+        }
         guard result.rev > current.rev else { return }
         state.missions[index] = MissionSnapshot(
             id: current.id, title: current.title, workspaceKey: current.workspaceKey,
@@ -449,11 +470,13 @@ public enum PigeonReducer {
     public static func apply(postResult result: PostMessageResult, to state: inout PigeonState) {
         if let index = state.missions.firstIndex(where: { candidate in candidate.id == result.message.missionID }) {
             let current = state.missions[index]
-            state.missions[index] = MissionSnapshot(
-                id: current.id, title: current.title, workspaceKey: current.workspaceKey,
-                templateRef: current.templateRef, ledgerRev: current.ledgerRev, state: current.state,
-                rev: result.rev, createdAt: current.createdAt, updatedAt: current.updatedAt
-            )
+            if result.rev > current.rev {
+                state.missions[index] = MissionSnapshot(
+                    id: current.id, title: current.title, workspaceKey: current.workspaceKey,
+                    templateRef: current.templateRef, ledgerRev: current.ledgerRev, state: current.state,
+                    rev: result.rev, createdAt: current.createdAt, updatedAt: current.updatedAt
+                )
+            }
         }
         upsertMessage(result.message, into: &state)
     }
@@ -467,12 +490,20 @@ public enum PigeonReducer {
     }
 
     public static func apply(control: ControlView, to state: inout PigeonState) {
+        if let current = state.control,
+           !isAtLeastAsNew(epoch: control.epoch, rev: control.rev, than: current) {
+            return
+        }
         state.control = SnapshotControl(
             streamID: control.streamID, epoch: control.epoch, stopped: control.stopped, rev: control.rev
         )
     }
 
     public static func apply(stop: StopResponse, to state: inout PigeonState) {
+        if let current = state.control,
+           !isAtLeastAsNew(epoch: stop.epoch, rev: stop.rev, than: current) {
+            return
+        }
         state.control = SnapshotControl(
             streamID: stop.streamID, epoch: stop.epoch, stopped: stop.stopped, rev: stop.rev
         )
@@ -540,6 +571,92 @@ public enum PigeonReducer {
         default:
             return 1
         }
+    }
+
+    /// Control state is ordered by `(epoch, rev)`: a newer epoch always wins,
+    /// and within one epoch a higher revision wins. Equal identifiers are
+    /// idempotent and accepted so snapshot/event copies converge.
+    private static func isAtLeastAsNew(
+        epoch: Int64, rev: Int64, than current: SnapshotControl
+    ) -> Bool {
+        if epoch != current.epoch { return epoch > current.epoch }
+        return rev >= current.rev
+    }
+
+    /// Entity-level merge for snapshots: never let a snapshot replace an
+    /// already accepted newer version of the same entity. Entities absent from
+    /// the snapshot are retained (they may have arrived through a command
+    /// receipt after the snapshot was generated); the identity is still
+    /// cleared by delete events/receipts and stream resets.
+    private static func mergeMissions(
+        existing: [MissionSnapshot], incoming: [MissionSnapshot]
+    ) -> [MissionSnapshot] {
+        var existingByID: [String: MissionSnapshot] = [:]
+        existingByID.reserveCapacity(existing.count)
+        for mission in existing where existingByID[mission.id] == nil {
+            existingByID[mission.id] = mission
+        }
+        var incomingIDs: Set<String> = []
+        var merged: [MissionSnapshot] = []
+        merged.reserveCapacity(max(existing.count, incoming.count))
+        for mission in incoming {
+            incomingIDs.insert(mission.id)
+            if let current = existingByID[mission.id], current.rev > mission.rev {
+                merged.append(current)
+            } else {
+                merged.append(mission)
+            }
+        }
+        for mission in existing where !incomingIDs.contains(mission.id) {
+            merged.append(mission)
+        }
+        return merged
+    }
+
+    private static func mergeRoles(
+        existing: [RoleProfile], incoming: [RoleProfile]
+    ) -> [RoleProfile] {
+        var existingBySlot: [String: RoleProfile] = [:]
+        for role in existing where existingBySlot[role.slot] == nil {
+            existingBySlot[role.slot] = role
+        }
+        var incomingSlots: Set<String> = []
+        var merged: [RoleProfile] = []
+        for role in incoming {
+            incomingSlots.insert(role.slot)
+            if let current = existingBySlot[role.slot], current.rev > role.rev {
+                merged.append(current)
+            } else {
+                merged.append(role)
+            }
+        }
+        for role in existing where !incomingSlots.contains(role.slot) {
+            merged.append(role)
+        }
+        return merged
+    }
+
+    private static func mergeWorkspaceBindings(
+        existing: [WorkspaceBinding], incoming: [WorkspaceBinding]
+    ) -> [WorkspaceBinding] {
+        var existingByKey: [String: WorkspaceBinding] = [:]
+        for binding in existing where existingByKey[binding.workspaceKey] == nil {
+            existingByKey[binding.workspaceKey] = binding
+        }
+        var incomingKeys: Set<String> = []
+        var merged: [WorkspaceBinding] = []
+        for binding in incoming {
+            incomingKeys.insert(binding.workspaceKey)
+            if let current = existingByKey[binding.workspaceKey], current.rev > binding.rev {
+                merged.append(current)
+            } else {
+                merged.append(binding)
+            }
+        }
+        for binding in existing where !incomingKeys.contains(binding.workspaceKey) {
+            merged.append(binding)
+        }
+        return merged
     }
 
     private static func sortedRoles(_ roles: [RoleProfile]) -> [RoleProfile] {
