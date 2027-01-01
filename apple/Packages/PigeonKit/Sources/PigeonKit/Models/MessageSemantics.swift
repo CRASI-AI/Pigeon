@@ -585,3 +585,266 @@ public enum MessagePresentation {
         return String(characters[index...]).trimmingCharacters(in: .whitespaces).isEmpty
     }
 }
+
+// MARK: - Collapsed body preview
+
+/// Pure presentation plan for a long message body. `previewText` is safe to
+/// hand straight to `MarkdownDocument.parse`: it never contains the hidden
+/// tail, and an excerpt that ends inside an open fenced code block is closed
+/// with a matching fence so the parser cannot swallow the rest of the UI.
+public struct MessageBodyCollapsePreview: Equatable, Sendable {
+    public let previewText: String
+    public let isCollapsible: Bool
+    public let totalCharacters: Int
+    public let totalLines: Int
+    public let previewCharacters: Int
+    public let previewLines: Int
+    public let omittedCharacters: Int
+    public let omittedLines: Int
+    public let closesOpenCodeFence: Bool
+
+    /// Label for the "expand" affordance, e.g. `展开全文（约 58.7 千字）`.
+    public var expandButtonTitle: String {
+        let thousands = Double(totalCharacters) / 1000.0
+        let formatted = String(
+            format: "%.1f",
+            locale: Locale(identifier: "en_US_POSIX"),
+            thousands
+        )
+        return "展开全文（约 \(formatted) 千字）"
+    }
+
+    public var collapseButtonTitle: String { "收起" }
+}
+
+/// Decides whether a rendered message body should collapse to a bounded
+/// preview and computes that preview from the plain Markdown source. The
+/// policy is a pure value type and never mutates the body, so copy, quick
+/// forward and raw-body helpers keep their full fidelity.
+public struct MessageBodyCollapsePolicy: Equatable, Sendable {
+    public static let standard = MessageBodyCollapsePolicy()
+
+    public let characterLimit: Int
+    public let lineLimit: Int
+    public let minimumSavedCharacters: Int
+    public let minimumSavedLines: Int
+
+    public init(
+        characterLimit: Int = 1_500,
+        lineLimit: Int = 18,
+        minimumSavedCharacters: Int = 300,
+        minimumSavedLines: Int = 6
+    ) {
+        self.characterLimit = characterLimit
+        self.lineLimit = lineLimit
+        self.minimumSavedCharacters = minimumSavedCharacters
+        self.minimumSavedLines = minimumSavedLines
+    }
+
+    /// Kinds rendered as Markdown message bodies are eligible to collapse.
+    /// Human notes, gate/artifact cards, dispatch rows and running progress
+    /// rows use dedicated presentations and must never collapse.
+    public static func isEligible(kind: String) -> Bool {
+        switch kind {
+        case PigeonMessageKind.chatHuman,
+             PigeonMessageKind.gateCard,
+             PigeonMessageKind.reportArtifact,
+             PigeonMessageKind.commandDispatch,
+             PigeonMessageKind.reportProgress:
+            return false
+        default:
+            return true
+        }
+    }
+
+    public func preview(for text: String, kind: String) -> MessageBodyCollapsePreview {
+        let normalized = Self.normalizedNewlines(text)
+        let totalCharacters = normalized.count
+        let totalLines = normalized.components(separatedBy: "\n").count
+        let triggered = Self.isEligible(kind: kind)
+            && (totalCharacters > characterLimit || totalLines > lineLimit)
+        guard triggered else {
+            return nonCollapsible(
+                originalText: text,
+                totalCharacters: totalCharacters,
+                totalLines: totalLines
+            )
+        }
+
+        let lines = normalized.components(separatedBy: "\n")
+        let lineCapped = lines.prefix(max(0, lineLimit)).joined(separator: "\n")
+        let excerpt = Self.characterCapped(lineCapped, limit: characterLimit)
+        let fenceClosure = Self.openCodeFenceClosure(in: excerpt)
+        let finalPreviewText: String
+        let closesOpenCodeFence: Bool
+        if let fenceClosure {
+            finalPreviewText = excerpt + "\n" + fenceClosure
+            closesOpenCodeFence = true
+        } else {
+            finalPreviewText = excerpt
+            closesOpenCodeFence = false
+        }
+
+        let previewCharacters = finalPreviewText.count
+        let previewLines = finalPreviewText.components(separatedBy: "\n").count
+        let omittedCharacters = totalCharacters - previewCharacters
+        let omittedLines = totalLines - previewLines
+        let isCollapsible = omittedCharacters >= minimumSavedCharacters
+            || omittedLines >= minimumSavedLines
+        guard isCollapsible else {
+            // A fence closure can erode the savings of a barely-over-limit
+            // body; fall back to the exact original text and zeroed counts.
+            return nonCollapsible(
+                originalText: text,
+                totalCharacters: totalCharacters,
+                totalLines: totalLines
+            )
+        }
+        return MessageBodyCollapsePreview(
+            previewText: finalPreviewText,
+            isCollapsible: true,
+            totalCharacters: totalCharacters,
+            totalLines: totalLines,
+            previewCharacters: previewCharacters,
+            previewLines: previewLines,
+            omittedCharacters: omittedCharacters,
+            omittedLines: omittedLines,
+            closesOpenCodeFence: closesOpenCodeFence
+        )
+    }
+
+    private func nonCollapsible(
+        originalText: String,
+        totalCharacters: Int,
+        totalLines: Int
+    ) -> MessageBodyCollapsePreview {
+        MessageBodyCollapsePreview(
+            previewText: originalText,
+            isCollapsible: false,
+            totalCharacters: totalCharacters,
+            totalLines: totalLines,
+            previewCharacters: totalCharacters,
+            previewLines: totalLines,
+            omittedCharacters: 0,
+            omittedLines: 0,
+            closesOpenCodeFence: false
+        )
+    }
+
+    private static func normalizedNewlines(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+    }
+
+    /// Clips `text` to `limit` characters, cutting at the last newline inside
+    /// the clipped prefix so a preview never ends with half a line. A single
+    /// long line with no interior newline keeps the hard character clip.
+    private static func characterCapped(_ text: String, limit: Int) -> String {
+        guard limit > 0 else { return "" }
+        guard text.count > limit else { return text }
+        let clipped = String(text.prefix(limit))
+        guard let lastNewline = clipped.lastIndex(of: "\n"),
+              lastNewline != clipped.startIndex else {
+            return clipped
+        }
+        return String(clipped[..<lastNewline])
+    }
+
+    // MARK: Fenced code block closure
+
+    private struct FenceState {
+        let character: Character
+        let count: Int
+        let prefix: String
+    }
+
+    private struct FenceLine {
+        let prefix: String
+        let content: String
+    }
+
+    /// Returns the marker text that closes a fence left open at the end of the
+    /// excerpt, or nil when every fence in the excerpt is already closed.
+    private static func openCodeFenceClosure(in excerpt: String) -> String? {
+        let lines = excerpt.components(separatedBy: "\n")
+        var openFence: FenceState?
+        for line in lines {
+            if let current = openFence {
+                if isClosingFenceLine(
+                    line,
+                    character: current.character,
+                    minimumCount: current.count
+                ) {
+                    openFence = nil
+                }
+            } else if let opening = openingFenceLine(line) {
+                openFence = opening
+            }
+        }
+        guard let openFence else { return nil }
+        return openFence.prefix + String(repeating: openFence.character, count: openFence.count)
+    }
+
+    /// Splits a line into the prefix that must be repeated on a synthetic
+    /// closing line (blockquote markers plus indentation) and the remaining
+    /// content. At most two blockquote levels are stripped, mirroring
+    /// `MarkdownDocument`'s nesting limit. Any remaining indentation is kept so
+    /// list-indented fences can be closed with the same prefix.
+    private static func splitFencePrefix(_ line: String) -> FenceLine {
+        var index = line.startIndex
+        var quoteLevels = 0
+        while quoteLevels < maxMarkdownNestingDepth {
+            var cursor = index
+            var spaces = 0
+            while cursor < line.endIndex, line[cursor] == " ", spaces < 3 {
+                cursor = line.index(after: cursor)
+                spaces += 1
+            }
+            guard cursor < line.endIndex, line[cursor] == ">" else { break }
+            cursor = line.index(after: cursor)
+            if cursor < line.endIndex, line[cursor] == " " || line[cursor] == "\t" {
+                cursor = line.index(after: cursor)
+            }
+            index = cursor
+            quoteLevels += 1
+        }
+        while index < line.endIndex, line[index] == " " || line[index] == "\t" {
+            index = line.index(after: index)
+        }
+        return FenceLine(
+            prefix: String(line[..<index]),
+            content: String(line[index...])
+        )
+    }
+
+    private static func openingFenceLine(_ line: String) -> FenceState? {
+        let candidate = splitFencePrefix(line)
+        let characters = Array(candidate.content)
+        guard let first = characters.first, first == "`" || first == "~" else { return nil }
+        var runEnd = 0
+        while runEnd < characters.count, characters[runEnd] == first {
+            runEnd += 1
+        }
+        guard runEnd >= 3 else { return nil }
+        let rest = String(characters[runEnd...]).trimmingCharacters(in: .whitespaces)
+        if first == "`" && rest.contains("`") { return nil }
+        return FenceState(character: first, count: runEnd, prefix: candidate.prefix)
+    }
+
+    private static func isClosingFenceLine(
+        _ line: String,
+        character: Character,
+        minimumCount: Int
+    ) -> Bool {
+        let candidate = splitFencePrefix(line)
+        let characters = Array(candidate.content)
+        guard let first = characters.first, first == character else { return false }
+        var runEnd = 0
+        while runEnd < characters.count, characters[runEnd] == character {
+            runEnd += 1
+        }
+        guard runEnd >= minimumCount else { return false }
+        return String(characters[runEnd...]).trimmingCharacters(in: .whitespaces).isEmpty
+    }
+}

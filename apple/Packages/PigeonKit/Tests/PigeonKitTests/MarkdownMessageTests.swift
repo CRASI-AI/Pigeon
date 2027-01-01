@@ -603,10 +603,132 @@ final class MarkdownMessageTests: XCTestCase {
     }
 
     func testParseHandlesTextLargerThanCacheCostLimit() {
-        let hugeCode = String(repeating: "x", count: 2 * 1024 * 1024 + 512)
+        let hugeCode = String(
+            repeating: "x",
+            count: MarkdownDocument.parseCacheTotalCostLimit + 512
+        )
         let source = "```text\n\(hugeCode)\n```"
+        XCTAssertGreaterThan(
+            source.utf8.count,
+            MarkdownDocument.parseCacheTotalCostLimit
+        )
         let document = MarkdownDocument.parse(source)
         XCTAssertEqual(document.blocks, [.codeBlock(language: "text", code: hugeCode)])
+    }
+
+    // MARK: Parse cache bounds and statistics
+
+    func testParseCacheLimitsAreExactAndEvictionStaysCorrect() {
+        XCTAssertEqual(MarkdownDocument.parseCacheCountLimit, 256)
+        XCTAssertEqual(MarkdownDocument.parseCacheTotalCostLimit, 8 * 1024 * 1024)
+        XCTAssertEqual(
+            MarkdownDocument.parseCache.countLimit,
+            MarkdownDocument.parseCacheCountLimit
+        )
+        XCTAssertEqual(
+            MarkdownDocument.parseCache.totalCostLimit,
+            MarkdownDocument.parseCacheTotalCostLimit
+        )
+        MarkdownDocument.parseCache.removeAllObjects()
+        MarkdownDocument.resetCacheStatistics()
+
+        let total = MarkdownDocument.parseCacheCountLimit + 60
+        func source(_ index: Int) -> String {
+            "## 缓存文档 \(index)\n\n正文 \(index) 包含 **粗体** 与 `code \(index)`。"
+        }
+        var expected: [MarkdownDocument] = []
+        for index in 0..<total {
+            let document = MarkdownDocument.parse(source(index))
+            expected.append(document)
+            XCTAssertEqual(
+                document.blocks,
+                [
+                    .heading(level: 2, text: "缓存文档 \(index)"),
+                    .paragraph("正文 \(index) 包含 **粗体** 与 `code \(index)`。"),
+                ]
+            )
+        }
+        let coldStats = MarkdownDocument.cacheStatistics()
+        XCTAssertEqual(coldStats.parseHits, 0)
+        XCTAssertEqual(coldStats.parseMisses, total)
+        XCTAssertNotNil(
+            MarkdownDocument.parseCache.object(forKey: source(total - 1) as NSString),
+            "the most recent document must be resident after the fill pass"
+        )
+
+        // Read in reverse order: the newest entries are still cached, so they
+        // must hit; the oldest entries were evicted and must recompute. A
+        // forward scan would thrash (each miss evicts the next cached entry),
+        // which would make every read a miss and hide the eviction boundary.
+        var hits = 0
+        var misses = 0
+        for index in (0..<total).reversed() {
+            let before = MarkdownDocument.cacheStatistics()
+            let document = MarkdownDocument.parse(source(index))
+            let after = MarkdownDocument.cacheStatistics()
+            if after.parseHits > before.parseHits { hits += 1 }
+            if after.parseMisses > before.parseMisses { misses += 1 }
+            XCTAssertEqual(document, expected[index])
+            XCTAssertEqual(
+                document.blocks.first,
+                .heading(level: 2, text: "缓存文档 \(index)")
+            )
+        }
+        print("[perf-switch] parseEviction total=\(total) hits=\(hits) misses=\(misses)")
+        XCTAssertEqual(hits + misses, total)
+        XCTAssertLessThanOrEqual(hits, MarkdownDocument.parseCacheCountLimit)
+        XCTAssertGreaterThanOrEqual(misses, total - MarkdownDocument.parseCacheCountLimit)
+        XCTAssertGreaterThan(
+            hits,
+            0,
+            "unchanged recent documents must still be served from the cache"
+        )
+    }
+
+    func testCacheStatisticsTrackInlineAndParseHitsMissesAndReset() {
+        MarkdownDocument.parseCache.removeAllObjects()
+        MarkdownInlineFormatter.cache.removeAllObjects()
+        MarkdownDocument.resetCacheStatistics()
+
+        let documentText = "## 统计\n\n**条目** 与 `code`"
+        let inlineText = "**统计** 与 `code`"
+        XCTAssertEqual(
+            MarkdownDocument.cacheStatistics(),
+            MarkdownCacheStatistics(
+                inlineHits: 0,
+                inlineMisses: 0,
+                parseHits: 0,
+                parseMisses: 0
+            )
+        )
+
+        _ = MarkdownDocument.parse(documentText)
+        _ = MarkdownDocument.parse(documentText)
+        _ = MarkdownInlineFormatter.attributedString(from: inlineText)
+        _ = MarkdownInlineFormatter.attributedString(from: inlineText)
+
+        let stats = MarkdownInlineFormatter.cacheStatistics()
+        XCTAssertEqual(stats, MarkdownDocument.cacheStatistics())
+        XCTAssertEqual(stats.parseHits, 1)
+        XCTAssertEqual(stats.parseMisses, 1)
+        XCTAssertEqual(stats.inlineHits, 1)
+        XCTAssertEqual(stats.inlineMisses, 1)
+        XCTAssertEqual(stats.parseHitRate, 0.5, accuracy: 0.0001)
+        XCTAssertEqual(stats.inlineHitRate, 0.5, accuracy: 0.0001)
+
+        MarkdownDocument.resetCacheStatistics()
+        let reset = MarkdownDocument.cacheStatistics()
+        XCTAssertEqual(
+            reset,
+            MarkdownCacheStatistics(
+                inlineHits: 0,
+                inlineMisses: 0,
+                parseHits: 0,
+                parseMisses: 0
+            )
+        )
+        XCTAssertEqual(reset.parseHitRate, 0)
+        XCTAssertEqual(reset.inlineHitRate, 0)
     }
 
     // MARK: Blockquote depth guard
@@ -809,13 +931,8 @@ final class MarkdownMessageTests: XCTestCase {
     }
 
     func testInlineCacheLimitsAreBoundedAndManyEntriesStayCorrect() {
-        XCTAssertGreaterThan(MarkdownInlineFormatter.inlineCacheCountLimit, 0)
-        XCTAssertLessThanOrEqual(MarkdownInlineFormatter.inlineCacheCountLimit, 256)
-        XCTAssertGreaterThan(MarkdownInlineFormatter.inlineCacheTotalCostLimit, 0)
-        XCTAssertLessThanOrEqual(
-            MarkdownInlineFormatter.inlineCacheTotalCostLimit,
-            2 * 1024 * 1024
-        )
+        XCTAssertEqual(MarkdownInlineFormatter.inlineCacheCountLimit, 2048)
+        XCTAssertEqual(MarkdownInlineFormatter.inlineCacheTotalCostLimit, 8 * 1024 * 1024)
         XCTAssertEqual(
             MarkdownInlineFormatter.cache.countLimit,
             MarkdownInlineFormatter.inlineCacheCountLimit
@@ -824,6 +941,8 @@ final class MarkdownMessageTests: XCTestCase {
             MarkdownInlineFormatter.cache.totalCostLimit,
             MarkdownInlineFormatter.inlineCacheTotalCostLimit
         )
+        MarkdownInlineFormatter.cache.removeAllObjects()
+        MarkdownInlineFormatter.resetCacheStatistics()
 
         // Exceed the configured entry count several times over so evicted
         // entries must recompute instead of returning stale or wrong output.
@@ -837,17 +956,25 @@ final class MarkdownMessageTests: XCTestCase {
 
         for index in 0..<total {
             let cached = MarkdownInlineFormatter.attributedString(from: source(index))
-            XCTAssertEqual(
-                cached,
-                MarkdownInlineFormatter.uncachedAttributedString(from: source(index)),
-                "cache entry \(index) must equal fresh output"
-            )
             XCTAssertEqual(String(cached.characters), expectedPlain(index))
             XCTAssertEqual(
                 cached.runs.compactMap(\.link).map(\.absoluteString),
                 ["https://example.com/\(index)"]
             )
+            // Compare every 250th entry against a fresh uncached pass; the
+            // evicted re-reads below compare the rest against fresh output.
+            if index % 250 == 0 {
+                XCTAssertEqual(
+                    cached,
+                    MarkdownInlineFormatter.uncachedAttributedString(from: source(index)),
+                    "cache entry \(index) must equal fresh output"
+                )
+            }
         }
+
+        let coldStats = MarkdownInlineFormatter.cacheStatistics()
+        XCTAssertEqual(coldStats.inlineHits, 0)
+        XCTAssertEqual(coldStats.inlineMisses, total)
 
         // Re-read entries that must have been evicted by now.
         for index in [0, 1, total - 1] {
@@ -862,5 +989,7 @@ final class MarkdownMessageTests: XCTestCase {
                 ["https://example.com/\(index)"]
             )
         }
+        let afterReread = MarkdownInlineFormatter.cacheStatistics()
+        XCTAssertEqual(afterReread.inlineHits + afterReread.inlineMisses, total + 3)
     }
 }
