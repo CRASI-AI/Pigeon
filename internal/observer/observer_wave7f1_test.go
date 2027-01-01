@@ -176,14 +176,14 @@ func TestMCodeSnapshotFinalReplyWhileStatusRunning(t *testing.T) {
 	})
 }
 
-// TestMCodeSnapshotReadsFinalReplyDespiteWALLag reproduces the production
-// failure mode: MiniMax keeps its SQLite database in WAL mode with
+// TestMCodeSnapshotReadsFinalReplyDespiteWALLag covers the production WAL-only
+// idle transition: MiniMax keeps its SQLite database in WAL mode with
 // autocheckpoint disabled, so the session status update (idle) may live only in
-// the -wal file while the final assistant row is already in the main database.
-// The observer opens the database with rosqlite.OpenImmutable
-// (mode=ro&immutable=1), which intentionally ignores the WAL and therefore sees
-// the stale "started" status. The snapshot must still return the finalized
-// reply that is present in the main file.
+// the -wal file while the main database still holds the stale "started" status
+// and the finalized assistant row. The shared read-only opener must expose the
+// WAL-visible idle state, and the snapshot must still carry the finalized reply
+// with completed semantics. A copy of the main file alone, without any WAL
+// sidecar, proves the fixture is genuinely WAL-lagged and still says "started".
 func TestMCodeSnapshotReadsFinalReplyDespiteWALLag(t *testing.T) {
 	ctx := context.Background()
 	const (
@@ -240,7 +240,7 @@ func TestMCodeSnapshotReadsFinalReplyDespiteWALLag(t *testing.T) {
 
 	// Phase 2: keep a writer open with autocheckpoint disabled and update the
 	// status to idle. This write lands only in the -wal file; the main database
-	// still holds the stale "started" status that an immutable reader sees.
+	// still holds the stale "started" status.
 	writer, err := sql.Open("sqlite", dbPath)
 	if err != nil {
 		t.Fatalf("open mcode live writer: %v", err)
@@ -265,13 +265,23 @@ func TestMCodeSnapshotReadsFinalReplyDespiteWALLag(t *testing.T) {
 		t.Fatalf("expected a non-empty WAL file for the lag fixture, stat err=%v", err)
 	}
 
-	// Prove the lag with the same immutable open used by the resolver: the
-	// main database still carries "started" even though the live writer has
-	// already committed "idle".
-	immutable, err := rosqlite.OpenImmutable(dbPath)
+	// Prove the lag from the main file alone: copy it into an isolated
+	// directory with no -wal/-shm sidecar. That copy still carries "started"
+	// even though the live writer has already committed "idle" to its WAL.
+	mainOnlyPath := filepath.Join(t.TempDir(), "main-only.sqlite")
+	mainBytes, err := os.ReadFile(dbPath)
 	if err != nil {
 		_ = writer.Close()
-		t.Fatalf("open immutable main database: %v", err)
+		t.Fatalf("read main database bytes: %v", err)
+	}
+	if err := os.WriteFile(mainOnlyPath, mainBytes, 0o600); err != nil {
+		_ = writer.Close()
+		t.Fatalf("write main-only copy: %v", err)
+	}
+	immutable, err := rosqlite.OpenImmutable(mainOnlyPath)
+	if err != nil {
+		_ = writer.Close()
+		t.Fatalf("open isolated main-only copy: %v", err)
 	}
 	var mainStatus string
 	if err := immutable.QueryRow(`SELECT status FROM local_runtime_sessions WHERE session_id=?`, nativeRef).Scan(&mainStatus); err != nil {
@@ -285,14 +295,14 @@ func TestMCodeSnapshotReadsFinalReplyDespiteWALLag(t *testing.T) {
 	}
 	if mainStatus != "started" {
 		_ = writer.Close()
-		t.Fatalf("main database status = %q, want stale started while WAL is uncheckpointed", mainStatus)
+		t.Fatalf("main-only copy status = %q, want stale started while WAL is uncheckpointed", mainStatus)
 	}
 
 	resolver := newProviderResolver(wave7f1MCodePaths(t, dbPath))
 	snapshot := resolver.snapshot(ctx, "mcode", nativeRef)
-	if !snapshot.Found || !snapshot.Running || !snapshot.ReplyCompleted {
+	if !snapshot.Found || snapshot.Running || !snapshot.ReplyCompleted {
 		_ = writer.Close()
-		t.Fatalf("WAL-lag mcode snapshot = %+v, want Found/Running/ReplyCompleted", snapshot)
+		t.Fatalf("WAL-lag mcode snapshot = %+v, want Found/!Running/ReplyCompleted", snapshot)
 	}
 	if snapshot.FinalReply != finalReply || snapshot.Watermark != "mcode:msg_final" {
 		_ = writer.Close()
@@ -300,8 +310,7 @@ func TestMCodeSnapshotReadsFinalReplyDespiteWALLag(t *testing.T) {
 	}
 
 	// Once the writer closes, SQLite checkpoints the idle update into the main
-	// database; re-reading proves the fixture was genuinely WAL-lagged and that
-	// the reply reporting does not depend on the stale status.
+	// database; the snapshot must remain idle with the same finalized reply.
 	if err := writer.Close(); err != nil {
 		t.Fatalf("close live writer: %v", err)
 	}

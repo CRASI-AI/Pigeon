@@ -79,10 +79,12 @@ type agySummaryRef struct {
 }
 
 type agySummaryCache struct {
-	mtime   int64
-	size    int64
-	found   bool
-	running bool
+	mtime    int64
+	size     int64
+	walMtime int64
+	walSize  int64
+	found    bool
+	running  bool
 }
 
 type providerResolver struct {
@@ -214,6 +216,17 @@ func (r *providerResolver) snapshot(ctx context.Context, providerKind, nativeRef
 
 func fileStamp(info os.FileInfo) (int64, int64) {
 	return info.ModTime().UnixNano(), info.Size()
+}
+
+// sqliteWALStamp returns the stamp of a SQLite database's WAL sidecar. A
+// missing or non-regular WAL is represented as (0, 0) so main-file-only
+// databases share the same cache key shape as WAL-backed ones.
+func sqliteWALStamp(dbPath string) (int64, int64) {
+	info, err := os.Stat(dbPath + "-wal")
+	if err != nil || !info.Mode().IsRegular() {
+		return 0, 0
+	}
+	return fileStamp(info)
 }
 
 // scanLinesReverse walks complete lines from the end of a file without
@@ -350,12 +363,15 @@ func (r *providerResolver) agySnapshot(ctx context.Context, nativeRef string) Ob
 			continue
 		}
 		mtime, size := fileStamp(info)
+		walMtime, walSize := sqliteWALStamp(dbPath)
 		cacheKey := agySummaryRef{dbPath: dbPath, nativeRef: nativeRef}
 		var (
 			rowFound   bool
 			rowRunning bool
 		)
-		if cached, ok := r.agySummaries[cacheKey]; ok && cached.mtime == mtime && cached.size == size {
+		if cached, ok := r.agySummaries[cacheKey]; ok &&
+			cached.mtime == mtime && cached.size == size &&
+			cached.walMtime == walMtime && cached.walSize == walSize {
 			rowFound = cached.found
 			rowRunning = cached.running
 		} else {
@@ -383,7 +399,8 @@ func (r *providerResolver) agySnapshot(ctx context.Context, nativeRef string) Ob
 			rowRunning = rowFound &&
 				(strings.TrimSpace(status) == "CASCADE_RUN_STATUS_RUNNING" || notIdle != 0)
 			r.agySummaries[cacheKey] = agySummaryCache{
-				mtime: mtime, size: size, found: rowFound, running: rowRunning,
+				mtime: mtime, size: size, walMtime: walMtime, walSize: walSize,
+				found: rowFound, running: rowRunning,
 			}
 		}
 		if !rowFound {
