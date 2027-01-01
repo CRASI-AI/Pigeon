@@ -1,6 +1,6 @@
 // Lock-order contract (package adapter):
 //   - Manager.mu guards runners, runs, draining, onDrained and
-//     dispatchFinishedHook.
+//     dispatchFinishedHook and workspaceSessionRefresher.
 //   - runHandle.mu guards failCode, failDetail and nativeRef.
 //   - runSink.mu guards sink-local state.
 //   - Never nest these locks; hold at most one at a time.

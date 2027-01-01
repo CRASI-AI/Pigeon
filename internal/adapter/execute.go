@@ -1,6 +1,6 @@
 // Lock-order contract (package adapter):
 //   - Manager.mu guards runners, runs, draining, onDrained and
-//     dispatchFinishedHook.
+//     dispatchFinishedHook and workspaceSessionRefresher.
 //   - runHandle.mu guards failCode, failDetail and nativeRef.
 //   - runSink.mu guards sink-local state.
 //   - Never nest these locks; hold at most one at a time.
@@ -50,20 +50,45 @@ func (m *Manager) execute(ctx context.Context, handle *runHandle, job protocol.D
 				m.reportFailure(job, "", code, detail)
 				return
 			}
-			for _, running := range runningSessions {
-				if m.isManagedReadOnly(running.MissionID, running.Slot) {
-					continue
+			blockingSessions := func(sessions []protocol.RunningWorkspaceSession) []protocol.RunningWorkspaceSession {
+				blocking := make([]protocol.RunningWorkspaceSession, 0, len(sessions))
+				for _, running := range sessions {
+					// Read-only runs owned by this manager never block a write
+					// dispatch and must not be handed to the refresh path.
+					if m.isManagedReadOnly(running.MissionID, running.Slot) {
+						continue
+					}
+					blocking = append(blocking, running)
 				}
-				name := strings.TrimSpace(running.DisplayName)
-				if name == "" {
-					name = strings.TrimSpace(running.Slot)
+				return blocking
+			}
+			blocking := blockingSessions(runningSessions)
+			if len(blocking) > 0 {
+				if refresher := m.workspaceRefresher(); refresher != nil {
+					// A running row listed by the Hub may be stale after an
+					// external session finished. Ask the observer to apply one
+					// ordinary poll decision (baseline/dedupe/ownership gates
+					// preserved), then re-check the authoritative list once.
+					// Refresh errors are best-effort: they never turn the seat
+					// idle, so the second list still decides admission.
+					for _, running := range blocking {
+						_ = refresher.RefreshBindingNow(ctx, running.MissionID, running.Slot)
+					}
+					runningSessions, findErr = finder.ListRunningWorkspaceSessions(ctx,
+						job.WorkspaceKey, job.MissionID, job.Slot)
+					if findErr != nil {
+						code, detail := protocolFailure(findErr, "WORKSPACE_STATUS_UNAVAILABLE",
+							"无法确认工作区是否存在其他运行中的会话，写任务未执行")
+						m.reportFailure(job, "", code, detail)
+						return
+					}
+					blocking = blockingSessions(runningSessions)
 				}
-				if name == "" {
-					name = "其他角色"
+				if len(blocking) > 0 {
+					m.reportFailure(job, "", protocol.CodeLeaseBusy,
+						runningWorkspaceSessionBusyDetail(blocking[0], job))
+					return
 				}
-				m.reportFailure(job, "", protocol.CodeLeaseBusy,
-					fmt.Sprintf("角色「%s」正在该工作区运行，请待其空闲后再派发写任务", name))
-				return
 			}
 		}
 	}
@@ -363,4 +388,19 @@ func unsupportedEngineMessage(kind string) string {
 		display = spec.DisplayName
 	}
 	return fmt.Sprintf("%s 执行器尚未接入，请先检查角色引擎配置", display)
+}
+
+func runningWorkspaceSessionBusyDetail(running protocol.RunningWorkspaceSession, job protocol.DispatchJob) string {
+	name := strings.TrimSpace(running.DisplayName)
+	if name == "" {
+		name = strings.TrimSpace(running.Slot)
+	}
+	if name == "" {
+		name = "其他角色"
+	}
+	if running.MissionID != job.MissionID && strings.TrimSpace(running.MissionTitle) != "" {
+		return fmt.Sprintf("角色「%s」（议题「%s」）正在该工作区运行，请待其空闲或解绑后再派发写任务",
+			name, strings.TrimSpace(running.MissionTitle))
+	}
+	return fmt.Sprintf("角色「%s」正在该工作区运行，请待其空闲后再派发写任务", name)
 }

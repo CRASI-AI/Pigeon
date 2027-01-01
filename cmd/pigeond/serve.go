@@ -190,6 +190,7 @@ External execution binary overrides: --codex-bin, --agy-bin, --dsh-bin and
 	obsCtx, obsCancel := context.WithCancel(context.Background())
 	obs := observer.New(hub, runnerManager, observer.Options{Logger: logger})
 	runnerManager.SetDispatchFinishedHook(obs.OnDispatchFinished)
+	runnerManager.SetWorkspaceSessionRefresher(obs)
 	obs.Start(obsCtx)
 	stopObserver := func() {
 		obsCancel()

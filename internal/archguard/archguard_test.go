@@ -681,13 +681,75 @@ func checkSQLiteOpenHelperSignature(path, owner string, d *ast.FuncDecl, sqlAlia
 }
 
 var rosqliteAllowedImports = map[string]bool{
-	"database/sql":       true,
-	"net/url":            true,
-	"path/filepath":      true,
-	"modernc.org/sqlite": true,
+	"database/sql":           true,
+	"encoding/binary":        true,
+	"encoding/hex":           true,
+	"io":                     true,
+	"io/fs":                  true,
+	"net/url":                true,
+	"os":                     true,
+	"path/filepath":          true,
+	"sync":                   true,
+	"modernc.org/sqlite":     true,
+	"modernc.org/sqlite/vfs": true,
+}
+
+// rosqliteForbiddenOSSelectors are the write-capable os package selectors the
+// read-only opener must never mention, even as function values. os.Open is
+// deliberately absent: it is the one handle-creating call the overlay uses.
+var rosqliteForbiddenOSSelectors = map[string]bool{
+	"OpenFile":  true,
+	"Create":    true,
+	"WriteFile": true,
+	"Remove":    true,
+	"RemoveAll": true,
+	"Rename":    true,
+	"Mkdir":     true,
+	"MkdirAll":  true,
+	"Truncate":  true,
+	"Chmod":     true,
+}
+
+// rosqliteInterfaceMethods are the exported methods the unexported overlay
+// file types must expose to satisfy fs.FS, fs.File, io.ReaderAt, io.Seeker and
+// fs.FileInfo. Only these names on unexported receiver types are allowed.
+var rosqliteInterfaceMethods = map[string]bool{
+	"Open":   true,
+	"Read":   true,
+	"ReadAt": true,
+	"Seek":   true,
+	"Stat":   true,
+	"Close":  true,
+	"Size":   true,
 }
 
 var sqlWriteKeywordRE = regexp.MustCompile(`(?i)\b(INSERT\s+INTO|UPDATE|DELETE\s+FROM|CREATE\s+TABLE|DROP\s+TABLE|ALTER\s+TABLE|REPLACE\s+INTO|ATTACH|DETACH|VACUUM)\b`)
+
+// unexportedMethodReceiver reports whether a method receiver is a named,
+// unexported type. Pointers, parentheses and generic instantiations are
+// unwrapped; anything unrecognized fails closed.
+func unexportedMethodReceiver(recv *ast.FieldList) bool {
+	if recv == nil || len(recv.List) == 0 {
+		return false
+	}
+	expr := recv.List[0].Type
+	for {
+		switch x := expr.(type) {
+		case *ast.ParenExpr:
+			expr = x.X
+		case *ast.StarExpr:
+			expr = x.X
+		case *ast.IndexExpr:
+			expr = x.X
+		case *ast.IndexListExpr:
+			expr = x.X
+		case *ast.Ident:
+			return x.Name != "_" && !ast.IsExported(x.Name)
+		default:
+			return false
+		}
+	}
+}
 
 func isIntLiteral(expr ast.Expr, want int64) bool {
 	lit, ok := expr.(*ast.BasicLit)
@@ -728,11 +790,13 @@ func checkOpenImmutableSignature(path string, d *ast.FuncDecl, sqlAliases map[st
 }
 
 // checkRosqliteBoundary audits internal/rosqlite: it is the single immutable,
-// read-only SQLite opener. Production may import only stdlib plus
-// modernc.org/sqlite, may export only OpenImmutable, must contain exactly one
-// sql.Open with the literal "sqlite" driver whose DSN resolves to the
-// mode=ro&immutable=1 literal, must pin both connection limits to 1, must not
-// use sql.OpenDB, and must not contain a SQL write keyword.
+// read-only SQLite opener. Production may import only the allowlisted stdlib
+// packages plus modernc.org/sqlite and modernc.org/sqlite/vfs, may export only
+// OpenImmutable plus frozen fs/io interface methods on unexported receiver
+// types, must contain exactly one sql.Open with the literal "sqlite" driver
+// whose DSN resolves to the mode=ro&immutable=1 literal, must pin both
+// connection limits to 1, must not use sql.OpenDB, must not use write-capable
+// os selectors or vfs.Register, and must not contain a SQL write keyword.
 func checkRosqliteBoundary(files []parsedFile) []string {
 	var violations []string
 	analyzer := newDSNAnalyzer(files)
@@ -750,6 +814,8 @@ func checkRosqliteBoundary(files []parsedFile) []string {
 		}
 		production++
 		sqlAliases := map[string]bool{}
+		osAliases := map[string]bool{}
+		vfsAliases := map[string]bool{}
 		driverImported := false
 		for _, imp := range f.f.Imports {
 			p := importPath(imp)
@@ -772,6 +838,22 @@ func checkRosqliteBoundary(files []parsedFile) []string {
 					violations = append(violations, fmt.Sprintf("%s must bind modernc.org/sqlite as a driver-only blank import", f.path))
 				}
 				driverImported = true
+			case "os":
+				if alias == "." {
+					violations = append(violations, fmt.Sprintf("%s dot-imports os; the rosqlite audit requires explicit read-only selectors", f.path))
+					continue
+				}
+				if alias != "_" {
+					osAliases[alias] = true
+				}
+			case "modernc.org/sqlite/vfs":
+				if alias == "." {
+					violations = append(violations, fmt.Sprintf("%s dot-imports modernc.org/sqlite/vfs; the rosqlite audit requires explicit read-only selectors", f.path))
+					continue
+				}
+				if alias != "_" {
+					vfsAliases[alias] = true
+				}
 			}
 		}
 		if !driverImported {
@@ -780,11 +862,37 @@ func checkRosqliteBoundary(files []parsedFile) []string {
 		if len(sqlAliases) == 0 {
 			violations = append(violations, fmt.Sprintf("%s does not import database/sql with an explicit alias", f.path))
 		}
+		ast.Inspect(f.f, func(n ast.Node) bool {
+			sel, ok := n.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			base := sel.X
+			for {
+				paren, ok := base.(*ast.ParenExpr)
+				if !ok {
+					break
+				}
+				base = paren.X
+			}
+			id, ok := base.(*ast.Ident)
+			if !ok {
+				return true
+			}
+			if osAliases[id.Name] && rosqliteForbiddenOSSelectors[sel.Sel.Name] {
+				violations = append(violations, fmt.Sprintf("%s: forbidden rosqlite selector %s.%s; rosqlite may only open existing files read-only", f.path, id.Name, sel.Sel.Name))
+				return true
+			}
+			if vfsAliases[id.Name] && sel.Sel.Name == "Register" {
+				violations = append(violations, fmt.Sprintf("%s: forbidden rosqlite selector %s.Register; rosqlite may register only the read-only fs.FS VFS", f.path, id.Name))
+			}
+			return true
+		})
 		for _, decl := range f.f.Decls {
 			switch d := decl.(type) {
 			case *ast.FuncDecl:
 				if d.Recv != nil {
-					if d.Name.IsExported() {
+					if d.Name.IsExported() && !(rosqliteInterfaceMethods[d.Name.Name] && unexportedMethodReceiver(d.Recv)) {
 						violations = append(violations, fmt.Sprintf("%s exports method %s; rosqlite may export only OpenImmutable", f.path, d.Name.Name))
 					}
 					continue
@@ -2818,6 +2926,7 @@ func TestRosqliteBoundaryCheckerRejectsViolations(t *testing.T) {
 		{"extra exported const", rosqliteSourceFixture + "\nconst DefaultMode = \"ro\"\n", "exports const DefaultMode"},
 		{"extra exported type", rosqliteSourceFixture + "\ntype Opener struct{}\n", "exports type Opener"},
 		{"extra exported method", rosqliteSourceFixture + "\nfunc (Opener) Open(path string) error { return nil }\n", "exports method Open"},
+		{"unexported receiver with non-interface method", rosqliteSourceFixture + "\ntype walOverlayFile struct{}\nfunc (walOverlayFile) OpenWritable(path string) error { return nil }\n", "exports method OpenWritable"},
 		{"wrong OpenImmutable arity", replace("func OpenImmutable(path string) (*sql.DB, error) {", "func OpenImmutable(path string, dsn string) (*sql.DB, error) {"), "has 2 parameters"},
 		{"dsn-named parameter", strings.ReplaceAll(rosqliteSourceFixture, "path", "dsn"), "must take a filesystem path named path"},
 		{"wrong result shape", replace("func OpenImmutable(path string) (*sql.DB, error) {", "func OpenImmutable(path string) *sql.DB {"), "must return (*sql.DB, error)"},
@@ -2855,11 +2964,69 @@ func observedDSN(abs string, safe bool) string {
 `
 	requireViolation(t, "mixed-return dsn helper", checkRosqliteBoundary([]parsedFile{syntheticGoFile(t, "internal/rosqlite/rosqlite.go", mixedHelper)}), "sql.Open DSN must resolve to mode=ro&immutable=1")
 
-	// Leaf imports: only database/sql, net/url, path/filepath and the driver.
-	for _, p := range []string{"fmt", "net/http", "os", "os/exec", "pigeon/internal/protocol", "pigeon/internal/core"} {
+	// Leaf imports: the allowlisted stdlib subset plus the driver and vfs.
+	for _, p := range []string{"fmt", "net/http", "os/exec", "bytes", "pigeon/internal/protocol", "pigeon/internal/core"} {
 		fixture := syntheticGoFile(t, "internal/rosqlite/rosqlite.go", strings.Replace(rosqliteSourceFixture, `"database/sql"`, `"database/sql"`+"\n\t_ "+strconv.Quote(p), 1))
 		requireViolation(t, "rosqlite import "+p, checkRosqliteBoundary([]parsedFile{fixture}), p)
 	}
+
+	// Positive allowlist coverage: every stdlib/vfs import the overlay needs
+	// and the exported fs/io interface methods on an unexported receiver pass.
+	importLines := ""
+	for _, imp := range []string{
+		`"encoding/binary"`, `"encoding/hex"`, `"io"`, `"io/fs"`, `"os"`, `"sync"`, `"modernc.org/sqlite/vfs"`,
+	} {
+		importLines += "\n\t" + imp
+	}
+	allowedImportsFixture := strings.Replace(rosqliteSourceFixture, `"database/sql"`, `"database/sql"`+importLines, 1) + `
+var (
+	_ = binary.BigEndian
+	_ = hex.EncodeToString
+	_ io.Reader
+	_ fs.FS
+	_ = os.Open
+	_ sync.Once
+	_ = vfs.New
+)
+
+type rosqliteProbeFile struct{}
+type rosqliteProbeInfo struct{ fs.FileInfo }
+
+func (rosqliteProbeFile) Open(name string) (fs.File, error) { return nil, fs.ErrNotExist }
+func (rosqliteProbeFile) Read(p []byte) (int, error)         { return 0, io.EOF }
+func (rosqliteProbeFile) ReadAt(p []byte, off int64) (int, error) {
+	return 0, io.EOF
+}
+func (rosqliteProbeFile) Seek(offset int64, whence int) (int64, error) { return 0, nil }
+func (rosqliteProbeFile) Stat() (fs.FileInfo, error)                   { return rosqliteProbeInfo{}, nil }
+func (rosqliteProbeFile) Close() error                                 { return nil }
+func (rosqliteProbeInfo) Size() int64                                  { return 0 }
+`
+	requireNoViolations(t, "rosqlite allowed imports and interface methods", checkRosqliteBoundary([]parsedFile{syntheticGoFile(t, "internal/rosqlite/rosqlite.go", allowedImportsFixture)}))
+
+	// Import aliases are followed for the selector bans, while an aliased
+	// os.Open and vfs.New stay legal.
+	aliasOpen := strings.Replace(rosqliteSourceFixture, `"database/sql"`, `"database/sql"`+"\n\tx \"os\"\n\tv \"modernc.org/sqlite/vfs\"", 1)
+	aliasAllowed := aliasOpen + "\nvar (\n\t_ = x.Open\n\t_ = v.New\n)\n"
+	requireNoViolations(t, "rosqlite aliased os.Open and vfs.New", checkRosqliteBoundary([]parsedFile{syntheticGoFile(t, "internal/rosqlite/rosqlite.go", aliasAllowed)}))
+	requireViolation(t, "rosqlite aliased os.OpenFile", checkRosqliteBoundary([]parsedFile{syntheticGoFile(t, "internal/rosqlite/rosqlite.go", aliasOpen+"\nvar _ = x.OpenFile\n")}), "x.OpenFile")
+	requireViolation(t, "rosqlite aliased vfs.Register", checkRosqliteBoundary([]parsedFile{syntheticGoFile(t, "internal/rosqlite/rosqlite.go", aliasOpen+"\nvar _ = v.Register\n")}), "v.Register")
+
+	// Dot imports of os and vfs cannot be audited by selector and fail closed.
+	requireViolation(t, "rosqlite dot-imported os", checkRosqliteBoundary([]parsedFile{syntheticGoFile(t, "internal/rosqlite/rosqlite.go", strings.Replace(rosqliteSourceFixture, `"database/sql"`, `"database/sql"`+"\n\t. \"os\"", 1))}), "dot-imports os")
+	requireViolation(t, "rosqlite dot-imported vfs", checkRosqliteBoundary([]parsedFile{syntheticGoFile(t, "internal/rosqlite/rosqlite.go", strings.Replace(rosqliteSourceFixture, `"database/sql"`, `"database/sql"`+"\n\t. \"modernc.org/sqlite/vfs\"", 1))}), "dot-imports modernc.org/sqlite/vfs")
+
+	// Every write-capable os selector is banned at the selector level, which
+	// also catches bare function values such as os.OpenFile.
+	osFixture := strings.Replace(rosqliteSourceFixture, `"database/sql"`, `"database/sql"`+"\n\t\"os\"", 1)
+	for _, selector := range []string{
+		"OpenFile", "Create", "WriteFile", "Remove", "RemoveAll", "Rename", "Mkdir", "MkdirAll", "Truncate", "Chmod",
+	} {
+		src := osFixture + "\nvar _ = os." + selector + "\n"
+		requireViolation(t, "rosqlite forbidden os."+selector, checkRosqliteBoundary([]parsedFile{syntheticGoFile(t, "internal/rosqlite/rosqlite.go", src)}), "forbidden rosqlite selector os."+selector)
+	}
+	requireNoViolations(t, "rosqlite legal os.Open", checkRosqliteBoundary([]parsedFile{syntheticGoFile(t, "internal/rosqlite/rosqlite.go", osFixture+"\nvar _ = os.Open\n")}))
+	requireViolation(t, "rosqlite forbidden vfs.Register", checkRosqliteBoundary([]parsedFile{syntheticGoFile(t, "internal/rosqlite/rosqlite.go", strings.Replace(rosqliteSourceFixture, `"database/sql"`, `"database/sql"`+"\n\t\"modernc.org/sqlite/vfs\"", 1)+"\nvar _ = vfs.Register\n")}), "forbidden rosqlite selector vfs.Register")
 
 	// SQL write keywords are rejected in every spelling the contract lists.
 	for _, kw := range []string{

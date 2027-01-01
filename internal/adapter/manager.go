@@ -1,6 +1,6 @@
 // Lock-order contract (package adapter):
 //   - Manager.mu guards runners, runs, draining, onDrained and
-//     dispatchFinishedHook.
+//     dispatchFinishedHook and workspaceSessionRefresher.
 //   - runHandle.mu guards failCode, failDetail and nativeRef.
 //   - runSink.mu guards sink-local state.
 //   - Never nest these locks; hold at most one at a time.
@@ -53,6 +53,14 @@ type Hub interface {
 // Narrow test Hubs are not required to implement it.
 type EscalationProposer interface {
 	ProposeElevatedRetryGate(ctx context.Context, req protocol.ElevatedRetryProposal) (string, error)
+}
+
+// workspaceSessionRefresher is the optional observer capability used to force
+// a fresh poll-decision read of an external session before a write dispatch is
+// rejected as blocked by a running workspace session. Narrow fakes are not
+// required to implement it.
+type workspaceSessionRefresher interface {
+	RefreshBindingNow(ctx context.Context, missionID, slot string) error
 }
 
 // HookRegistrar is implemented by core.Hub. Attach is a no-op returning false
@@ -154,7 +162,8 @@ type Manager struct {
 	draining  bool
 	onDrained func()
 
-	dispatchFinishedHook func(missionID, slot, nativeRef string, committed bool)
+	dispatchFinishedHook      func(missionID, slot, nativeRef string, committed bool)
+	workspaceSessionRefresher workspaceSessionRefresher
 }
 
 func NewManager(hub Hub, opts ManagerOptions) *Manager {
@@ -237,6 +246,33 @@ func (m *Manager) SetDispatchFinishedHook(fn func(missionID, slot, nativeRef str
 	m.mu.Lock()
 	m.dispatchFinishedHook = fn
 	m.mu.Unlock()
+}
+
+// SetWorkspaceSessionRefresher installs the optional synchronous observer
+// refresh used by write-dispatch admission. It is set after the observer is
+// constructed (the observer itself depends on this manager as its dispatch
+// gate). Passing nil removes the refresher and restores the legacy single-list
+// admission check.
+func (m *Manager) SetWorkspaceSessionRefresher(refresher workspaceSessionRefresher) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.workspaceSessionRefresher = refresher
+	m.mu.Unlock()
+}
+
+// workspaceRefresher takes the injected refresher under Manager.mu. Callers
+// must release the lock before invoking it so the observer can freely list
+// bindings and call the Hub without nesting Manager.mu across a Hub call.
+func (m *Manager) workspaceRefresher() workspaceSessionRefresher {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	refresher := m.workspaceSessionRefresher
+	m.mu.Unlock()
+	return refresher
 }
 
 // RequestDrain asks the manager to stop accepting new executions and run

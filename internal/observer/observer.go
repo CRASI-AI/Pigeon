@@ -329,6 +329,49 @@ func (o *Observer) poll(ctx context.Context) {
 	}
 }
 
+// RefreshBindingNow synchronously runs one ordinary poll-decision observation
+// for every active binding of the given mission seat. It exists so an
+// execution gate can resolve a possibly stale external running state before
+// rejecting a write dispatch. It deliberately uses the poll source: the first
+// sighting still establishes a baseline only, historical replies are never
+// backfilled, and no silent push is emitted. observeBinding serializes per
+// seat and reuses the baseline, deduplication, ownership and dispatch gates.
+func (o *Observer) RefreshBindingNow(ctx context.Context, missionID, slot string) error {
+	if o == nil || o.hub == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	missionID = strings.TrimSpace(missionID)
+	slot = strings.TrimSpace(slot)
+	if missionID == "" || slot == "" {
+		return nil
+	}
+	bindings, err := o.hub.ListObservedSessionBindings(ctx)
+	if err != nil {
+		return err
+	}
+	var firstErr error
+	for _, binding := range bindings {
+		if binding.MissionID != missionID || binding.Slot != slot {
+			continue
+		}
+		if binding.SessionID == "" || binding.NativeRef == "" {
+			continue
+		}
+		key := bindingKey{
+			missionID: binding.MissionID, slot: binding.Slot, nativeRef: binding.NativeRef,
+		}
+		if _, err := o.observeBinding(ctx, binding, key, observationSourcePoll); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	return firstErr
+}
+
 // observeBinding applies the unified observation decision to one binding. It
 // serializes the read snapshot, decision, state mirror (or the final-state
 // publication), the second dispatch-ownership check and baseline advancement
