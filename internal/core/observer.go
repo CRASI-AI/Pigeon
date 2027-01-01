@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"sort"
 	"strings"
@@ -11,13 +12,16 @@ import (
 )
 
 const (
-	maxObservedReplyBytes      = 128 << 10
-	observedReplyHeader        = "【外部会话同步】\n"
-	observedReplyArtifactName  = "external-reply.md"
-	observedReplyArtifactNote  = "\n…全文见只读产物卡"
-	observedReplyOversizeNote  = "\n…全文过长，未能生成只读产物卡"
-	observedOperationKind      = "observer.report"
-	observedOperationPrincipal = "observer"
+	maxObservedReplyBytes          = 128 << 10
+	observedReplyHeader            = "【外部会话同步】\n"
+	observedReplyArtifactName      = "external-reply.md"
+	observedReplyArtifactNote      = "\n…全文见只读产物卡"
+	observedReplyOversizeNote      = "\n…全文过长，未能生成只读产物卡"
+	localDispatchOversizeNote      = "\n…输出过长，未能生成只读产物卡"
+	observedOperationKind          = "observer.report"
+	observedWatermarkOperationKind = "observer.watermark"
+	observedOperationPrincipal     = "observer"
+	observedDedupeMinPrefixBytes   = 256
 )
 
 // ObservedSessionBinding is the neutral read model of one active, mounted
@@ -59,6 +63,17 @@ type ObservedTurnReportInput struct {
 	// inside the write transaction to equal it. A mismatch returns false
 	// without writing the message, events, operation row or session state.
 	ExpectedSessionRev int64
+}
+
+// ObservedWatermarkInput identifies an external turn watermark already
+// represented by a committed local dispatch. Recording it is metadata-only:
+// it suppresses later observer publication without creating chat content.
+type ObservedWatermarkInput struct {
+	MissionID string
+	SessionID string
+	Slot      string
+	NativeRef string
+	Watermark string
 }
 
 func (h *Hub) ListObservedSessionBindings(ctx context.Context) ([]ObservedSessionBinding, error) {
@@ -216,8 +231,11 @@ func (h *Hub) SyncObservedSessionState(ctx context.Context, missionID, sessionID
 }
 
 func observedTurnOpID(missionID, slot, nativeRef, watermark string) string {
-	key := missionID + "|" + slot + "|" + nativeRef + "|" + watermark
-	return "obs:" + protocol.SHA256Hex([]byte(key))[:24]
+	return "obs:" + observedTurnRequestHash(missionID, slot, nativeRef, watermark)[:24]
+}
+
+func observedTurnRequestHash(missionID, slot, nativeRef, watermark string) string {
+	return protocol.SHA256Hex([]byte(missionID + "|" + slot + "|" + nativeRef + "|" + watermark))
 }
 
 func observedReplyBody(summary string) string {
@@ -225,6 +243,131 @@ func observedReplyBody(summary string) string {
 		return summary
 	}
 	return observedReplyHeader + summary
+}
+
+// RecordObservedWatermarkConsumed durably marks one external turn watermark as
+// consumed by a committed local dispatch. The operation id and principal are
+// byte-identical to PublishObservedTurnReport so either path deduplicates the
+// other across manual sync and process restarts. It writes no messages, events,
+// session state or push notifications.
+func (h *Hub) RecordObservedWatermarkConsumed(ctx context.Context, in ObservedWatermarkInput) error {
+	if !protocol.IsSafeRef(in.MissionID, 128) || !protocol.IsSafeRef(in.SessionID, 128) ||
+		!protocol.ValidSlot(in.Slot) || !protocol.ValidNativeSessionRef(in.NativeRef) ||
+		!protocol.IsSafeRef(in.Watermark, 512) {
+		return protocol.E(protocol.CodeInvalidArgument, "observed watermark identity is invalid")
+	}
+	opID := observedTurnOpID(in.MissionID, in.Slot, in.NativeRef, in.Watermark)
+	return h.st.Write(ctx, func(q *store.Queries) error {
+		if _, err := q.GetOperationByID(ctx, opID); err == nil {
+			return nil
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+		if _, err := q.GetOperationByMsg(ctx, observedOperationPrincipal, opID); err == nil {
+			return nil
+		} else if !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+		ctrl, err := q.GetControl(ctx)
+		if err != nil {
+			return protocol.E(protocol.CodeUnavailable, "control state unavailable")
+		}
+		now := h.nowMS()
+		return q.InsertOperation(ctx, observedWatermarkOperation(in, opID, ctrl.Epoch, now))
+	})
+}
+
+func observedWatermarkOperation(in ObservedWatermarkInput, opID string, epoch, now int64) store.Operation {
+	return store.Operation{
+		ID: opID, PrincipalID: observedOperationPrincipal, MsgID: opID,
+		RequestHash: observedTurnRequestHash(in.MissionID, in.Slot, in.NativeRef, in.Watermark),
+		Kind:        observedWatermarkOperationKind, SessionID: in.SessionID, Epoch: epoch,
+		PayloadJSON: string(marshalRaw(map[string]any{
+			"mission_id": in.MissionID, "slot": in.Slot,
+			"native_ref": in.NativeRef, "watermark": in.Watermark,
+		})),
+		ResultJSON: string(marshalRaw(map[string]any{
+			"consumed": true, "session_id": in.SessionID,
+		})),
+		State: "completed", NativeRef: in.NativeRef, Rev: 1, CreatedAt: now, UpdatedAt: now,
+	}
+}
+
+func normalizeObservedReportBody(body string) string {
+	body = strings.TrimSpace(body)
+	marker := strings.TrimSpace(observedReplyHeader)
+	if strings.HasPrefix(body, marker) {
+		body = strings.TrimSpace(strings.TrimPrefix(body, marker))
+	}
+	return body
+}
+
+// observedTruncatedBodyPrefix removes the known chat-limit suffixes so the
+// surviving body can be compared with the complete provider reply that was
+// truncated before local publication.
+func observedTruncatedBodyPrefix(body string) (string, bool) {
+	normalized := normalizeObservedReportBody(body)
+	for _, note := range []string{
+		observedReplyArtifactNote, observedReplyOversizeNote, localDispatchOversizeNote,
+	} {
+		marker := strings.TrimSpace(note)
+		if strings.HasSuffix(normalized, marker) {
+			return strings.TrimSpace(strings.TrimSuffix(normalized, marker)), true
+		}
+	}
+	return normalized, false
+}
+
+func observedReportMatchesLocalDispatch(body protocol.ReportDone, summary string) bool {
+	stored := normalizeObservedReportBody(body.Outcome)
+	incoming := normalizeObservedReportBody(summary)
+	if stored == "" || incoming == "" {
+		return false
+	}
+	if stored == incoming {
+		return true
+	}
+	effective, suffixTruncated := observedTruncatedBodyPrefix(body.Outcome)
+	if !body.Truncated && !suffixTruncated {
+		return false
+	}
+	if len([]byte(effective)) < observedDedupeMinPrefixBytes ||
+		len([]byte(incoming)) < observedDedupeMinPrefixBytes {
+		return false
+	}
+	if len(effective) <= len(incoming) {
+		return strings.HasPrefix(incoming, effective)
+	}
+	return strings.HasPrefix(effective, incoming)
+}
+
+func observedReportIsLocalDispatch(msg store.Message, body protocol.ReportDone) bool {
+	if strings.HasPrefix(msg.OpID, "obs:") {
+		return false
+	}
+	origin := strings.TrimSpace(body.Origin)
+	return origin == "" || origin == "local_dispatch"
+}
+
+// observedLocalDispatchDuplicateTx checks only the newest report.done for the
+// mission session. Legacy rows without origin qualify, while external sync rows
+// (obs:) and other origins never trigger body deduplication.
+func observedLocalDispatchDuplicateTx(ctx context.Context, q *store.Queries, missionID, sessionID, summary string) (bool, error) {
+	msg, err := q.GetLatestReportDoneMessage(ctx, missionID, sessionID)
+	if errors.Is(err, store.ErrNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var body protocol.ReportDone
+	if err := json.Unmarshal([]byte(msg.BodyJSON), &body); err != nil {
+		return false, nil
+	}
+	if !observedReportIsLocalDispatch(msg, body) {
+		return false, nil
+	}
+	return observedReportMatchesLocalDispatch(body, summary), nil
 }
 
 // PublishObservedTurnReport commits one completed external reply into a
@@ -257,7 +400,7 @@ func (h *Hub) PublishObservedTurnReport(ctx context.Context, in ObservedTurnRepo
 	// Read-only precheck avoids creating a content-addressed object for a
 	// stopped Hub, an archived mission, a stale mount or a duplicate turn.
 	// The write transaction below repeats every check authoritatively.
-	allowed, err := h.observedPublishPrecheck(ctx, in, opID)
+	allowed, localDuplicate, err := h.observedPublishPrecheck(ctx, in, opID, summary)
 	if err != nil {
 		return false, err
 	}
@@ -268,7 +411,9 @@ func (h *Hub) PublishObservedTurnReport(ctx context.Context, in ObservedTurnRepo
 	// The 128 KiB threshold applies to the reply body itself. The compact
 	// prefix is added afterward and never turns a short reply into an artifact.
 	artifactEligible := len([]byte(summary)) > maxObservedReplyBytes
-	if artifactEligible && int64(len(outcome)) <= h.opts.MaxArtifactBytes {
+	artifactFilePrepared := artifactEligible && !localDuplicate &&
+		int64(len(outcome)) <= h.opts.MaxArtifactBytes
+	if artifactFilePrepared {
 		digest := protocol.SHA256Hex([]byte(outcome))
 		if err := h.writeImmutableArtifact(digest, []byte(outcome)); err != nil {
 			return false, err
@@ -331,7 +476,17 @@ func (h *Hub) PublishObservedTurnReport(ctx context.Context, in ObservedTurnRepo
 		if in.ExpectedSessionRev > 0 && sess.Rev != in.ExpectedSessionRev {
 			return nil
 		}
+		duplicate, err := observedLocalDispatchDuplicateTx(ctx, q, in.MissionID, in.SessionID, summary)
+		if err != nil {
+			return err
+		}
 		now := h.nowMS()
+		if duplicate {
+			return q.InsertOperation(ctx, observedWatermarkOperation(ObservedWatermarkInput{
+				MissionID: in.MissionID, SessionID: in.SessionID, Slot: in.Slot,
+				NativeRef: in.NativeRef, Watermark: in.Watermark,
+			}, opID, ctrl.Epoch, now))
+		}
 		artifactIDs := make([]string, 0, 1)
 		resolvedArtifactID := ""
 		if artifactEligible && int64(len(outcome)) <= h.opts.MaxArtifactBytes {
@@ -344,6 +499,14 @@ func (h *Hub) PublishObservedTurnReport(ctx context.Context, in ObservedTurnRepo
 				}
 				resolvedArtifactID = existing.ID
 			case errors.Is(findErr, store.ErrNotFound):
+				if !artifactFilePrepared {
+					// The precheck skipped the object write because the latest
+					// local report matched, but a concurrent message superseded
+					// it before this authoritative check. Leave the watermark
+					// unconsumed so a later pass can prepare the object and
+					// publish normally instead of referencing a missing file.
+					return nil
+				}
 				id, idErr := idOrError("art")
 				if idErr != nil {
 					return idErr
@@ -414,7 +577,7 @@ func (h *Hub) PublishObservedTurnReport(ctx context.Context, in ObservedTurnRepo
 		}
 		if err := q.InsertOperation(ctx, store.Operation{
 			ID: opID, PrincipalID: observedOperationPrincipal, MsgID: opID,
-			RequestHash: protocol.SHA256Hex([]byte(in.MissionID + "|" + in.Slot + "|" + in.NativeRef + "|" + in.Watermark)),
+			RequestHash: observedTurnRequestHash(in.MissionID, in.Slot, in.NativeRef, in.Watermark),
 			Kind:        observedOperationKind, SessionID: in.SessionID, Epoch: ctrl.Epoch,
 			PayloadJSON: string(marshalRaw(map[string]any{
 				"mission_id": in.MissionID, "slot": in.Slot,
@@ -447,8 +610,9 @@ func (h *Hub) PublishObservedTurnReport(ctx context.Context, in ObservedTurnRepo
 	return true, nil
 }
 
-func (h *Hub) observedPublishPrecheck(ctx context.Context, in ObservedTurnReportInput, opID string) (bool, error) {
+func (h *Hub) observedPublishPrecheck(ctx context.Context, in ObservedTurnReportInput, opID, summary string) (bool, bool, error) {
 	allowed := false
+	localDuplicate := false
 	err := h.st.Read(ctx, func(q *store.Queries) error {
 		ctrl, err := q.GetControl(ctx)
 		if err != nil {
@@ -491,11 +655,16 @@ func (h *Hub) observedPublishPrecheck(ctx context.Context, in ObservedTurnReport
 		if in.ExpectedSessionRev > 0 && sess.Rev != in.ExpectedSessionRev {
 			return nil
 		}
+		duplicate, err := observedLocalDispatchDuplicateTx(ctx, q, in.MissionID, in.SessionID, summary)
+		if err != nil {
+			return err
+		}
 		allowed = true
+		localDuplicate = duplicate
 		return nil
 	})
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
-	return allowed, nil
+	return allowed, localDuplicate, nil
 }

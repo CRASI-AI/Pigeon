@@ -124,6 +124,21 @@ func (q *Queries) ListMessagesByMission(ctx context.Context, missionID string) (
 	return out, rows.Err()
 }
 
+// GetLatestReportDoneMessage returns the newest report.done message for one
+// mission session. Row insertion order breaks same-millisecond ties, so the
+// observer's local-dispatch fingerprint check always compares only the newest
+// completed turn.
+func (q *Queries) GetLatestReportDoneMessage(ctx context.Context, missionID, sessionID string) (Message, error) {
+	m, err := scanMessage(q.tx.QueryRowContext(ctx,
+		`SELECT `+messageCols+` FROM messages
+		 WHERE mission_id=? AND session_id=? AND kind='report.done'
+		 ORDER BY created_at DESC, rowid DESC LIMIT 1`, missionID, sessionID))
+	if err != nil {
+		return Message{}, wrapNotFound(err)
+	}
+	return m, nil
+}
+
 // --- artifacts -------------------------------------------------------------
 
 const artifactCols = `id, mission_id, digest, bytes, media_type, object_key, source_path, baseline_ref, created_at`
