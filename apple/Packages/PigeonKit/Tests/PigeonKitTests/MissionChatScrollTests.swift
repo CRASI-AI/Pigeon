@@ -129,7 +129,7 @@ final class MissionChatScrollTests: XCTestCase {
         XCTAssertEqual(slice.nextExpandCount, 0)
     }
 
-    func testWindowSliceDefaultsToNewest25Of100Messages() {
+    func testWindowSliceDefaultsToNewest12Of100Messages() {
         let messages = (0..<100).map { index in
             message(id: "msg_\(index)")
         }
@@ -137,13 +137,13 @@ final class MissionChatScrollTests: XCTestCase {
             messages: messages,
             limit: MissionChatWindowSlice.defaultLimit
         )
-        XCTAssertEqual(MissionChatWindowSlice.defaultLimit, 25)
+        XCTAssertEqual(MissionChatWindowSlice.defaultLimit, 12)
         XCTAssertEqual(MissionChatWindowSlice.step, 25)
         XCTAssertEqual(
             slice.displayed.map { message in message.id },
-            (75..<100).map { index in "msg_\(index)" }
+            (88..<100).map { index in "msg_\(index)" }
         )
-        XCTAssertEqual(slice.hiddenCount, 75)
+        XCTAssertEqual(slice.hiddenCount, 88)
         XCTAssertEqual(slice.nextExpandCount, 25)
     }
 

@@ -222,10 +222,85 @@ extension MarkdownListItem {
     }
 }
 
+// MARK: - Cache statistics
+
+/// Internal snapshot of the Markdown parse/inline cache hit counters. It is
+/// used by tests and performance evidence; production callers never depend on
+/// it. Counters only — no text or document is retained here.
+struct MarkdownCacheStatistics: Equatable, Sendable {
+    let inlineHits: Int
+    let inlineMisses: Int
+    let parseHits: Int
+    let parseMisses: Int
+
+    var inlineHitRate: Double {
+        let total = inlineHits + inlineMisses
+        return total == 0 ? 0 : Double(inlineHits) / Double(total)
+    }
+
+    var parseHitRate: Double {
+        let total = parseHits + parseMisses
+        return total == 0 ? 0 : Double(parseHits) / Double(total)
+    }
+}
+
+/// Thread-safe hit/miss counters shared by both Markdown caches.
+private enum MarkdownCacheStatisticsCenter {
+    private static let lock = NSLock()
+    private static var inlineHits = 0
+    private static var inlineMisses = 0
+    private static var parseHits = 0
+    private static var parseMisses = 0
+
+    static func recordInlineHit() {
+        lock.lock()
+        inlineHits += 1
+        lock.unlock()
+    }
+
+    static func recordInlineMiss() {
+        lock.lock()
+        inlineMisses += 1
+        lock.unlock()
+    }
+
+    static func recordParseHit() {
+        lock.lock()
+        parseHits += 1
+        lock.unlock()
+    }
+
+    static func recordParseMiss() {
+        lock.lock()
+        parseMisses += 1
+        lock.unlock()
+    }
+
+    static func snapshot() -> MarkdownCacheStatistics {
+        lock.lock()
+        defer { lock.unlock() }
+        return MarkdownCacheStatistics(
+            inlineHits: inlineHits,
+            inlineMisses: inlineMisses,
+            parseHits: parseHits,
+            parseMisses: parseMisses
+        )
+    }
+
+    static func reset() {
+        lock.lock()
+        defer { lock.unlock() }
+        inlineHits = 0
+        inlineMisses = 0
+        parseHits = 0
+        parseMisses = 0
+    }
+}
+
 /// Pure value-type block parser. It handles the small, predictable Markdown
 /// subset used by Pigeon replies, never evaluates HTML or remote content and
 /// falls back to readable text for malformed input.
-private final class MarkdownDocumentCacheEntry {
+final class MarkdownDocumentCacheEntry {
     let document: MarkdownDocument
 
     init(_ document: MarkdownDocument) {
@@ -234,6 +309,12 @@ private final class MarkdownDocumentCacheEntry {
 }
 
 struct MarkdownDocument: Equatable, Sendable {
+    /// Bounds for parsed documents. The count accommodates a warm window of
+    /// previews plus full bodies; the cost cap keeps large reports from
+    /// pinning memory indefinitely.
+    static let parseCacheCountLimit = 256
+    static let parseCacheTotalCostLimit = 8 * 1024 * 1024
+
     let blocks: [MarkdownBlock]
 
     init(blocks: [MarkdownBlock]) {
@@ -243,8 +324,10 @@ struct MarkdownDocument: Equatable, Sendable {
     static func parse(_ text: String) -> MarkdownDocument {
         let key = text as NSString
         if let cached = parseCache.object(forKey: key) {
+            MarkdownCacheStatisticsCenter.recordParseHit()
             return cached.document
         }
+        MarkdownCacheStatisticsCenter.recordParseMiss()
         let document = parseUncached(text)
         parseCache.setObject(
             MarkdownDocumentCacheEntry(document),
@@ -254,10 +337,12 @@ struct MarkdownDocument: Equatable, Sendable {
         return document
     }
 
-    private static let parseCache: NSCache<NSString, MarkdownDocumentCacheEntry> = {
+    /// Internal so tests can verify the bounded configuration and drive
+    /// eviction deterministically; callers always go through `parse(_:)`.
+    static let parseCache: NSCache<NSString, MarkdownDocumentCacheEntry> = {
         let cache = NSCache<NSString, MarkdownDocumentCacheEntry>()
-        cache.countLimit = 128
-        cache.totalCostLimit = 2 * 1024 * 1024
+        cache.countLimit = parseCacheCountLimit
+        cache.totalCostLimit = parseCacheTotalCostLimit
         return cache
     }()
 
@@ -825,6 +910,16 @@ struct MarkdownDocument: Equatable, Sendable {
     }
 }
 
+extension MarkdownDocument {
+    static func resetCacheStatistics() {
+        MarkdownCacheStatisticsCenter.reset()
+    }
+
+    static func cacheStatistics() -> MarkdownCacheStatistics {
+        MarkdownCacheStatisticsCenter.snapshot()
+    }
+}
+
 /// Immutable payload for the inline formatting cache. `NSCache` may return the
 /// same entry to concurrent callers, so entries are never mutated after init.
 final class MarkdownInlineCacheEntry {
@@ -836,8 +931,11 @@ final class MarkdownInlineCacheEntry {
 }
 
 struct MarkdownInlineFormatter {
-    static let inlineCacheCountLimit = 256
-    static let inlineCacheTotalCostLimit = 2 * 1024 * 1024
+    /// Bounds for formatted inline chunks. A 200 KB mission with collapsed
+    /// previews needs a few hundred entries; 2048 keeps a warm conversation
+    /// window resident so switching back to a topic is a cache hit.
+    static let inlineCacheCountLimit = 2048
+    static let inlineCacheTotalCostLimit = 8 * 1024 * 1024
 
     /// Internal so tests can verify the bounded configuration; callers always
     /// go through `attributedString(from:)`.
@@ -851,8 +949,10 @@ struct MarkdownInlineFormatter {
     static func attributedString(from text: String) -> AttributedString {
         let key = text as NSString
         if let cached = cache.object(forKey: key) {
+            MarkdownCacheStatisticsCenter.recordInlineHit()
             return cached.attributed
         }
+        MarkdownCacheStatisticsCenter.recordInlineMiss()
         let attributed = uncachedAttributedString(from: text)
         cache.setObject(
             MarkdownInlineCacheEntry(attributed),
@@ -887,5 +987,15 @@ struct MarkdownInlineFormatter {
 
     static func plainFallback(_ text: String) -> AttributedString {
         AttributedString(text)
+    }
+}
+
+extension MarkdownInlineFormatter {
+    static func resetCacheStatistics() {
+        MarkdownCacheStatisticsCenter.reset()
+    }
+
+    static func cacheStatistics() -> MarkdownCacheStatistics {
+        MarkdownCacheStatisticsCenter.snapshot()
     }
 }
