@@ -25,6 +25,12 @@ type Hub interface {
 	PublishObservedTurnReport(ctx context.Context, in core.ObservedTurnReportInput) (bool, error)
 }
 
+// watermarkRecorder is the optional durable-watermark extension implemented by
+// the real Hub. Keeping it separate preserves the narrow Hub test doubles.
+type watermarkRecorder interface {
+	RecordObservedWatermarkConsumed(ctx context.Context, in core.ObservedWatermarkInput) error
+}
+
 // DispatchGate is the read-only execution coordination surface implemented by
 // the adapter manager. A nil gate simply disables dispatch suppression.
 type DispatchGate interface {
@@ -574,6 +580,16 @@ func (o *Observer) OnDispatchFinished(missionID, slot, nativeRef string, committ
 		}
 		key := bindingKey{
 			missionID: binding.MissionID, slot: binding.Slot, nativeRef: binding.NativeRef,
+		}
+		if strings.TrimSpace(snapshot.Watermark) != "" {
+			if recorder, ok := o.hub.(watermarkRecorder); ok {
+				if err := recorder.RecordObservedWatermarkConsumed(ctx, core.ObservedWatermarkInput{
+					MissionID: binding.MissionID, SessionID: binding.SessionID,
+					Slot: binding.Slot, NativeRef: binding.NativeRef, Watermark: snapshot.Watermark,
+				}); err != nil && o.logger != nil {
+					o.logger.Printf("observer: persist consumed watermark: %v", err)
+				}
+			}
 		}
 		o.mu.Lock()
 		o.baselines[key] = baselineState{watermark: snapshot.Watermark}
