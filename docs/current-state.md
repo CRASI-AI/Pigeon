@@ -1,6 +1,6 @@
 # Pigeon 当前系统权威现状（schema v6）
 
-> 口径日期：**2026-12-31** · 分支 `develop` / `main` · Wave 7 收口。
+> 口径日期：**2027-01-01** · 分支 `develop` / `main` · Wave 7f + 性能与只读 WAL 收口。
 > 本文逐项对照当前源码，是当前系统现状的**单一权威入口**。
 > 历史设计定稿 [architecture-baseline-v1.md](architecture-baseline-v1.md) 仍有价值，但其中
 > 命令集、路由数、schema 版本与部分 Wave 4 衔接项已被后续波次取代，**冲突时以本文为准**。
@@ -72,7 +72,8 @@ iPad 常规宽度与 Mac 共用 `SidebarShellView` 双栏侧边栏（按 `worksp
   `<data-dir>/apns-preview.mode` 写入 `summary` 开启，显式参数优先；仓库默认仍保持零正文
   上云基线，`summary` 模式下 Body 展示强制脱敏且 ≤ 80 字的首句摘要。
 - **Wave 6e 新增**：聊天流改为非懒加载 `VStack` 窗口分页（默认 25 条、每次展开 25 条）+
-  底部哨兵，根治超长消息下的滚动空白与游标错位。
+  底部哨兵，根治超长消息下的滚动空白与游标错位；后续性能批次将首屏默认窗口调整为 12 条，
+  每次展开仍为 25 条。
 - **Wave 7a 新增**：P0 并发与双端止血——派发执行校验原始 `operation.epoch`，
   `HandleDispatch` 临界区内原子完成写冲突判定与占位，写租约
   `RenewWorkspaceLease(expectedFence)` 失败即取消并等待协程退出后释放；外部观察水位
@@ -94,8 +95,8 @@ iPad 常规宽度与 Mac 共用 `SidebarShellView` 双栏侧边栏（按 `worksp
   时间戳由 `ConnectionCoordinator` 去重，快照/消息刷新由 `MissionRefreshCoordinator`
   按代际与单调序号仲裁；`MissionChatView` 拆为 Header/Timeline/MessageRow/Composer/
   TelemetryPopover，消息行改用不可变 `MessageRowDisplayModel` 且不再逐行观察 Store；
-  `MarkdownDocument` 移出 `UI/` 到 `State/`；完整保留 Wave 6e 的非懒加载窗口 `VStack`
-  （默认 25 条、每次展开 25 条）与底部哨兵滚动。
+  `MarkdownDocument` 移出 `UI/` 到 `State/`；保留非懒加载窗口 `VStack` 与底部哨兵滚动，
+  首屏窗口在后续性能批次由 25 条调整为 12 条（每次展开仍 25 条）。
 - **Wave 7e 新增**：`report.done` 增量扩展可选结构化字段 `outcome_status` / `origin` /
   `truncated`（`omitempty`），新旧双格式兼容；推送分类优先结构化字段并对历史行回退旧
   前缀启发式，`interrupted` 归入 `failed` 类别、`external_sync` origin 归入
@@ -103,6 +104,12 @@ iPad 常规宽度与 Mac 共用 `SidebarShellView` 双栏侧边栏（按 `worksp
   `testdata/contracts/report_done_fixtures.json`（6 个新格式 + 3 个历史格式用例）。
   **SQLite schema 仍为 `user_version = 6`（15 张业务表），Wave 7 未新增迁移；远程 HTTP
   `/v0/*` 仍恰好 20 条路由，Wave 7 未增删路由。**
+- **Wave 7f / 性能 / 只读 WAL 新增**：安全与一致性收口（执行启动与急停仲裁、`failClosed`
+  全入口拦截、租约归属校验、审批工作区范围摘要、客户端 `pairingEpoch` 跨服隔离、HTTP
+  读/控通道拆分与状态单调合并）；三端议题秒切优化（长消息解析前折叠预览、首屏 12 条、
+  Markdown 缓存 256/2048 项与 8 MB 上限、时间线与消息行 `.equatable()` 隔离、`O(N+M)`
+  投影）；`internal/rosqlite` 以单例只读 `vfs.New` 叠加已提交 WAL 帧，写锁前即时复核
+  陈旧会话并附跨议题名。SQLite schema、20 条路由、14 个命令与 4 个 MCP 工具均未变。
 
 ```text
 四家 Harness（MCP 上行 / CLI 下行 / 本地只读存储）
@@ -138,24 +145,25 @@ pigeond admin / 本机 CLI ── UDS ──────────────
 
 | # | 包 | 职责与边界 |
 |---:|---|---|
-| 1 | `internal/core` | 领域内核：议题/角色/会话/门禁/账本/租约/事件/工作区绑定/只读文件预览；INV-1 中立，只依赖 protocol 与 store |
+| 1 | `internal/core` | 领域内核：议题/角色/会话/门禁/账本/租约/事件/工作区绑定/只读文件预览；INV-1 中立，内部包只依赖 protocol 与 store，另在 `artifact.go` 直接导入第三方 `golang.org/x/sys/unix` |
 | 2 | `internal/store` | SQLite schema v6、向前迁移、短事务 DAO 与幂等事件/操作存储 |
 | 3 | `internal/protocol` | 冻结 v0.1 JSON 信封、同步/历史/工作区模型、错误码、健康分档与图片/额度协议类型 |
 | 4 | `internal/api` | 唯一 TCP/WebSocket 监听面：20 条 `/v0/*` 路由、设备 Bearer 鉴权、配对与只读查询 |
 | 5 | `internal/mcp` | 无状态 4 工具 stdio MCP 代理；不碰 SQLite、不监听网络、只经 UDS 转发 |
 | 6 | `internal/adapter` | 四家统一执行器 Manager、Runner 能力目录、进程组清理、子进程环境隔离、模型目录与跨角色派发桥接 |
-| 7 | `internal/discovery` | 四家本地项目/工作区/会话只读扫描；经 `internal/rosqlite` 以 immutable 只读打开，不写 provider 目录 |
-| 8 | `internal/observer` | 已绑定外部会话只读观察、进展状态同步与多轮历史读取；只读 SQLite 经 `internal/rosqlite` |
+| 7 | `internal/discovery` | 四家本地项目/工作区/会话只读扫描；经 `internal/rosqlite` 以 immutable 只读视图（叠加已提交 WAL）打开，不写 provider 目录 |
+| 8 | `internal/observer` | 已绑定外部会话只读观察、进展状态同步与多轮历史读取；只读 SQLite 经 `internal/rosqlite`（叠加已提交 WAL） |
 | 9 | `internal/telemetry` | 四家显式压缩与上下文遥测只读 Provider、后台聚合与缓存（共享 `internal/pollcache` 轮询缓存引擎） |
 | 10 | `internal/quota` | 四家只读额度 Provider（Antigravity / Codex / DeepSeek 余额 / MiniMax 双窗口）与后台缓存（共享 `internal/pollcache` 轮询缓存引擎） |
 | 11 | `internal/apns` | stdlib-only APNs 脱敏推送（ES256 JWT、队列、无效 token 清理） |
 | 12 | `internal/uds` | 私有 UDS 服务端、目录/实例锁/运行标记与连接管理 |
 | 13 | `internal/archguard` | 架构边界、依赖面、INV-1 中立性、protocol 纯净/observer 只读/rosqlite 唯一入口/pollcache 叶包守卫、脱敏红线与签名/依赖基线机械守卫测试 |
-| 14 | `internal/engine` | 四家引擎（`agy`/`codex`/`dsh`/`mcode`）唯一静态能力与别名表：规范 id、别名、展示名、工具名、hint keys、执行/额度/遥测/发现/观察能力与模型/推理/图片/续接/stream JSON/附加目录能力；stdlib-only 零依赖叶包，Go 与 Swift `EngineRegistry` 逐字段镜像 |
-| 15 | `internal/rosqlite` | 唯一只读 SQLite 打开器 `OpenImmutable`：DSN 固定 `mode=ro&immutable=1` 并限制单连接；只暴露该方法，discovery 与 observer 共用，不可写、不可自定义 DSN 或换驱动 |
+| 14 | `internal/engine` | 四家引擎（`agy`/`codex`/`dsh`/`mcode`）唯一静态能力与别名表：规范 id、别名、展示名、工具名、hint keys、执行/额度/遥测/发现/观察能力与模型/推理/图片/续接/stream JSON/附加目录能力；stdlib-only 零依赖叶包，Go 与 Swift `EngineRegistry` 逐字段镜像，但两侧各靠手工冻结表断言，当前无跨语言共享夹具或机械一致性守卫 |
+| 15 | `internal/rosqlite` | 唯一只读 SQLite 打开器 `OpenImmutable`：DSN 保留 `mode=ro&immutable=1` 并限制单连接；通过进程级单例只读叠加 VFS 以零污染方式读取已提交 WAL 帧；只暴露该方法，discovery 与 observer 共用，不可写、不可自定义 DSN 或换驱动 |
 | 16 | `internal/pollcache` | quota 与 telemetry 共用的后台轮询缓存引擎：`Provider[T]`/`Rules[T]`/`Cache[T]` 负责槽位代际失效、TTL/刷新周期、stale 回退与 `Reconfigure`；`Snapshot` 永不触发 Provider，stdlib-only 叶包 |
 
-补充：`internal/uds/client` 供 `pigeond admin` 与 `pigeond mcp` 连接本机 UDS；
+补充：`internal/uds/client` 供 `pigeond admin` 与 `pigeond mcp` 连接本机 UDS，仅导入
+`protocol`（不依赖 store/core/adapter）；
 `cmd/pigeond` 组合上述包并承载 `serve` / `mcp` / `admin` 三个子命令。
 
 ## 2. SQLite schema v6 全表（15 张业务表）
@@ -336,11 +344,11 @@ Wave 7e 起 `done`/`failed` 报告写入 `origin="admin_report"` 与对应的
 | 目录 | 文件 | 职责 |
 |---|---|---|
 | `Models/` | `JSONValue.swift`、`MessageSemantics.swift`、`PigeonModels.swift`、`PigeonWSFrame.swift` | 冻结协议模型（含 `WorkspaceFilePreview`、`WorkspaceBinding`、`EngineCatalog`、`SessionHistoryList`、图片附件回执）与消息语义解析；Wave 7e 起 `ReportDoneBody` 支持可选 `outcome_status`/`origin`/`truncated` 及结构化失败/外部同步/截断判定 |
-| `State/` | `ComposerIntent.swift`、`ComposerRouting.swift`、`ConnectionCoordinator.swift`、`EngineRegistry.swift`、`HumanPresentation.swift`、`MarkdownDocument.swift`、`MissionRefreshCoordinator.swift`、`PigeonReducer.swift`、`PigeonStore.swift`、`QuotaPresentation.swift` | 事件归并器、`@MainActor` Store 门面（含外观偏好状态）、`@角色` 解析与输入栏路由、点击时冻结的不可变发送意图与修订号、引擎能力/别名静态表、Markdown 纯解析与有界缓存、连接状态/时间戳去重协调、快照/消息刷新代际与序号仲裁、人类化文案与额度状态映射 |
+| `State/` | `ComposerIntent.swift`、`ComposerRouting.swift`、`ConnectionCoordinator.swift`、`EngineRegistry.swift`、`HumanPresentation.swift`、`MarkdownDocument.swift`、`MissionRefreshCoordinator.swift`、`PigeonReducer.swift`、`PigeonStore.swift`、`QuotaPresentation.swift` | 事件归并器、`@MainActor` Store 门面（含外观偏好与配对代际状态）、`@角色` 解析与输入栏路由、点击时冻结的不可变发送意图与修订号、引擎能力/别名静态表、Markdown 纯解析与有界缓存（块解析 256 项 / 行内 2048 项，各 8 MB 上限）、连接状态/时间戳去重协调、快照/消息刷新代际与序号仲裁、人类化文案与额度状态映射 |
 | `Transport/` | `NetworkPathMonitor.swift`、`PigeonHTTPClient.swift`、`PigeonWSClient.swift` | 系统网络路径监听（Wi-Fi / 蜂窝 / VPN 变化）、可重置连接池与幂等重试的鉴权 HTTP 客户端（含 `fetchWorkspaceFile`、图片上传、同步/历史/目录读取）与带 35 秒心跳看门狗的 WebSocket 流 |
 | `Storage/` | `ConnectionProfileStore.swift`、`LocalPairingAdmin.swift`、`TokenStore.swift` | 非秘密连接元数据与外观偏好（UserDefaults）、本机配对管理模型/解析器与仅 macOS 的 `pigeond admin` 客户端（明文配对码只在内存/剪贴板）、Keychain Bearer Token（`ThisDeviceOnly`、按 Bundle ID 派生 service） |
 | `UI/` | `ArtifactPreviewSheet.swift`、`BindSessionSheet.swift`、`Components.swift`、`DispatchSheet.swift`、`GateCardView.swift`、`HandoffDispatchGateCardView.swift`、`MarkdownMessageView.swift`、`MessageRowView.swift`、`MissionChatView.swift`、`MissionComposerView.swift`、`MissionHeaderView.swift`、`MissionListView.swift`、`MissionTelemetryPopover.swift`、`MissionTimelineView.swift`、`PairingConnectionView.swift`、`PigeonRootView.swift`、`QuotaView.swift`、`RoleManagementView.swift`、`SessionHistorySheet.swift`、`WorkspaceBindingView.swift`、`WorkspaceFilePreviewSheet.swift` | 共享 SwiftUI 界面：议题页装配、Header/Timeline/MessageRow/Composer/TelemetryPopover 分片（消息行仅消费不可变展示模型，不逐行观察 Store）、Markdown 视图（纯文档模型已移至 `State/MarkdownDocument.swift`）、工作区绑定/发现、会话绑定与多轮历史、审批卡、产物/图片/文件预览、模型与推理胶囊、角色与额度管理、三端导航、设置页、外观切换 |
-| `Tests/PigeonKitTests/` | 测试与支撑文件（含 `ComposerIntentTests.swift`、`ConnectionCoordinatorTests.swift`、`EngineRegistryTests.swift`、`MarkdownMessageTests.swift`、`MessageRowDisplayModelTests.swift`、`MissionChatScrollTests.swift`、`MissionChatViewTests.swift`、`MissionRefreshCoordinatorTests.swift`、`NetworkResilienceTests.swift`、`LocalPairingAdminTests.swift`、`WorkspaceDispatchTests.swift`、`ContractFixturesTests.swift`） | 协议解码与共享 `report.done` 契约夹具、归并器、Store、集成、遥测/额度、Markdown/链接解析、代码高亮、工作区派发、本机配对管理、外观偏好与客户端网络韧性（HTTP 重试、WS 看门狗、切网重连和错误生命周期）；Wave 7 新增引擎能力表、输入意图、连接/刷新协调器、消息展示模型与聊天分片/滚动测试 |
+| `Tests/PigeonKitTests/` | 测试与支撑文件（含 `ComposerIntentTests.swift`、`ComposerIsolationTests.swift`、`ConnectionCoordinatorTests.swift`、`EngineRegistryTests.swift`、`MarkdownMessageTests.swift`、`MarkdownPerformanceTests.swift`、`MessageBodyCollapsePolicyTests.swift`、`MessageRowDisplayModelTests.swift`、`MissionChatEquatableTests.swift`、`MissionChatScrollTests.swift`、`MissionChatViewTests.swift`、`MissionRefreshCoordinatorTests.swift`、`NetworkResilienceTests.swift`、`LocalPairingAdminTests.swift`、`WorkspaceDispatchTests.swift`、`ContractFixturesTests.swift`） | 协议解码与共享 `report.done` 契约夹具、归并器、Store、集成、遥测/额度、Markdown/链接解析与缓存性能、代码高亮、工作区派发、本机配对管理、外观偏好与客户端网络韧性（HTTP 重试、WS 看门狗、切网重连和错误生命周期）；Wave 7 新增引擎能力表、输入意图、连接/刷新协调器、消息展示模型与聊天分片/滚动测试；Wave 7f 追加长消息折叠、视图等值、配对代际隔离与 Markdown 性能测试 |
 
 ### 6.2 双端能力
 
@@ -355,7 +363,7 @@ Wave 7e 起 `done`/`failed` 报告写入 `origin="admin_report"` 与对应的
 | 议题与角色 | 按 `workspace_key` 分组；动态角色管理（名称/描述/色标/引擎/排序/启停/删除，以及系统默认模型/推理层级/授权档位/默认会话续接）；四家引擎在角色管理中统一展示，推理控件在不支持档位或模型无档位时给出只读说明；顶部角色状态与急停按钮；归档/删除 |
 | 输入栏 | 议题备忘（不唤醒 AI）与 `@角色` 派发；会话模式、权限档位、模型与推理强度胶囊随角色与目录动态显示；每个议题按 `(missionID, slot)` 记住最近选择，未设置时沿用角色系统默认值（会话模式再回退系统默认续接）；图片最多 4 张（相册/文件/剪贴板/拖拽） |
 | 审批与派发 | 普通门禁、单次提权风险卡、跨角色派发审批卡；批准/拒绝/补充回复；服务端回执与事件为权威；已结门禁用 |
-| Markdown | 标题、引用、嵌套列表、表格、代码块；`markdown`/`md` 围栏代码块可渲染/原文切换并限制嵌套深度；代码块复制/「转派给…」；内联 `file://` 链接交给预览 |
+| Markdown | 标题、引用、嵌套列表、表格、代码块；`markdown`/`md` 围栏代码块可渲染/原文切换并限制嵌套深度；长报告在解析前按 `MessageBodyCollapsePolicy` 折叠为预览，展开后渲染全文，复制与转派始终使用完整原文；代码块复制/「转派给…」；内联 `file://` 链接交给预览 |
 | 工作区文件预览 | `WorkspaceFileLinkParser` 解析 `file://`、百分号中文路径与 `#L123`/`#L123-L145`/`#L123-145`；`WorkspaceFilePreviewSheet` 按 kind 渲染 Markdown（渲染/原文切换、嵌套文件链接继续跳转、代码块转派后关闭并填输入栏）、代码（行号 + 零依赖 Swift 着色 + 横向滚动 + 自动滚动到行号锚点 + 区间底色高亮）、文本（等宽 + 行号 + 复制）；截断提示 128 KiB；服务端中文错误直出 |
 | 外部会话 | 「关联或新建会话」按工作区发现四家会话并 `bind_session`；顶部角色胶囊可看当前会话健康度；菜单「同步各角色最新进展」；多轮历史 sheet 支持加载更早记录与代码块转派 |
 | 全局额度 | 四家卡片与人类化状态；MiniMax 显示 5 小时/每周窗口，DeepSeek 显示账户余额与币种；`unconfigured` 显示「暂未接入」，`stale` 显示缓存状态；不伪造数值 |
@@ -403,7 +411,7 @@ Wave 7e 起 `done`/`failed` 报告写入 `origin="admin_report"` 与对应的
   `GET /v0/discovery/projects` 返回可选项目，`GET /v0/workspaces/{key}/sessions` 返回某绑定
   工作区的可挂载会话。缺失的存储贡献空结果，不阻塞其它来源。
 - 自动发现默认跳过未显式绑定的 `Documents`/`Desktop`/`Downloads` 目录。
-- 只读打开使用 immutable SQLite DSN，不写 provider 目录。
+- 只读打开使用 immutable SQLite DSN 与只读 WAL 叠加 VFS，读取已提交帧且不写 provider 目录。
 
 ### 7.4 四家统一执行器与租约
 
@@ -769,6 +777,9 @@ Wave 7e 起 `done`/`failed` 报告写入 `origin="admin_report"` 与对应的
   `internal/pollcache`，并补齐 rosqlite 唯一入口、pollcache 叶包/导入面守卫；
   `roleRefreshCoalescer` 以单 worker 串行执行并合并后续触发、隔离
   panic、关闭时排空；reload 与信号退出统一由 `shutdownCoordinator` 调用同一 `RequestDrain`。
+  Wave 7 未拆分、仍保持单文件的 Go 热点为 `internal/observer/providers.go`（1,047 行，
+  当前最大 Go 生产文件）、`internal/observer/history.go`（798 行）与
+  `internal/api/server.go`（966 行）；Swift `Models/PigeonModels.swift`（1,802 行）也未拆分。
 - **7d（Apple 端解耦）**：`PigeonStore` 保留门面并清理 7 个零消费 `@Published`；
   `ConnectionCoordinator` 让无变化心跳产生空更新（不写 `@Published`），
   `MissionRefreshCoordinator` 以全局单调序号 + sync generation + stream id 仲裁快照/消息
@@ -778,7 +789,8 @@ Wave 7e 起 `done`/`failed` 报告写入 `origin="admin_report"` 与对应的
   `MessageRowDisplayModel`，不再逐行观察 Store；议题遥测刷新键只随本议题活动会话投影变化，
   不再拼接全局 `highWater`。`MarkdownDocument` 从 `UI/` 移到 `State/`，引用块递归受
   `maxMarkdownNestingDepth = 2` 限制，块/行内解析使用有界缓存。Wave 6e 的非懒加载窗口
-  `VStack`（默认 25 条、步长 25）、底部哨兵与 `MissionChatScrollTests` 保留并适配新时间线。
+  `VStack`、底部哨兵与 `MissionChatScrollTests` 保留并适配新时间线；首屏窗口在后续性能
+  批次由 25 条调整为 12 条（每次展开仍为 25 条）。
 
 ### 17.2 Wave 7e `report.done` 结构化契约
 
@@ -819,9 +831,11 @@ Wave 7e 起 `done`/`failed` 报告写入 `origin="admin_report"` 与对应的
 | 6 | 其余 | `done` |
 
 - **共享脱敏契约夹具**：`testdata/contracts/report_done_fixtures.json`（schema
-  `pigeon.report_done.contract_fixtures.v1`）由 Go 侧
-  `internal/protocol/contract_fixtures_test.go`、`internal/core/report_done_contract_test.go`
-  与 Swift 侧 `ContractFixturesTests.swift` 共同读取。`new_format` 6 个用例：
+  `pigeon.report_done.contract_fixtures.v1`）实际由 Go 侧 5 个测试（
+  `internal/protocol/contract_fixtures_test.go` 3 个、
+  `internal/core/report_done_contract_test.go` 2 个）与 Swift 侧
+  `ContractFixturesTests.swift` 的 4 个测试读取；该 Swift 文件另有 6 个使用内联 body 的
+  测试，不读取共享夹具。`new_format` 6 个用例：
   `local_dispatch_done`、`local_dispatch_failed`、
   `external_sync_done_truncated`、`recovery_interrupted`、`mcp_report_done`、
   `admin_report_done`；`legacy_format` 3 个用例：`legacy_done`、`legacy_failed`、
@@ -843,10 +857,95 @@ Wave 7e 起 `done`/`failed` 报告写入 `origin="admin_report"` 与对应的
   `user_version = 6`（15 张业务表），Wave 7 未新增迁移；远程 `/v0/*` 仍恰好 20 条路由，
   Wave 7 未增删路由。
 
+## 18. Wave 7f 安全收口、议题秒切性能与只读 WAL 叠加（细节）
+
+### 18.1 Wave 7f 安全与一致性
+
+- **启动与急停仲裁**：`internal/adapter` 的 `runControl` 用同一把锁串行化 `stop()` 与
+  `startManagedCommand`；`stop()` 先锁存取消，迟到的 `cmd.Start` 不再创建子进程；已启动
+  子进程在释放锁前登记终止句柄，并发急停仍能终止整个进程组。`Stop` 先吊销全部内存能力
+  令牌，再在独立且有界的上下文内推进 epoch、持久化 `stopped=true`、作废未决 gate、active
+  lease 与待处理提案，并唤醒执行器取消。HTTP `POST /v0/stop` 改走 `StopCommand`，按
+  `(device, msg_id)` 幂等；重放旧回执不会停掉 `rearm` 后的新代次。
+- **fail-closed 全入口拦截**：`Stop`/`StopCommand` 持久化失败时锁存进程级 `failClosed`；
+  `Hub` 的命令入口（`rearm` 除外）、派发、审批、门禁消费、租约与执行生命周期及 admin
+  报告入口均返回 `STOPPED`。只有一次新的、非重放的 `rearm` 提交成功后才清除锁存。
+- **租约归属校验**：`RenewLease`（及 `RenewWorkspaceLease` 薄封装）要求 lease 状态 active、
+  未过期且 epoch、fence、owner session/turn 全部匹配，并校验 owner session 仍为活动会话、
+  `active_turn_id` 与 run 仍 active；不匹配时返回 `LEASE_STALE`/`LEASE_EXPIRED` 等错误，
+  不会签发新 fence。
+- **审批工作区范围摘要**：`workspace_scope.go` 对绑定中的 `primary_path`、规范化排序去重后
+  的 `extra_paths` 与 `provider_hints` 计算冻结的 `wsscope:v1:` SHA-256 摘要（无绑定用固定
+  `wsscope:v1:unbound` 哨兵）；摘要写入派发意图、审批 subject 与 `WorkspaceScopeDigest`
+  作业字段。审批、handoff 与 elevated retry 消费前复核摘要，绑定在审批后变化即返回
+  `STALE_GENERATION`，旧审批不能重定向到新目录。
+- **客户端 `pairingEpoch` 跨服隔离**：`PigeonStore` 以严格单调递增的 `pairingEpoch` 标识
+  每次配对建立、解除或当前凭据被 401 撤销；配对/解绑先推进 epoch 并重建 HTTP/WS 连接。
+  异步结果、错误与图片/APNs 上传回执携带发起时 epoch，旧 epoch 的结果被静默丢弃，迟到的
+  401 不会清除新凭据或改写新服务端状态。
+- **HTTP 读/控通道拆分**：`PigeonHTTPClient` 持有独立 read/control 两个 `URLSession`；
+  `resetConnections()` 只重建并取消读通道，在途 `POST /v0/commands` 与 `POST /v0/stop`
+  保持运行；配对变更时两条通道一起重建。
+- **状态单调合并**：`PigeonReducer` 对所有事件投影顶层 `mission_rev` 先做单调合并；快照
+  实体按 `rev` 取新；control 以 `(epoch, rev)` 为序；gate、role、workspace 等按各自 `rev`
+  单调推进。迟到快照、旧回执与乱序事件不会回退本地投影，`STALE_REV`/`STALE_EPOCH` 只触发
+  补读而不移动游标。
+
+### 18.2 三端议题秒切优化
+
+- **长消息解析前折叠**：`MessageBodyCollapsePolicy.standard`（1,500 字符 / 18 行，至少省
+  300 字符或 6 行才折叠）按消息 kind 判断可折叠性，并生成保留围栏闭合、引用与列表前缀的
+  纯文本预览；仅 Markdown 正文消息适用，人类备忘、审批卡、产物卡、派发与进度行不折叠。
+  `MessageRowDisplayModel` 只把折叠态的 `displayBodyText` 交给 `MarkdownMessageView`，
+  因此折叠时不会解析完整长文；`copyText` 与快速转派仍取完整 `rawBodyText`，展开后渲染全文。
+- **首屏 12 条**：`MissionChatWindowSlice.defaultLimit = 12`（原 25），每次「显示更早」仍展开
+  25 条；继续使用非懒加载 `VStack` 与底部哨兵。
+- **Markdown 缓存扩容**：块解析缓存 256 项、行内格式化缓存 2048 项，两者总成本上限均为
+  8 MB，并保留命中/未命中统计供测试验证。
+- **视图等值隔离**：`MissionTimelineView` 与 `MessageRow` 均实现 `Equatable`，相等性只比较
+  渲染所需数据（行还比较容器宽度），忽略父视图重建产生的新闭包；`MissionTimelineView`
+  与逐行 `MessageRow` 都通过 `.equatable()` 阻止无关父级刷新重建可见行。
+- **O(N+M) 投影**：`MessageStreamProjection.visibleMessages` 先以 session id 建一次字典
+  （保留重复 id 的 first-wins 语义），再单趟遍历消息并按角色维护 pending progress，整体
+  为 O(N+M)；`MessageRowDisplayModel.make` 复用父级预建的 `sessionsByID`，不再逐行扫描
+  全部 sessions。
+
+### 18.3 只读 WAL 叠加 VFS 与写锁即时复核
+
+- **零污染 WAL 读取**：`internal/rosqlite.OpenImmutable` 保持唯一导出的只读打开 API 与
+  `mode=ro&immutable=1`，另通过进程级 `sync.Once` 调用 `vfs.New(walOverlayRootFS{})` 注册
+  一次只读叠加 VFS（生命周期与进程一致，不使用 `vfs.Register`）；它解析 `-wal` 头与已提交
+  帧，按页叠加到主库只读视图，不创建 WAL 索引或任何 sidecar、不改动磁盘文件；WAL 缺失或
+  不可用时回退纯主库文件，连接数仍固定为 1。
+- **静态禁写守卫**：`internal/archguard` 审计 rosqlite 只允许白名单导入（含
+  `modernc.org/sqlite/vfs`），静态禁止写能力 `os.*` 选择器与 `vfs.Register`，同时继续要求
+  唯一 `sql.Open("sqlite", ...)`、`RawQuery` 为 immutable 字面量、禁止 `sql.OpenDB` 与 SQL
+  写关键字。
+- **agy WAL 缓存戳**：observer 的 `agySummaryCache` 除主库 mtime/size 外还记录 `-wal` 的
+  mtime/size；WAL 因提交帧增长而变化而主库未变时也会使缓存失效并重读，避免运行状态或终态
+  读旧。
+- **写锁前即时复核**：`internal/adapter/execute.go` 在 `workspace`/`elevated_once` 派发发现
+  同工作区存在其他 running 会话（排除本管理器管理的只读 run）时，先对每个阻塞会话调用
+  `Observer.RefreshBindingNow`（沿用普通 poll 的 baseline、dedupe、ownership 门禁，不补写
+  历史、不推送），再重查权威列表；仍阻塞才返回 `LEASE_BUSY`，错误详情包含对方角色名，跨
+  议题时另附议题名（同议题只含角色名）。
+
+### 18.4 当前测试基线
+
+- **Go**：`func Test` 实测 **446 个**，分布在 58 个 `_test.go`，覆盖 17 个带测试的包；
+  `t.Parallel()`、`testing.Short()`、`TestMain` 与 build tag 均为 0，全量 `-race` 串行执行。
+- **Swift**：`func test*` 实测 **399 个**，位于 23 个含测试的 XCTest 文件（另有
+  `TestSupport.swift`、`IntegrationHarness.swift`、`MarkdownPayloadFixture.swift` 3 个纯
+  支撑文件，共 26 个 `.swift`）；无 Swift Testing `@Test`。
+
 口径来源：`internal/store/schema.go`、`internal/api/server.go`、`internal/protocol/*`、
 `internal/core/*`、`internal/adapter/*`、`internal/discovery/*`、`internal/observer/*`、
 `internal/telemetry/*`、`internal/quota/*`、`internal/apns/*`、`internal/engine/*`、
 `internal/rosqlite/*`、`internal/pollcache/*`、`internal/archguard/*`、`cmd/pigeond/*`、
 `apple/Packages/PigeonKit`、`apple/PigeonApp`、`scripts/pigeon-pair.sh`、
 `testdata/contracts/report_done_fixtures.json` 与
-`docs/wave7-architecture-review/00-summary-and-roadmap.md`，以及本轮 Go/Swift 验收输出。
+`docs/wave7-architecture-review/00-summary-and-roadmap.md`、Wave 7f 新增的
+`internal/observer/*`、`internal/adapter/execute.go`、`internal/rosqlite/wal*_test.go` 与
+Swift 的 `ComposerIsolationTests.swift`、`MarkdownPerformanceTests.swift`、
+`MessageBodyCollapsePolicyTests.swift`、`MissionChatEquatableTests.swift`，以及
+2027-01-01 全量 Go/Swift 验收输出。
