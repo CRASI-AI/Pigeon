@@ -80,13 +80,6 @@ struct MissionChatView: View {
         mission?.state == "archived"
     }
 
-    private var messages: [MessageView] {
-        MessageStreamProjection.visibleMessages(
-            from: store.messages(for: missionID),
-            sessions: store.sessions(for: missionID)
-        )
-    }
-
     private var hasLoadedMessages: Bool {
         store.hasLoadedMessages(for: missionID)
     }
@@ -94,7 +87,7 @@ struct MissionChatView: View {
     /// Every session of this mission (including inactive ones, preserving the
     /// legacy per-row behavior for historical messages) indexed once for the
     /// entire timeline. Rows never filter sessions themselves.
-    private var sessionsByID: [String: SessionSnapshot] {
+    private var missionSessionsByID: [String: SessionSnapshot] {
         Dictionary(
             store.state.sessions
                 .filter { session in session.missionID == missionID }
@@ -144,6 +137,17 @@ struct MissionChatView: View {
     var body: some View {
         Group {
             if let mission {
+                let sessionsByID = missionSessionsByID
+                // The projection keeps its legacy scope: only the mission's
+                // ACTIVE sessions, in `sessions(for:)` order. The array
+                // overload builds the first-wins lookup once (O(M)) and then
+                // projects the history in O(N+M), without reusing the
+                // all-sessions row index (which would change historical
+                // progress/done role pairing for inactive sessions).
+                let projectedMessages = MessageStreamProjection.visibleMessages(
+                    from: store.messages(for: missionID),
+                    sessions: store.sessions(for: missionID)
+                )
                 VStack(spacing: 0) {
                     MissionHeaderView(
                         store: store,
@@ -164,7 +168,7 @@ struct MissionChatView: View {
                     Divider()
                     MissionTimelineView(
                         missionID: missionID,
-                        messages: messages,
+                        messages: projectedMessages,
                         hasLoadedMessages: hasLoadedMessages,
                         sessionsByID: sessionsByID,
                         roles: store.roles,
@@ -198,6 +202,7 @@ struct MissionChatView: View {
                             await store.refreshMissionMessages(missionID: missionID)
                         }
                     )
+                    .equatable()
                     Divider()
                     MissionComposerView(
                         store: store,
@@ -429,13 +434,21 @@ struct MissionChatView: View {
             if !exists {
                 // Page-level preview targets replace the former per-row state;
                 // drop them when the rows disappear.
-                selectedReportDoneArtifact = nil
-                selectedImageAttachment = nil
+                if selectedReportDoneArtifact != nil {
+                    selectedReportDoneArtifact = nil
+                }
+                if selectedImageAttachment != nil {
+                    selectedImageAttachment = nil
+                }
             }
         }
         .onChange(of: missionID) { _, newMissionID in
-            selectedReportDoneArtifact = nil
-            selectedImageAttachment = nil
+            if selectedReportDoneArtifact != nil {
+                selectedReportDoneArtifact = nil
+            }
+            if selectedImageAttachment != nil {
+                selectedImageAttachment = nil
+            }
             submissionTracker.updateCurrentMission(newMissionID)
             synchronizeComposerContext(reset: true)
         }
@@ -703,9 +716,9 @@ struct MissionChatView: View {
     private func synchronizePairingEpoch() {
         guard submissionTracker.currentPairingEpoch != store.pairingEpoch else { return }
         submissionTracker.updateCurrentPairingEpoch(store.pairingEpoch)
-        composerSubmitting = false
-        composerError = nil
-        engineHint = nil
+        if composerSubmitting { composerSubmitting = false }
+        if composerError != nil { composerError = nil }
+        if engineHint != nil { engineHint = nil }
         synchronizeComposerContext()
     }
 
@@ -717,11 +730,11 @@ struct MissionChatView: View {
                 revisions: &revisions,
                 tracker: submissionTracker
             )
-            composerError = nil
-            engineHint = nil
-            composerSubmitting = false
-            didChooseTarget = false
-            sessionFeedback = nil
+            if composerError != nil { composerError = nil }
+            if engineHint != nil { engineHint = nil }
+            if composerSubmitting { composerSubmitting = false }
+            if didChooseTarget { didChooseTarget = false }
+            if sessionFeedback != nil { sessionFeedback = nil }
         }
         let binding = workspaceBinding
         let fallback = ComposerRouting.defaultTarget(
@@ -731,13 +744,17 @@ struct MissionChatView: View {
             workspaceBinding: binding
         )
         if !didChooseTarget {
-            selectedTarget = fallback
+            if selectedTarget != fallback {
+                selectedTarget = fallback
+            }
             return
         }
         guard case .role(let slot) = selectedTarget else { return }
         guard let role = enabledRoles.first(where: { candidate in candidate.slot == slot }),
               ComposerRouting.isExecutionEngineReady(role.providerKind) else {
-            selectedTarget = fallback
+            if selectedTarget != fallback {
+                selectedTarget = fallback
+            }
             return
         }
     }

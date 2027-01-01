@@ -28,6 +28,10 @@ struct MessageRowDisplayModel: Equatable, Identifiable {
     let isHuman: Bool
     let roleTone: RoleTone
     let renderedBody: PigeonRenderedMessageBody
+    /// Presentation-only collapsed preview of `renderedBody.text`. Copy and
+    /// quick-forward keep using the full raw text regardless of this state.
+    let bodyCollapse: MessageBodyCollapsePreview
+    let isBodyExpanded: Bool
     let isExternalSync: Bool
     let isRunningProgress: Bool
     let runningProgressText: String
@@ -49,6 +53,14 @@ struct MessageRowDisplayModel: Equatable, Identifiable {
     var canQuickForward: Bool { quickForwardBody != nil && !quickForwardRoles.isEmpty }
     var canCopyMessage: Bool { !copyText.isEmpty }
     var avatarLookup: String { authorSlot ?? authorName }
+    var isBodyCollapsible: Bool { bodyCollapse.isCollapsible }
+    var isBodyCollapsed: Bool { bodyCollapse.isCollapsible && !isBodyExpanded }
+    var displayBodyText: String {
+        isBodyCollapsed ? bodyCollapse.previewText : renderedBody.text
+    }
+    var bodyToggleTitle: String {
+        isBodyCollapsed ? bodyCollapse.expandButtonTitle : bodyCollapse.collapseButtonTitle
+    }
 
     /// Build the row snapshot from already-scoped mission data. The caller
     /// builds `sessionsByID` once from ALL sessions of this mission (including
@@ -60,7 +72,8 @@ struct MessageRowDisplayModel: Equatable, Identifiable {
         roles: [RoleProfile],
         engineCatalog: [String: EngineCatalogEntry],
         isArchivedMission: Bool,
-        canWrite: Bool
+        canWrite: Bool,
+        isExpanded: Bool = false
     ) -> MessageRowDisplayModel {
         let author = HumanPresentation.authorDisplay(
             for: message,
@@ -68,6 +81,10 @@ struct MessageRowDisplayModel: Equatable, Identifiable {
             roles: roles
         )
         let renderedBody = MessagePresentation.renderedBody(for: message)
+        let bodyCollapse = MessageBodyCollapsePolicy.standard.preview(
+            for: renderedBody.text,
+            kind: message.kind
+        )
         let plainText = makePlainText(for: message, roles: roles)
         return MessageRowDisplayModel(
             message: message,
@@ -79,6 +96,8 @@ struct MessageRowDisplayModel: Equatable, Identifiable {
                 roles: roles
             ),
             renderedBody: renderedBody,
+            bodyCollapse: bodyCollapse,
+            isBodyExpanded: isExpanded && bodyCollapse.isCollapsible,
             isExternalSync: renderedBody.isExternalSync,
             isRunningProgress: message.kind == PigeonMessageKind.reportProgress,
             runningProgressText: makeRunningProgressText(
@@ -180,7 +199,10 @@ struct MessageRowDisplayModel: Equatable, Identifiable {
 /// One chat message bubble/card. Renders only the immutable `model`; all
 /// data-backed work (gate/artifact cards, artifact images, preview sheets,
 /// forwarding) arrives through narrow closures owned by the parent page.
-struct MessageRow: View {
+///
+/// Equatable compares only the rendered snapshot and layout width so a parent
+/// timeline re-render does not rebuild every row for fresh closure instances.
+struct MessageRow: View, Equatable {
     let model: MessageRowDisplayModel
     let containerWidth: CGFloat
     let onForward: (RoleProfile, String) -> Void
@@ -189,9 +211,14 @@ struct MessageRow: View {
     let onOpenImage: (String) -> Void
     let onOpenCard: (MessageView) -> AnyView
     let attachmentImage: (String) -> AnyView
+    let onToggleBodyExpansion: () -> Void
 
     private static let avatarSize: CGFloat = 26
     private static let avatarGap: CGFloat = 8
+
+    static func == (lhs: MessageRow, rhs: MessageRow) -> Bool {
+        lhs.model == rhs.model && lhs.containerWidth == rhs.containerWidth
+    }
 
     private var roleColor: Color {
         model.roleTone.color
@@ -510,20 +537,47 @@ struct MessageRow: View {
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
         } else {
-            MarkdownMessageView(
-                model.renderedBody.text,
-                roleDisplayName: { slot in
-                    HumanPresentation.roleDisplayName(slot: slot, roles: model.roles)
-                },
-                forwardRoles: model.quickForwardRoles,
-                canForward: model.canWrite && !model.isArchivedMission,
-                onForwardCode: { role, codeBody in
-                    onForward(role, codeBody)
-                },
-                onOpenFileLink: onOpenFileLink
-            )
-            .textSelection(.enabled)
+            VStack(alignment: .leading, spacing: 8) {
+                MarkdownMessageView(
+                    model.displayBodyText,
+                    roleDisplayName: { slot in
+                        HumanPresentation.roleDisplayName(slot: slot, roles: model.roles)
+                    },
+                    forwardRoles: model.quickForwardRoles,
+                    canForward: model.canWrite && !model.isArchivedMission,
+                    onForwardCode: { role, codeBody in
+                        onForward(role, codeBody)
+                    },
+                    onOpenFileLink: onOpenFileLink
+                )
+                .textSelection(.enabled)
+                if model.isBodyCollapsible {
+                    bodyExpansionButton
+                }
+            }
         }
+    }
+
+    private var bodyExpansionButton: some View {
+        Button {
+            onToggleBodyExpansion()
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: model.isBodyCollapsed ? "chevron.down" : "chevron.up")
+                    .font(.caption2.weight(.semibold))
+                Text(model.bodyToggleTitle)
+                    .font(.caption2.weight(.semibold))
+            }
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(Color.secondary.opacity(0.10), in: Capsule())
+            .overlay(Capsule().stroke(Color.secondary.opacity(0.18), lineWidth: 1))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(model.bodyToggleTitle)
+        .help(model.isBodyCollapsed ? "展开完整消息正文" : "收起到预览正文")
     }
 
     private var dispatchAttachmentGrid: some View {

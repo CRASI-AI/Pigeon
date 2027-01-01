@@ -1,3 +1,4 @@
+import Foundation
 import XCTest
 @testable import PigeonKit
 
@@ -161,7 +162,8 @@ final class MessageRowDisplayModelTests: XCTestCase {
         index: [String: SessionSnapshot]? = nil,
         engineCatalog: [String: EngineCatalogEntry]? = nil,
         isArchivedMission: Bool = false,
-        canWrite: Bool = true
+        canWrite: Bool = true,
+        isExpanded: Bool = false
     ) -> MessageRowDisplayModel {
         MessageRowDisplayModel.make(
             message: message,
@@ -169,7 +171,8 @@ final class MessageRowDisplayModelTests: XCTestCase {
             roles: roles,
             engineCatalog: engineCatalog ?? catalog,
             isArchivedMission: isArchivedMission,
-            canWrite: canWrite
+            canWrite: canWrite,
+            isExpanded: isExpanded
         )
     }
 
@@ -730,5 +733,603 @@ final class MessageRowDisplayModelTests: XCTestCase {
             isArchivedMission: true, canWrite: false
         )
         XCTAssertNotEqual(first, archived)
+    }
+
+    // MARK: Collapsed body presentation
+
+    /// Deterministic long Markdown body with an exact character count so the
+    /// expand-button title can be asserted verbatim. Forty lines of roughly 74
+    /// characters are comfortably past both the line and character triggers
+    /// and the minimum-savings gates.
+    private func longMarkdownBody(
+        totalCharacters: Int = 3000,
+        lineCount: Int = 40
+    ) -> String {
+        let separatorCount = max(lineCount - 1, 0)
+        let contentCharacters = totalCharacters - separatorCount
+        let baseLength = contentCharacters / lineCount
+        let remainder = contentCharacters % lineCount
+        let filler = "性能验证正文"
+        var lines: [String] = []
+        for index in 0..<lineCount {
+            let targetLength = baseLength + (index < remainder ? 1 : 0)
+            var line = "第\(index + 1)段 "
+            while line.count < targetLength {
+                line += filler
+            }
+            lines.append(String(line.prefix(targetLength)))
+        }
+        let body = lines.joined(separator: "\n")
+        XCTAssertEqual(body.count, totalCharacters)
+        return body
+    }
+
+    private func longReportDoneMessage(
+        id: String = "msg_long_report",
+        outcome: String
+    ) -> MessageView {
+        makeMessage(
+            id: id,
+            authorID: "actor-executor",
+            kind: PigeonMessageKind.reportDone,
+            sessionID: "ses_exec",
+            body: .object([
+                "kind": .string("done"),
+                "outcome": .string(outcome),
+                "artifact_ids": .array([]),
+            ])
+        )
+    }
+
+    private func expectedExpandButtonTitle(totalCharacters: Int) -> String {
+        String(
+            format: "展开全文（约 %.1f 千字）",
+            locale: Locale(identifier: "en_US_POSIX"),
+            Double(totalCharacters) / 1000.0
+        )
+    }
+
+    func testLongReportDoneCollapsesPreviewWhileCopyAndForwardStayFull() {
+        let body = longMarkdownBody()
+        let message = longReportDoneMessage(outcome: body)
+        let collapsed = model(for: message, allSessions: mixedSessions)
+
+        XCTAssertTrue(collapsed.isBodyCollapsible)
+        XCTAssertTrue(collapsed.isBodyCollapsed)
+        XCTAssertFalse(collapsed.isBodyExpanded)
+        XCTAssertTrue(collapsed.bodyCollapse.isCollapsible)
+        XCTAssertEqual(collapsed.displayBodyText, collapsed.bodyCollapse.previewText)
+        XCTAssertNotEqual(collapsed.displayBodyText, body)
+        XCTAssertLessThan(collapsed.displayBodyText.count, body.count)
+        XCTAssertEqual(collapsed.bodyCollapse.totalCharacters, body.count)
+        XCTAssertGreaterThan(collapsed.bodyCollapse.omittedCharacters, 0)
+        XCTAssertGreaterThan(collapsed.bodyCollapse.omittedLines, 0)
+        XCTAssertEqual(
+            collapsed.bodyToggleTitle, collapsed.bodyCollapse.expandButtonTitle
+        )
+        XCTAssertEqual(
+            collapsed.bodyToggleTitle,
+            expectedExpandButtonTitle(totalCharacters: body.count)
+        )
+        XCTAssertTrue(collapsed.bodyToggleTitle.hasPrefix("展开全文（约 "))
+        XCTAssertTrue(collapsed.bodyToggleTitle.hasSuffix(" 千字）"))
+
+        // Copy, quick-forward, plain text and the Markdown source all keep the
+        // complete original so collapsing is presentation-only.
+        XCTAssertEqual(collapsed.renderedBody.text, body)
+        XCTAssertEqual(collapsed.copyText, body)
+        XCTAssertEqual(collapsed.quickForwardBody, body)
+        XCTAssertEqual(collapsed.plainText, "已完成：" + body)
+        XCTAssertTrue(collapsed.canCopyMessage)
+        XCTAssertTrue(collapsed.canQuickForward)
+    }
+
+    func testLongReportDoneExpandedShowsFullBodyAndCollapseTitle() {
+        let body = longMarkdownBody()
+        let message = longReportDoneMessage(outcome: body)
+        let collapsed = model(for: message, allSessions: mixedSessions)
+        let expanded = model(
+            for: message, allSessions: mixedSessions, isExpanded: true
+        )
+
+        XCTAssertTrue(expanded.isBodyCollapsible)
+        XCTAssertTrue(expanded.isBodyExpanded)
+        XCTAssertFalse(expanded.isBodyCollapsed)
+        XCTAssertEqual(expanded.displayBodyText, body)
+        XCTAssertEqual(expanded.displayBodyText, expanded.renderedBody.text)
+        XCTAssertEqual(expanded.bodyToggleTitle, "收起")
+        XCTAssertEqual(expanded.bodyCollapse.collapseButtonTitle, "收起")
+        XCTAssertEqual(expanded.copyText, body)
+        XCTAssertEqual(expanded.quickForwardBody, body)
+        XCTAssertEqual(expanded.plainText, "已完成：" + body)
+        // Expansion is part of model equality.
+        XCTAssertNotEqual(expanded, collapsed)
+        XCTAssertNotEqual(collapsed, expanded)
+    }
+
+    func testAnotherEligibleKindAlsoCollapsesAndExpands() {
+        let body = longMarkdownBody()
+        let message = makeMessage(
+            id: "msg_long_unknown",
+            authorID: "actor-executor",
+            kind: PigeonMessageKind.reportUnknown,
+            sessionID: "ses_exec",
+            body: .object(["text": .string(body)])
+        )
+        let collapsed = model(for: message, allSessions: mixedSessions)
+        XCTAssertEqual(collapsed.renderedBody.text, body)
+        XCTAssertTrue(collapsed.isBodyCollapsible)
+        XCTAssertTrue(collapsed.isBodyCollapsed)
+        XCTAssertEqual(collapsed.displayBodyText, collapsed.bodyCollapse.previewText)
+        XCTAssertEqual(collapsed.copyText, body)
+        XCTAssertEqual(collapsed.plainText, body)
+
+        let expanded = model(
+            for: message, allSessions: mixedSessions, isExpanded: true
+        )
+        XCTAssertTrue(expanded.isBodyExpanded)
+        XCTAssertFalse(expanded.isBodyCollapsed)
+        XCTAssertEqual(expanded.displayBodyText, body)
+        XCTAssertEqual(expanded.bodyToggleTitle, "收起")
+        XCTAssertNotEqual(collapsed, expanded)
+    }
+
+    func testIneligibleKindsNeverCollapseEvenWithLongBodies() {
+        let body = longMarkdownBody()
+        let human = makeMessage(
+            id: "msg_long_human", authorID: "device:mac",
+            kind: PigeonMessageKind.chatHuman,
+            body: .object(["text": .string(body)])
+        )
+        let gate = makeMessage(
+            id: "msg_long_gate", authorID: "actor-executor",
+            kind: PigeonMessageKind.gateCard, sessionID: "ses_exec",
+            body: .object(["text": .string(body)]),
+            entityRef: "gate_1"
+        )
+        let artifact = makeMessage(
+            id: "msg_long_artifact", authorID: "actor-executor",
+            kind: PigeonMessageKind.reportArtifact, sessionID: "ses_exec",
+            body: .object([
+                "kind": .string("artifact"),
+                "text": .string(body),
+            ]),
+            entityRef: "art_1"
+        )
+        let dispatch = makeMessage(
+            id: "msg_long_dispatch", authorID: "actor-executor",
+            kind: PigeonMessageKind.commandDispatch, sessionID: "ses_exec",
+            body: .object(["text": .string(body)])
+        )
+        let progress = makeMessage(
+            id: "msg_long_progress", authorID: "actor-executor",
+            kind: PigeonMessageKind.reportProgress, sessionID: "ses_exec",
+            body: .object([
+                "kind": .string("progress"),
+                "phase": .string("执行"),
+                "text": .string(body),
+            ])
+        )
+        let cases: [(label: String, message: MessageView)] = [
+            ("chat.human", human),
+            ("gate.card", gate),
+            ("report.artifact", artifact),
+            ("command.dispatch", dispatch),
+            ("report.progress", progress),
+        ]
+        for entry in cases {
+            let collapsed = model(for: entry.message, allSessions: mixedSessions)
+            XCTAssertFalse(collapsed.isBodyCollapsible, entry.label)
+            XCTAssertFalse(collapsed.isBodyCollapsed, entry.label)
+            XCTAssertFalse(collapsed.bodyCollapse.isCollapsible, entry.label)
+            XCTAssertEqual(
+                collapsed.displayBodyText, collapsed.renderedBody.text, entry.label
+            )
+            XCTAssertTrue(
+                collapsed.renderedBody.text.contains("性能验证正文"), entry.label
+            )
+            XCTAssertEqual(
+                collapsed.bodyCollapse.previewText,
+                collapsed.renderedBody.text,
+                entry.label
+            )
+            XCTAssertEqual(collapsed.bodyCollapse.omittedCharacters, 0, entry.label)
+            XCTAssertEqual(collapsed.bodyCollapse.omittedLines, 0, entry.label)
+
+            // Passing isExpanded for an ineligible kind never changes the model.
+            let expanded = model(
+                for: entry.message, allSessions: mixedSessions, isExpanded: true
+            )
+            XCTAssertFalse(expanded.isBodyExpanded, entry.label)
+            XCTAssertEqual(expanded, collapsed, entry.label)
+        }
+    }
+
+    func testExpandingOneRowDoesNotChangeAnotherRowsModel() {
+        let body = longMarkdownBody()
+        let first = longReportDoneMessage(id: "msg_long_first", outcome: body)
+        let second = longReportDoneMessage(id: "msg_long_second", outcome: body)
+
+        let firstCollapsed = model(for: first, allSessions: mixedSessions)
+        let firstExpanded = model(
+            for: first, allSessions: mixedSessions, isExpanded: true
+        )
+        let secondCollapsed = model(for: second, allSessions: mixedSessions)
+        let secondAfterFirstExpanded = model(
+            for: second, allSessions: mixedSessions
+        )
+
+        XCTAssertNotEqual(firstCollapsed, firstExpanded)
+        XCTAssertEqual(secondCollapsed, secondAfterFirstExpanded)
+        XCTAssertFalse(secondAfterFirstExpanded.isBodyExpanded)
+        XCTAssertTrue(secondAfterFirstExpanded.isBodyCollapsed)
+        XCTAssertEqual(
+            secondAfterFirstExpanded.displayBodyText,
+            secondCollapsed.displayBodyText
+        )
+        // The expanded first row still differs from the untouched second row.
+        XCTAssertNotEqual(firstExpanded, secondCollapsed)
+    }
+
+    // MARK: MessageStreamProjection equivalence
+
+    private func projectionMessage(
+        id: String,
+        kind: String,
+        sessionID: String? = nil,
+        authorID: String = "actor-executor",
+        body: JSONValue = .object([:])
+    ) -> MessageView {
+        makeMessage(
+            id: id,
+            authorID: authorID,
+            kind: kind,
+            sessionID: sessionID,
+            body: body
+        )
+    }
+
+    private func progressBody(_ text: String) -> JSONValue {
+        .object([
+            "kind": .string("progress"),
+            "phase": .string("执行"),
+            "text": .string(text),
+        ])
+    }
+
+    private func doneBody(_ outcome: String) -> JSONValue {
+        .object([
+            "kind": .string("done"),
+            "outcome": .string(outcome),
+            "artifact_ids": .array([]),
+        ])
+    }
+
+    /// The array overload must keep `sessions.first(where:)` first-wins
+    /// semantics when a session id appears twice in the input array.
+    func testProjectionArrayOverloadUsesFirstDuplicateSessionForRoleLookup() {
+        let sessions = [
+            makeSession(id: "ses_dup", slot: "first-seat"),
+            makeSession(id: "ses_dup", slot: "second-seat"),
+        ]
+        let messages = [
+            projectionMessage(
+                id: "msg_dup_progress",
+                kind: PigeonMessageKind.reportProgress,
+                sessionID: "ses_dup",
+                body: progressBody("进行中")
+            ),
+            projectionMessage(
+                id: "msg_dup_done",
+                kind: PigeonMessageKind.reportDone,
+                authorID: "first-seat",
+                body: doneBody("完成")
+            ),
+        ]
+        let visible = MessageStreamProjection.visibleMessages(
+            from: messages, sessions: sessions
+        )
+        XCTAssertEqual(visible.map { message in message.id }, ["msg_dup_done"])
+    }
+
+    /// Regression for the page-level projection scope: the timeline's row
+    /// index includes inactive sessions, but the projection must keep the
+    /// legacy active-only scope. A progress row from an inactive session can
+    /// share the active session's slot, yet legacy role pairing keyed it by
+    /// `session:<id>` (because the inactive session was absent from the
+    /// active list) and kept it visible.
+    func testProjectionActiveScopedLookupKeepsHistoricalProgressFromInactiveSession() {
+        let activeSession = makeSession(
+            id: "ses_active", slot: "executor", active: true, state: "active", rev: 2
+        )
+        let inactiveSession = makeSession(
+            id: "ses_inactive", slot: "executor", active: false, state: "idle", rev: 1
+        )
+        let messages = [
+            projectionMessage(
+                id: "msg_historical_progress",
+                kind: PigeonMessageKind.reportProgress,
+                sessionID: "ses_inactive",
+                body: progressBody("旧会话仍在执行")
+            ),
+            projectionMessage(
+                id: "msg_current_done",
+                kind: PigeonMessageKind.reportDone,
+                sessionID: "ses_active",
+                body: doneBody("当前会话完成")
+            ),
+        ]
+
+        // Legacy call shape: only active sessions of the mission.
+        let legacyVisible = MessageStreamProjection.visibleMessages(
+            from: messages, sessions: [activeSession]
+        )
+        XCTAssertEqual(
+            legacyVisible.map { message in message.id },
+            ["msg_historical_progress", "msg_current_done"]
+        )
+
+        // The same active-only scope through the first-wins dictionary
+        // overload keeps the historical progress row visible.
+        let activeScopedIndex = ["ses_active": activeSession]
+        let activeScopedVisible = MessageStreamProjection.visibleMessages(
+            from: messages, sessionsByID: activeScopedIndex
+        )
+        XCTAssertEqual(
+            activeScopedVisible.map { message in message.id },
+            ["msg_historical_progress", "msg_current_done"]
+        )
+        XCTAssertEqual(activeScopedVisible, legacyVisible)
+
+        // Passing the all-sessions row index would pair the inactive
+        // progress with the active done by slot and hide it; that is exactly
+        // the parity change the page must avoid.
+        let allSessionsIndex = [
+            "ses_inactive": inactiveSession,
+            "ses_active": activeSession,
+        ]
+        let allScopedVisible = MessageStreamProjection.visibleMessages(
+            from: messages, sessionsByID: allSessionsIndex
+        )
+        XCTAssertEqual(allScopedVisible.map { message in message.id }, ["msg_current_done"])
+        XCTAssertNotEqual(allScopedVisible, legacyVisible)
+    }
+
+    func testProjectionDictionaryOverloadMatchesLegacyArrayOverloadOnLargeHistory() {
+        // 56 distinct sessions plus two duplicate-id entries: more than 50
+        // sessions in total.
+        var sessions: [SessionSnapshot] = []
+        for index in 0..<56 {
+            sessions.append(
+                makeSession(
+                    id: "ses_\(index)",
+                    slot: "seat_\(index % 7)",
+                    active: index % 2 == 0,
+                    state: index % 2 == 0 ? "active" : "idle",
+                    rev: Int64(index + 1)
+                )
+            )
+        }
+        sessions.append(makeSession(id: "ses_dup", slot: "dup-first", rev: 101))
+        sessions.append(makeSession(id: "ses_dup", slot: "dup-second", rev: 102))
+
+        var messages: [MessageView] = []
+        // Dispatch body slot wins over the session lookup.
+        messages.append(
+            projectionMessage(
+                id: "msg_dispatch_pair_progress",
+                kind: PigeonMessageKind.reportProgress,
+                sessionID: "ses_0",
+                body: progressBody("派发中")
+            )
+        )
+        messages.append(
+            projectionMessage(
+                id: "msg_dispatch_pair_done",
+                kind: PigeonMessageKind.commandDispatch,
+                sessionID: "ses_0",
+                body: .object([
+                    "run_id": .string("run_1"),
+                    "operation_id": .string("op_1"),
+                    "slot": .string("seat_0"),
+                    "objective_ref": .string("objective:review"),
+                ])
+            )
+        )
+        // Duplicate session id: first-wins pairs the progress with dup-first,
+        // so a dup-first done hides it while a dup-second done does not hide
+        // the later progress message.
+        messages.append(
+            projectionMessage(
+                id: "msg_dup_first_progress",
+                kind: PigeonMessageKind.reportProgress,
+                sessionID: "ses_dup",
+                body: progressBody("首次槽位")
+            )
+        )
+        messages.append(
+            projectionMessage(
+                id: "msg_dup_first_done",
+                kind: PigeonMessageKind.reportDone,
+                authorID: "dup-first",
+                body: doneBody("首次槽位完成")
+            )
+        )
+        messages.append(
+            projectionMessage(
+                id: "msg_dup_second_progress",
+                kind: PigeonMessageKind.reportProgress,
+                sessionID: "ses_dup",
+                body: progressBody("仍应可见")
+            )
+        )
+        messages.append(
+            projectionMessage(
+                id: "msg_dup_second_done",
+                kind: PigeonMessageKind.reportDone,
+                authorID: "dup-second",
+                body: doneBody("第二槽位完成")
+            )
+        )
+        // Session-id fallback when the referenced session is unknown.
+        messages.append(
+            projectionMessage(
+                id: "msg_orphan_session_progress",
+                kind: PigeonMessageKind.reportProgress,
+                sessionID: "ses_ghost",
+                authorID: "actor-fallback",
+                body: progressBody("孤儿会话")
+            )
+        )
+        messages.append(
+            projectionMessage(
+                id: "msg_orphan_session_done",
+                kind: PigeonMessageKind.reportDone,
+                sessionID: "ses_ghost",
+                authorID: "actor-other",
+                body: doneBody("孤儿完成")
+            )
+        )
+        // Session lookup and author fallback agree on the same slot.
+        messages.append(
+            projectionMessage(
+                id: "msg_session_role_progress",
+                kind: PigeonMessageKind.reportProgress,
+                sessionID: "ses_1",
+                body: progressBody("会话角色")
+            )
+        )
+        messages.append(
+            projectionMessage(
+                id: "msg_author_same_role_done",
+                kind: PigeonMessageKind.reportDone,
+                authorID: "seat_1",
+                body: doneBody("同角色完成")
+            )
+        )
+        // Author fallback pairing without any session id.
+        messages.append(
+            projectionMessage(
+                id: "msg_author_progress",
+                kind: PigeonMessageKind.reportProgress,
+                authorID: "seat_2",
+                body: progressBody("作者兜底")
+            )
+        )
+        messages.append(
+            projectionMessage(
+                id: "msg_author_done",
+                kind: PigeonMessageKind.reportDone,
+                authorID: "seat_2",
+                body: doneBody("作者兜底完成")
+            )
+        )
+        // Blank author and no session yields no role key: always kept.
+        messages.append(
+            projectionMessage(
+                id: "msg_nil_role_progress",
+                kind: PigeonMessageKind.reportProgress,
+                authorID: "   ",
+                body: progressBody("无角色")
+            )
+        )
+        messages.append(
+            projectionMessage(
+                id: "msg_plain_kept",
+                kind: PigeonMessageKind.reportReady,
+                sessionID: "ses_2",
+                body: .object([
+                    "kind": .string("ready"),
+                    "pack_digest": .string("digest"),
+                    "scope_ref": .string("scope"),
+                    "next_ref": .string("next"),
+                ])
+            )
+        )
+
+        let patternKinds = [
+            PigeonMessageKind.reportProgress,
+            PigeonMessageKind.reportDone,
+            PigeonMessageKind.reportReady,
+            PigeonMessageKind.commandDispatch,
+            PigeonMessageKind.chatHuman,
+            PigeonMessageKind.reportUnknown,
+        ]
+        var index = 0
+        while messages.count < 403 {
+            let kind = patternKinds[index % patternKinds.count]
+            let sessionID = index % 4 == 0 ? nil : "ses_\(index % 56)"
+            let authorID = "actor_\(index % 13)"
+            let body: JSONValue
+            switch kind {
+            case PigeonMessageKind.reportProgress:
+                body = progressBody("进度 \(index)")
+            case PigeonMessageKind.reportDone:
+                body = doneBody("完成 \(index)")
+            case PigeonMessageKind.reportReady:
+                body = .object([
+                    "kind": .string("ready"),
+                    "pack_digest": .string("digest-\(index)"),
+                    "scope_ref": .string("scope"),
+                    "next_ref": .string("next"),
+                ])
+            case PigeonMessageKind.commandDispatch:
+                body = .object([
+                    "run_id": .string("run_\(index)"),
+                    "operation_id": .string("op_\(index)"),
+                    "slot": .string("seat_\(index % 7)"),
+                    "objective_ref": .string("objective:dispatch"),
+                ])
+            default:
+                body = .object(["text": .string("消息 \(index)")])
+            }
+            messages.append(
+                projectionMessage(
+                    id: "msg_gen_\(index)",
+                    kind: kind,
+                    sessionID: sessionID,
+                    authorID: authorID,
+                    body: body
+                )
+            )
+            index += 1
+        }
+        XCTAssertEqual(messages.count, 403)
+        XCTAssertGreaterThan(sessions.count, 50)
+
+        let legacy = MessageStreamProjection.visibleMessages(
+            from: messages, sessions: sessions
+        )
+        var firstWinsIndex: [String: SessionSnapshot] = [:]
+        for session in sessions where firstWinsIndex[session.id] == nil {
+            firstWinsIndex[session.id] = session
+        }
+        XCTAssertEqual(firstWinsIndex["ses_dup"]?.slot, "dup-first")
+        let indexed = MessageStreamProjection.visibleMessages(
+            from: messages, sessionsByID: firstWinsIndex
+        )
+
+        XCTAssertEqual(
+            indexed.map { message in message.id },
+            legacy.map { message in message.id }
+        )
+        XCTAssertEqual(indexed, legacy)
+        XCTAssertLessThan(indexed.count, messages.count)
+
+        let legacyIDs = Set(legacy.map { message in message.id })
+        XCTAssertFalse(legacyIDs.contains("msg_dispatch_pair_progress"))
+        XCTAssertTrue(legacyIDs.contains("msg_dispatch_pair_done"))
+        XCTAssertFalse(legacyIDs.contains("msg_dup_first_progress"))
+        XCTAssertTrue(legacyIDs.contains("msg_dup_first_done"))
+        XCTAssertTrue(legacyIDs.contains("msg_dup_second_progress"))
+        XCTAssertTrue(legacyIDs.contains("msg_dup_second_done"))
+        XCTAssertFalse(legacyIDs.contains("msg_orphan_session_progress"))
+        XCTAssertTrue(legacyIDs.contains("msg_orphan_session_done"))
+        XCTAssertFalse(legacyIDs.contains("msg_session_role_progress"))
+        XCTAssertTrue(legacyIDs.contains("msg_author_same_role_done"))
+        XCTAssertFalse(legacyIDs.contains("msg_author_progress"))
+        XCTAssertTrue(legacyIDs.contains("msg_author_done"))
+        XCTAssertTrue(legacyIDs.contains("msg_nil_role_progress"))
+        XCTAssertTrue(legacyIDs.contains("msg_plain_kept"))
     }
 }

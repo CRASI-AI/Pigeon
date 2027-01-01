@@ -468,42 +468,148 @@ final class MissionChatViewTests: XCTestCase {
 
     // MARK: Wave red-line constants
 
-    func testTimelineSentinelAndWindowConstants() {
-        XCTAssertEqual(MissionTimelineView.bottomAnchorID, "mission-chat-bottom-anchor")
-        XCTAssertEqual(MissionChatWindowSlice.defaultLimit, 25)
-        XCTAssertEqual(MissionChatWindowSlice.step, 25)
-    }
-
-    func testTimelineIsNonLazyAndRowHasNoStoreObservation() throws {
+    private func uiSource(_ fileName: String) throws -> String {
         let packageRoot = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent() // PigeonKitTests
             .deletingLastPathComponent() // Tests
             .deletingLastPathComponent() // PigeonKit
-        let uiDirectory = packageRoot
-            .appendingPathComponent("Sources/PigeonKit/UI", isDirectory: true)
-
-        let timeline = try String(
-            contentsOf: uiDirectory.appendingPathComponent("MissionTimelineView.swift"),
+        return try String(
+            contentsOf: packageRoot.appendingPathComponent(
+                "Sources/PigeonKit/UI/\(fileName)"
+            ),
             encoding: .utf8
         )
+    }
+
+    private func occurrences(of needle: String, in haystack: String) -> Int {
+        haystack.components(separatedBy: needle).count - 1
+    }
+
+    func testTimelineSentinelAndWindowConstants() {
+        XCTAssertEqual(MissionTimelineView.bottomAnchorID, "mission-chat-bottom-anchor")
+        XCTAssertEqual(MissionChatWindowSlice.defaultLimit, 12)
+        XCTAssertEqual(MissionChatWindowSlice.step, 25)
+    }
+
+    func testTimelineIsNonLazyAndRowHasNoStoreObservation() throws {
+        let timeline = try uiSource("MissionTimelineView.swift")
         XCTAssertFalse(timeline.contains("LazyVStack"))
         XCTAssertTrue(timeline.contains("VStack(alignment: .leading, spacing: 14)"))
         XCTAssertTrue(timeline.contains("mission-chat-bottom-anchor"))
         XCTAssertTrue(timeline.contains("MissionChatWindowSlice"))
         XCTAssertFalse(timeline.contains("highWater"))
 
-        let row = try String(
-            contentsOf: uiDirectory.appendingPathComponent("MessageRowView.swift"),
-            encoding: .utf8
-        )
+        let row = try uiSource("MessageRowView.swift")
         XCTAssertFalse(row.contains("PigeonStore"))
         XCTAssertFalse(row.contains("@ObservedObject"))
         XCTAssertFalse(row.contains("LazyVStack"))
 
-        let page = try String(
-            contentsOf: uiDirectory.appendingPathComponent("MissionChatView.swift"),
-            encoding: .utf8
-        )
+        let page = try uiSource("MissionChatView.swift")
         XCTAssertFalse(page.contains("highWater"))
+    }
+
+    /// Per-message collapse state lives in the timeline and is cleared on a
+    /// mission switch, while the row/display model stay pure values.
+    func testTimelineOwnsPerMessageExpansionStateAndResetsOnMissionSwitch() throws {
+        let timeline = try uiSource("MissionTimelineView.swift")
+        XCTAssertTrue(
+            timeline.contains("@State private var expandedMessageIDs: Set<String> = []")
+        )
+        // The missionID onChange clears every expansion in the same handler.
+        XCTAssertNotNil(
+            timeline.range(
+                of: "\\.onChange\\(of: missionID\\)[\\s\\S]*?expandedMessageIDs\\.removeAll\\(\\)",
+                options: .regularExpression
+            )
+        )
+        // The timeline resets the window only when the limit actually differs.
+        XCTAssertNotNil(
+            timeline.range(
+                of: "visibleMessageLimit != MissionChatWindowSlice\\.defaultLimit",
+                options: .regularExpression
+            )
+        )
+        // Toggle request from the row maps back to that message id.
+        XCTAssertTrue(
+            timeline.contains("expandedMessageIDs.contains(message.id)")
+        )
+        XCTAssertTrue(timeline.contains("onToggleBodyExpansion: {"))
+        XCTAssertTrue(timeline.contains("toggleBodyExpansion(for: message.id)"))
+    }
+
+    /// `.equatable()` is mounted at both boundaries: the page skips timeline
+    /// work, and the timeline skips row work when only closures changed.
+    func testEquatableBoundariesAreMountedAtPageAndTimeline() throws {
+        let timeline = try uiSource("MissionTimelineView.swift")
+        let page = try uiSource("MissionChatView.swift")
+
+        XCTAssertEqual(occurrences(of: ".equatable()", in: page), 1)
+        XCTAssertNotNil(
+            page.range(
+                of: "MissionTimelineView\\([\\s\\S]*?\\)\\n\\s*\\.equatable\\(\\)",
+                options: .regularExpression
+            )
+        )
+        XCTAssertEqual(occurrences(of: ".equatable()", in: timeline), 1)
+        XCTAssertNotNil(
+            timeline.range(
+                of: "MessageRow\\([\\s\\S]*?\\)\\n\\s*\\.equatable\\(\\)\\n\\s*\\.id\\(message\\.id\\)",
+                options: .regularExpression
+            )
+        )
+        XCTAssertTrue(timeline.contains("struct MissionTimelineView: View, Equatable"))
+        let row = try uiSource("MessageRowView.swift")
+        XCTAssertTrue(row.contains("struct MessageRow: View, Equatable"))
+    }
+
+    /// The chat projection resolves roles through an O(1) dictionary lookup
+    /// built once from the session list. The page keeps two scopes: the
+    /// timeline rows use the all-sessions mission index, while the projection
+    /// is fed the legacy active-session scope (`sessions(for:)`).
+    func testMessageStreamProjectionUsesDictionaryLookupAndPageKeepsLegacyProjectionScope() throws {
+        let timeline = try uiSource("MissionTimelineView.swift")
+        let page = try uiSource("MissionChatView.swift")
+
+        let projectionStart = try XCTUnwrap(timeline.range(of: "enum MessageStreamProjection"))
+        let projectionTail = timeline[projectionStart.lowerBound...]
+        let projectionEnd = projectionTail.range(of: "/// The chat stream")?.lowerBound
+            ?? projectionTail.endIndex
+        let projection = String(projectionTail[..<projectionEnd])
+
+        XCTAssertFalse(projection.contains("sessions.first(where:"))
+        XCTAssertTrue(projection.contains("sessionsByID: [String: SessionSnapshot]"))
+        XCTAssertTrue(projection.contains("sessionsByID[sessionID]"))
+        XCTAssertTrue(projection.contains("sessionsByID[session.id] == nil"))
+        XCTAssertTrue(
+            projection.contains(
+                "return visibleMessages(from: messages, sessionsByID: sessionsByID)"
+            )
+        )
+
+        // Rows/timeline build the all-sessions mission index once per body
+        // evaluation and pass it to the timeline.
+        XCTAssertEqual(
+            occurrences(of: "let sessionsByID = missionSessionsByID", in: page), 1
+        )
+        XCTAssertEqual(occurrences(of: "sessionsByID: sessionsByID", in: page), 1)
+        XCTAssertNotNil(
+            page.range(
+                of: "MissionTimelineView\\([\\s\\S]*?sessionsByID: sessionsByID",
+                options: .regularExpression
+            )
+        )
+
+        // The projection call keeps the legacy active-session scope and never
+        // touches the all-sessions row index.
+        let callStart = try XCTUnwrap(
+            page.range(
+                of: "let projectedMessages = MessageStreamProjection.visibleMessages("
+            )
+        )
+        let callTail = page[callStart.lowerBound...]
+        let callEnd = try XCTUnwrap(callTail.range(of: "VStack(spacing: 0)"))
+        let projectionCall = String(callTail[..<callEnd.lowerBound])
+        XCTAssertTrue(projectionCall.contains("sessions: store.sessions(for: missionID)"))
+        XCTAssertFalse(projectionCall.contains("sessionsByID"))
     }
 }

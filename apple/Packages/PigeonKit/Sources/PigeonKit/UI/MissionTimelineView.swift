@@ -63,7 +63,7 @@ struct MissionChatScrollTracker: Equatable, Sendable {
 /// Pure value window over the already-filtered chat stream. The newest
 /// messages stay visible while older ones are revealed in fixed steps.
 struct MissionChatWindowSlice: Equatable, Sendable {
-    static let defaultLimit = 25
+    static let defaultLimit = 12
     static let step = 25
 
     let displayed: [MessageView]
@@ -113,10 +113,24 @@ enum MessageStreamProjection {
         from messages: [MessageView],
         sessions: [SessionSnapshot]
     ) -> [MessageView] {
+        // Preserve the legacy linear-scan first-wins semantics for duplicate
+        // session ids while resolving every message in O(1).
+        var sessionsByID: [String: SessionSnapshot] = [:]
+        sessionsByID.reserveCapacity(sessions.count)
+        for session in sessions where sessionsByID[session.id] == nil {
+            sessionsByID[session.id] = session
+        }
+        return visibleMessages(from: messages, sessionsByID: sessionsByID)
+    }
+
+    static func visibleMessages(
+        from messages: [MessageView],
+        sessionsByID: [String: SessionSnapshot]
+    ) -> [MessageView] {
         var keep = Array(repeating: true, count: messages.count)
         var pendingProgress: [String: Int] = [:]
         for (index, message) in messages.enumerated() {
-            guard let role = roleKey(for: message, sessions: sessions) else { continue }
+            guard let role = roleKey(for: message, sessionsByID: sessionsByID) else { continue }
             switch message.kind {
             case PigeonMessageKind.reportProgress:
                 if let previous = pendingProgress[role] {
@@ -138,7 +152,7 @@ enum MessageStreamProjection {
 
     private static func roleKey(
         for message: MessageView,
-        sessions: [SessionSnapshot]
+        sessionsByID: [String: SessionSnapshot]
     ) -> String? {
         if message.kind == PigeonMessageKind.commandDispatch,
            let slot = normalized(
@@ -147,7 +161,7 @@ enum MessageStreamProjection {
             return "slot:" + slot
         }
         if let sessionID = normalized(message.sessionID),
-           let session = sessions.first(where: { session in session.id == sessionID }),
+           let session = sessionsByID[sessionID],
            let slot = normalized(session.slot) {
             return "slot:" + slot
         }
@@ -170,7 +184,10 @@ enum MessageStreamProjection {
 /// The chat stream. Deliberately non-lazy: a plain `VStack` over the
 /// `MissionChatWindowSlice` keeps the Wave 6e windowed rendering and scroll
 /// planner behavior exactly as before. Never use a lazy stack here.
-struct MissionTimelineView: View {
+///
+/// Equatable compares only the data the stream renders, so parent re-renders
+/// that only replace closure instances skip rebuilding every visible row.
+struct MissionTimelineView: View, Equatable {
     let missionID: String
     let messages: [MessageView]
     let hasLoadedMessages: Bool
@@ -192,9 +209,22 @@ struct MissionTimelineView: View {
     static let bottomAnchorID = "mission-chat-bottom-anchor"
 
     @State private var visibleMessageLimit = MissionChatWindowSlice.defaultLimit
+    @State private var expandedMessageIDs: Set<String> = []
     @State private var scrollTask: Task<Void, Never>?
     @State private var scrollTracker = MissionChatScrollTracker()
     @State private var scrollTargetBox = MissionChatScrollTargetBox()
+
+    static func == (lhs: MissionTimelineView, rhs: MissionTimelineView) -> Bool {
+        lhs.missionID == rhs.missionID
+            && lhs.messages == rhs.messages
+            && lhs.hasLoadedMessages == rhs.hasLoadedMessages
+            && lhs.sessionsByID == rhs.sessionsByID
+            && lhs.roles == rhs.roles
+            && lhs.engineCatalog == rhs.engineCatalog
+            && lhs.isArchivedMission == rhs.isArchivedMission
+            && lhs.canWrite == rhs.canWrite
+            && lhs.isComposerFocused == rhs.isComposerFocused
+    }
 
     var body: some View {
         GeometryReader { geometry in
@@ -249,7 +279,8 @@ struct MissionTimelineView: View {
                                     roles: roles,
                                     engineCatalog: engineCatalog,
                                     isArchivedMission: isArchivedMission,
-                                    canWrite: canWrite
+                                    canWrite: canWrite,
+                                    isExpanded: expandedMessageIDs.contains(message.id)
                                 ),
                                 containerWidth: containerWidth,
                                 onForward: onForward,
@@ -257,8 +288,12 @@ struct MissionTimelineView: View {
                                 onOpenArtifact: onOpenArtifact,
                                 onOpenImage: onOpenImage,
                                 onOpenCard: onOpenCard,
-                                attachmentImage: attachmentImage
+                                attachmentImage: attachmentImage,
+                                onToggleBodyExpansion: {
+                                    toggleBodyExpansion(for: message.id)
+                                }
                             )
+                            .equatable()
                             .id(message.id)
                         }
                         Color.clear
@@ -295,7 +330,20 @@ struct MissionTimelineView: View {
             }
         }
         .onChange(of: missionID) { _, _ in
-            visibleMessageLimit = MissionChatWindowSlice.defaultLimit
+            if !expandedMessageIDs.isEmpty {
+                expandedMessageIDs.removeAll()
+            }
+            if visibleMessageLimit != MissionChatWindowSlice.defaultLimit {
+                visibleMessageLimit = MissionChatWindowSlice.defaultLimit
+            }
+        }
+    }
+
+    private func toggleBodyExpansion(for messageID: String) {
+        if expandedMessageIDs.contains(messageID) {
+            expandedMessageIDs.remove(messageID)
+        } else {
+            expandedMessageIDs.insert(messageID)
         }
     }
 
